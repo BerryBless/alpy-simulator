@@ -171,6 +171,12 @@ impl ModelFormat {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogPresetGroup {
+    Endfield,
+    SilverPalace,
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogItem {
     pub id: String,
@@ -184,6 +190,70 @@ pub struct CatalogItem {
     pub search_blob: String,
 }
 
+impl CatalogItem {
+    /// Classifies playable Endfield / Silver Palace hero characters from connected catalog metadata
+    /// while excluding weapons, monsters, VFX, environments, and duplicate NPC FBX exports.
+    pub fn preset_group(&self) -> Option<CatalogPresetGroup> {
+        let id_low = self.id.to_ascii_lowercase();
+        let src_low = self.source_label.to_ascii_lowercase();
+        let cat_low = self.category.to_ascii_lowercase();
+
+        if id_low.starts_with("ef_char_") || id_low == "laevatain_merged" {
+            return Some(CatalogPresetGroup::Endfield);
+        }
+        if id_low.starts_with("sp_hero_") {
+            return Some(CatalogPresetGroup::SilverPalace);
+        }
+
+        let is_non_char = cat_low.contains("무기")
+            || cat_low.contains("weapon")
+            || cat_low.contains("몬스터")
+            || cat_low.contains("이펙트")
+            || cat_low.contains("effect")
+            || cat_low.contains("배경")
+            || cat_low.contains("던전")
+            || cat_low.contains("environment")
+            || cat_low.contains("소품")
+            || cat_low.contains("탈것")
+            || cat_low.contains("보스")
+            || cat_low.contains("비히어로")
+            || id_low.starts_with("endfield_fbx_");
+        if is_non_char {
+            return None;
+        }
+
+        if (src_low.contains("엔드필드") || src_low.contains("endfield"))
+            && (cat_low.contains("플레이어블") || cat_low.contains("playable"))
+        {
+            return Some(CatalogPresetGroup::Endfield);
+        }
+        if (src_low.contains("실버 팰리스")
+            || src_low.contains("실버팰리스")
+            || src_low.contains("silver palace")
+            || src_low.contains("silver_palace"))
+            && (cat_low.contains("히어로 캐릭터") || cat_low.contains("hero character"))
+        {
+            return Some(CatalogPresetGroup::SilverPalace);
+        }
+        None
+    }
+
+    /// Compact button label for the preset grid (full name & ID remain on hover tooltip).
+    pub fn short_preset_label(&self) -> String {
+        let primary = self
+            .name
+            .split(" / ")
+            .next()
+            .unwrap_or(&self.name)
+            .trim();
+        primary
+            .strip_suffix(" (Default)")
+            .unwrap_or(primary)
+            .trim()
+            .to_string()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogIndex {
     pub config: CatalogConfig,
@@ -193,6 +263,89 @@ pub struct CatalogIndex {
 }
 
 impl CatalogIndex {
+    /// Returns indices of all playable Endfield character presets sorted by short label.
+    pub fn preset_indices(&self, group: CatalogPresetGroup) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.preset_group() == Some(group))
+            .map(|(i, _)| i)
+            .collect();
+        out.sort_by(|&a, &b| {
+            self.items[a]
+                .short_preset_label()
+                .to_ascii_lowercase()
+                .cmp(&self.items[b].short_preset_label().to_ascii_lowercase())
+                .then_with(|| self.items[a].id.cmp(&self.items[b].id))
+        });
+        out
+    }
+
+    /// Pre-converts all `.blend` Endfield & Silver Palace catalog presets into `Sessions/CatalogCache/`
+    /// in parallel so clicking any preset in the GUI loads instantaneously with zero wait.
+    pub fn precache_character_presets(&self, workers: usize) -> (usize, usize, usize) {
+        let mut targets: Vec<&CatalogItem> = self
+            .preset_indices(CatalogPresetGroup::Endfield)
+            .into_iter()
+            .chain(self.preset_indices(CatalogPresetGroup::SilverPalace))
+            .map(|i| &self.items[i])
+            .filter(|it| it.format == ModelFormat::Blend)
+            .collect();
+        targets.dedup_by(|a, b| a.model_path == b.model_path);
+
+        let total = targets.len();
+        if total == 0 {
+            return (0, 0, 0);
+        }
+
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let cached_cnt = std::sync::atomic::AtomicUsize::new(0);
+        let converted_cnt = std::sync::atomic::AtomicUsize::new(0);
+        let err_cnt = std::sync::atomic::AtomicUsize::new(0);
+        let n_workers = workers.clamp(1, 8).min(total);
+
+        std::thread::scope(|s| {
+            for _ in 0..n_workers {
+                s.spawn(|| {
+                    loop {
+                        let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let it = targets[idx];
+                        let label = it.short_preset_label();
+                        if find_cached_blend_glb(&it.model_path).is_some() {
+                            cached_cnt.fetch_add(1, Ordering::Relaxed);
+                            println!("[{:02}/{:02}] CACHED    {label}", idx + 1, total);
+                            continue;
+                        }
+                        match convert_blend_to_cached_glb_cancellable(&it.model_path, None) {
+                            Ok(glb) => {
+                                converted_cnt.fetch_add(1, Ordering::Relaxed);
+                                println!(
+                                    "[{:02}/{:02}] CONVERTED {label} -> {}",
+                                    idx + 1,
+                                    total,
+                                    glb.file_name().and_then(|s| s.to_str()).unwrap_or("glb")
+                                );
+                            }
+                            Err(e) => {
+                                err_cnt.fetch_add(1, Ordering::Relaxed);
+                                eprintln!("[{:02}/{:02}] ERROR     {label}: {e}", idx + 1, total);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (
+            cached_cnt.load(Ordering::Relaxed),
+            converted_cnt.load(Ordering::Relaxed),
+            err_cnt.load(Ordering::Relaxed),
+        )
+    }
     pub fn load_from_config(config: CatalogConfig) -> Self {
         let mut items = Vec::new();
         let mut seen_paths: HashSet<String> = HashSet::new();
@@ -1325,5 +1478,98 @@ mod tests {
         });
         assert_eq!(idx2.items.len(), 1);
         assert_eq!(idx2.items[0].format, ModelFormat::Obj);
+    }
+
+    #[test]
+    fn classifies_endfield_and_silver_palace_presets_excluding_weapons_and_monsters() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        for rel in [
+            "ef_xaihi.blend",
+            "ef_laevat.blend",
+            "ef_wpn.fbx",
+            "ef_mob.fbx",
+            "sp_faessy.blend",
+            "sp_ashley_asst.blend",
+            "sp_wpn.glb",
+        ] {
+            std::fs::write(root.join(rel), b"dummy").unwrap();
+        }
+        let unified_dir = root.join("_unified");
+        std::fs::create_dir_all(&unified_dir).unwrap();
+        let manifest = json!({
+            "items": [
+                {
+                    "id": "ef_char_chr_0011",
+                    "name": "자이히 / Xaihi (chr_0011)",
+                    "source_label": "엔드필드",
+                    "category": "플레이어블 캐릭터 (.blend + NPR)",
+                    "files_3d": ["ef_xaihi.blend"]
+                },
+                {
+                    "id": "laevatain_merged",
+                    "name": "레바테인 / Laevatain (chr_0016 · 교차 출처 병합)",
+                    "source_label": "레바테인 (엔드필드 + Face Catalog 병합)",
+                    "category": "다온 본체 기반 · 교차 출처 병합",
+                    "extra_links": [{"label": "통합 NPR .blend", "href": "ef_laevat.blend"}]
+                },
+                {
+                    "id": "endfield_fbx_wpn_sword_0003",
+                    "name": "wpn_sword_0003",
+                    "source_label": "엔드필드",
+                    "category": "무기",
+                    "files_3d": ["ef_wpn.fbx"]
+                },
+                {
+                    "id": "endfield_fbx_eny_0007",
+                    "name": "eny_0007",
+                    "source_label": "엔드필드",
+                    "category": "적 · 몬스터",
+                    "files_3d": ["ef_mob.fbx"]
+                },
+                {
+                    "id": "sp_hero_Faessy_Default",
+                    "name": "Faessy (Default)",
+                    "source_label": "실버 팰리스",
+                    "category": "히어로 캐릭터 (.blend + NPR)",
+                    "files_3d": ["sp_faessy.blend"]
+                },
+                {
+                    "id": "sp_hero_Ashley_Assistant",
+                    "name": "Ashley (Assistant)",
+                    "source_label": "실버 팰리스",
+                    "category": "히어로 캐릭터 (.blend + NPR)",
+                    "files_3d": ["sp_ashley_asst.blend"]
+                },
+                {
+                    "id": "silver_palace_preview_wpn",
+                    "name": "SK_FaessyDefault_C_WaterGun01",
+                    "source_label": "실버 팰리스",
+                    "category": "히어로 · weapons",
+                    "files_3d": ["sp_wpn.glb"]
+                }
+            ]
+        });
+        std::fs::write(
+            unified_dir.join("unified_catalog.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let index = CatalogIndex::load_from_config(CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "Test".into(),
+                root_path: root.to_string_lossy().to_string(),
+            }],
+        });
+        let ef = index.preset_indices(CatalogPresetGroup::Endfield);
+        let sp = index.preset_indices(CatalogPresetGroup::SilverPalace);
+        assert_eq!(ef.len(), 2, "must include ef_char_* and laevatain_merged only");
+        assert_eq!(sp.len(), 2, "must include sp_hero_* only");
+        let ef_labels: Vec<String> = ef.iter().map(|&i| index.items[i].short_preset_label()).collect();
+        let sp_labels: Vec<String> = sp.iter().map(|&i| index.items[i].short_preset_label()).collect();
+        assert_eq!(ef_labels, vec!["레바테인", "자이히"]);
+        assert_eq!(sp_labels, vec!["Ashley (Assistant)", "Faessy"]);
     }
 }

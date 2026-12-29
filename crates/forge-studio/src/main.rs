@@ -27,6 +27,30 @@ fn main() {
         return;
     }
 
+    if args.iter().any(|a| a == "--precache-catalog-presets") {
+        let workers = args
+            .iter()
+            .position(|a| a == "--workers")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4);
+        let cfg = crate::catalog::CatalogConfig::load_default();
+        let idx = crate::catalog::CatalogIndex::load_from_config(cfg);
+        let ef_n = idx.preset_indices(crate::catalog::CatalogPresetGroup::Endfield).len();
+        let sp_n = idx
+            .preset_indices(crate::catalog::CatalogPresetGroup::SilverPalace)
+            .len();
+        println!(
+            "FORGE_PRECACHE_START endfield={ef_n} silver_palace={sp_n} total={} workers={workers}",
+            ef_n + sp_n
+        );
+        let (cached, converted, errors) = idx.precache_character_presets(workers);
+        println!(
+            "FORGE_PRECACHE_DONE cached={cached} converted={converted} errors={errors}"
+        );
+        std::process::exit(if errors == 0 { 0 } else { 1 });
+    }
+
     if let Some(pos) = args.iter().position(|a| a == "--render-cycles") {
         let out_raw = args
             .get(pos + 1)

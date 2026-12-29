@@ -190,7 +190,7 @@ pub fn draw_viewport_overlays(
         .fold(0.0f32, f32::max);
     let shade_str = match doc.viewport.shading_mode {
         ShadingMode::StandardPbr => "PBR",
-        ShadingMode::EndfieldNpr => "엔필드",
+        ShadingMode::EndfieldNpr => "엔드필드",
         ShadingMode::SilverPalace => "실버팰리스",
         ShadingMode::FemHeatmap => "변위 열지도",
         ShadingMode::SolidClay => "점토",

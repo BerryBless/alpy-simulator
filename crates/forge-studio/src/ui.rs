@@ -1,5 +1,5 @@
 use crate::catalog::{
-    CatalogConfig, CatalogIndex, CatalogSourceEntry, ModelFormat,
+    CatalogConfig, CatalogIndex, CatalogPresetGroup, CatalogSourceEntry, ModelFormat,
     convert_blend_to_cached_glb_cancellable, find_cached_blend_glb,
 };
 use crate::cycles_bridge::{
@@ -73,6 +73,7 @@ enum CatalogFormatFilter {
 struct CatalogUiState {
     index: CatalogIndex,
     search: String,
+    preset_search: String,
     source_filter: Option<String>,
     format_filter: CatalogFormatFilter,
     thumb_cache: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
@@ -84,6 +85,7 @@ impl CatalogUiState {
         Self {
             index: CatalogIndex::load_from_config(cfg),
             search: String::new(),
+            preset_search: String::new(),
             source_filter: None,
             format_filter: CatalogFormatFilter::All,
             thumb_cache: std::collections::HashMap::new(),
@@ -104,7 +106,7 @@ impl CatalogUiState {
         if let Some(entry) = self.thumb_cache.get(path) {
             return entry.as_ref().map(|h| h.id());
         }
-        if self.thumb_cache.len() >= 64 {
+        if self.thumb_cache.len() >= 256 {
             self.thumb_cache.clear();
         }
         let handle = image::open(path).ok().map(|img| {
@@ -672,7 +674,7 @@ fn draw_studio_top_bar(
             ui.label(RichText::new("셰이더").small().color(Color32::from_rgb(148, 166, 192)));
             for (mode, label, tip) in [
                 (ShadingMode::StandardPbr, "PBR", "표준 물리 기반 렌더링"),
-                (ShadingMode::EndfieldNpr, "엔필드", "엔드필드 HGRP 인게임 NPR 셰이더"),
+                (ShadingMode::EndfieldNpr, "엔드필드", "엔드필드 HGRP 인게임 NPR 셰이더"),
                 (ShadingMode::SilverPalace, "실버팰리스", "실버 팰리스 UE5 파스텔 PBR-Cel 셰이더"),
                 (ShadingMode::FemHeatmap, "열지도", "연조직 변위 0–32 mm 히트맵"),
             ] {
@@ -1472,8 +1474,8 @@ impl<'a> ForgeTabViewer<'a> {
                 .show(ui, |ui| {
                     let presets = [
                         ("alet_default", "알레트", "PBR · 연조직", ShadingMode::StandardPbr),
-                        ("endfield_xaihi", "엔필 자이히", "엔필드 NPR", ShadingMode::EndfieldNpr),
-                        ("silver_palace_faessy", "실팰 페시", "실버팰리스", ShadingMode::SilverPalace),
+                        ("endfield_xaihi", "엔드필드 자이히", "엔드필드 NPR", ShadingMode::EndfieldNpr),
+                        ("silver_palace_faessy", "실버팰리스 페시", "실버팰리스", ShadingMode::SilverPalace),
                         ("beacon_vrm", "비컨", "VRM 1.0", ShadingMode::StandardPbr),
                     ];
                     for (idx, (id, label, sub, rec_mode)) in presets.iter().enumerate() {
@@ -1525,6 +1527,142 @@ impl<'a> ForgeTabViewer<'a> {
                     .small()
                     .color(Color32::from_rgb(148, 166, 192)),
             );
+
+            ui.add_space(6.0);
+            let ef_presets = self.catalog.index.preset_indices(CatalogPresetGroup::Endfield);
+            let sp_presets = self
+                .catalog
+                .index
+                .preset_indices(CatalogPresetGroup::SilverPalace);
+            let mut clicked_preset_idx: Option<usize> = None;
+
+            if ef_presets.is_empty() && sp_presets.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "카탈로그 탭에서 로컬 폴더를 연결하면 엔드필드·실버 팰리스 전체 캐릭터가 자동으로 프리셋에 등록됩니다.",
+                    )
+                    .small()
+                    .color(Color32::from_rgb(142, 160, 186)),
+                );
+            } else {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("프리셋 검색:").small());
+                    ui.text_edit_singleline(&mut self.catalog.preset_search);
+                    if !self.catalog.preset_search.is_empty() && ui.small_button("×").clicked() {
+                        self.catalog.preset_search.clear();
+                    }
+                });
+                let pq = self.catalog.preset_search.trim().to_ascii_lowercase();
+                let ctx_clone = ui.ctx().clone();
+                let busy = self.bg_job.is_some();
+
+                for (group_title, id_salt, indices) in [
+                    (
+                        format!("엔드필드 전체 프리셋 ({}명)", ef_presets.len()),
+                        "outliner_endfield_presets",
+                        ef_presets,
+                    ),
+                    (
+                        format!("실버 팰리스 전체 프리셋 ({}명)", sp_presets.len()),
+                        "outliner_silver_palace_presets",
+                        sp_presets,
+                    ),
+                ] {
+                    if indices.is_empty() {
+                        continue;
+                    }
+                    let visible: Vec<usize> = if pq.is_empty() {
+                        indices
+                    } else {
+                        indices
+                            .into_iter()
+                            .filter(|&idx| self.catalog.index.items[idx].search_blob.contains(&pq))
+                            .collect()
+                    };
+                    egui::CollapsingHeader::new(group_title)
+                        .id_salt(id_salt)
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            if visible.is_empty() {
+                                ui.label(
+                                    RichText::new("검색 결과 없음")
+                                        .small()
+                                        .color(Color32::from_rgb(142, 156, 178)),
+                                );
+                                return;
+                            }
+                            egui::Grid::new(id_salt)
+                                .num_columns(2)
+                                .spacing([5.0, 5.0])
+                                .show(ui, |ui| {
+                                    for (pos, idx) in visible.iter().copied().enumerate() {
+                                        let thumb_path =
+                                            self.catalog.index.items[idx].thumb_path.clone();
+                                        let thumb_id = thumb_path
+                                            .as_ref()
+                                            .and_then(|p| self.catalog.thumb_for(&ctx_clone, p));
+                                        let it = &self.catalog.index.items[idx];
+                                        let label = it.short_preset_label();
+                                        let path_str = it.model_path.to_string_lossy().to_string();
+                                        let cached = if it.format == ModelFormat::Blend {
+                                            find_cached_blend_glb(&it.model_path)
+                                        } else {
+                                            None
+                                        };
+                                        let is_active = self.core.doc.actor_id == path_str
+                                            || cached.as_ref().is_some_and(|c| {
+                                                self.core.doc.actor_id
+                                                    == c.to_string_lossy().as_ref()
+                                            });
+                                        let ready = it.format != ModelFormat::Blend || cached.is_some();
+                                        let can_click = ready || !busy;
+                                        let sub = if is_active {
+                                            "적용됨"
+                                        } else if ready {
+                                            "즉시 로드"
+                                        } else {
+                                            "자동 변환"
+                                        };
+                                        let tip = format!(
+                                            "{}\n[{}] {}\n상태: {}",
+                                            it.name,
+                                            it.id,
+                                            path_str,
+                                            sub
+                                        );
+                                        let btn_text =
+                                            RichText::new(format!("{label}\n{sub}")).size(11.0);
+                                        let btn = if let Some(tid) = thumb_id {
+                                            egui::Button::image_and_text(
+                                                egui::load::SizedTexture::new(
+                                                    tid,
+                                                    egui::vec2(26.0, 26.0),
+                                                ),
+                                                btn_text,
+                                            )
+                                        } else {
+                                            egui::Button::new(btn_text)
+                                        }
+                                        .min_size(egui::vec2(108.0, 36.0))
+                                        .selected(is_active);
+                                        if ui
+                                            .add_enabled(can_click, btn)
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            clicked_preset_idx = Some(idx);
+                                        }
+                                        if pos % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        });
+                }
+            }
+            if let Some(idx) = clicked_preset_idx {
+                self.load_catalog_item(idx);
+            }
 
             ui.add_space(6.0);
             let extra_avatars: Vec<(String, PathBuf)> = self
@@ -1815,9 +1953,16 @@ impl<'a> ForgeTabViewer<'a> {
                         .and_then(|p| self.catalog.thumb_for(&ctx_clone, p));
                     let it = &self.catalog.index.items[idx];
                     let path_str = it.model_path.to_string_lossy().to_string();
-                    let is_active = self.core.doc.actor_id == path_str;
-                    let cached_blend = it.format == ModelFormat::Blend
-                        && find_cached_blend_glb(&it.model_path).is_some();
+                    let cached_glb = if it.format == ModelFormat::Blend {
+                        find_cached_blend_glb(&it.model_path)
+                    } else {
+                        None
+                    };
+                    let cached_blend = cached_glb.is_some();
+                    let is_active = self.core.doc.actor_id == path_str
+                        || cached_glb.as_ref().is_some_and(|c| {
+                            self.core.doc.actor_id == c.to_string_lossy().as_ref()
+                        });
 
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
@@ -1888,65 +2033,82 @@ impl<'a> ForgeTabViewer<'a> {
             });
 
         if let Some(idx) = clicked_load {
-            let it = &self.catalog.index.items[idx];
-            let p_low = it.model_path.to_string_lossy().to_ascii_lowercase();
-            let src_low = it.source_label.to_ascii_lowercase();
-            let pref_mode = if p_low.contains("silver_palace") || src_low.contains("실버") {
-                Some(ShadingMode::SilverPalace)
-            } else if p_low.contains("endfield") || src_low.contains("엔드필드") {
-                Some(ShadingMode::EndfieldNpr)
-            } else {
-                None
-            };
-            if it.format == ModelFormat::Blend {
-                if let Some(cached) = find_cached_blend_glb(&it.model_path) {
-                    self.pending_cmd.push(ForgeCommand::LoadActor {
-                        actor_id: cached.to_string_lossy().to_string(),
-                    });
-                    if let Some(mode) = pref_mode {
-                        self.pending_cmd.push(ForgeCommand::SetShadingMode { mode });
-                    }
-                    self.core.status_banner =
-                        format!("카탈로그 캐시 모델 즉시 불러오기: {}", it.name);
+            self.load_catalog_item(idx);
+        }
+    }
+
+    fn load_catalog_item(&mut self, idx: usize) {
+        let Some(it) = self.catalog.index.items.get(idx).cloned() else {
+            return;
+        };
+        let p_low = it.model_path.to_string_lossy().to_ascii_lowercase();
+        let src_low = it.source_label.to_ascii_lowercase();
+        let pref_mode = match it.preset_group() {
+            Some(CatalogPresetGroup::Endfield) => Some(ShadingMode::EndfieldNpr),
+            Some(CatalogPresetGroup::SilverPalace) => Some(ShadingMode::SilverPalace),
+            None => {
+                if p_low.contains("silver_palace") || src_low.contains("실버") {
+                    Some(ShadingMode::SilverPalace)
+                } else if p_low.contains("endfield") || src_low.contains("엔드필드") {
+                    Some(ShadingMode::EndfieldNpr)
                 } else {
-                    let blend_path = it.model_path.clone();
-                    let item_name = it.name.clone();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let cancel =
-                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let cancel_worker = std::sync::Arc::clone(&cancel);
-                    self.core.status_banner = format!(
-                        "Blender로 '{item_name}' (.blend -> .glb) 백그라운드 변환 중..."
-                    );
-                    let join = std::thread::spawn(move || {
-                        let res = convert_blend_to_cached_glb_cancellable(
-                            &blend_path,
-                            Some(&cancel_worker),
-                        )
-                        .map(|glb| BgJobOutcome::LoadConvertedActor {
-                            actor_path: glb.to_string_lossy().to_string(),
-                            message: format!(
-                                "카탈로그 '{item_name}' 변환 및 불러오기 완료 (캐시 저장됨)"
-                            ),
-                            preferred_shading: pref_mode,
-                        });
-                        let _ = tx.send(res);
-                    });
-                    *self.bg_job = Some(BgJobHandle {
-                        rx,
-                        cancel,
-                        join: Some(join),
-                    });
+                    None
                 }
-            } else {
-                self.pending_cmd.push(ForgeCommand::LoadActor {
-                    actor_id: it.model_path.to_string_lossy().to_string(),
-                });
-                if let Some(mode) = pref_mode {
-                    self.pending_cmd.push(ForgeCommand::SetShadingMode { mode });
-                }
-                self.core.status_banner = format!("카탈로그 모델 불러오는 중: {}", it.name);
             }
+        };
+        if it.format == ModelFormat::Blend {
+            if let Some(cached) = find_cached_blend_glb(&it.model_path) {
+                let mut cmds = vec![ForgeCommand::LoadActor {
+                    actor_id: cached.to_string_lossy().to_string(),
+                }];
+                if let Some(mode) = pref_mode {
+                    cmds.push(ForgeCommand::SetShadingMode { mode });
+                }
+                self.pending_cmd.push(ForgeCommand::Batch {
+                    label: format!("프리셋 불러오기: {}", it.short_preset_label()),
+                    commands: cmds,
+                });
+                self.core.status_banner =
+                    format!("프리셋 즉시 불러오기: {}", it.short_preset_label());
+            } else {
+                let blend_path = it.model_path.clone();
+                let item_name = it.short_preset_label();
+                let (tx, rx) = std::sync::mpsc::channel();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_worker = std::sync::Arc::clone(&cancel);
+                self.core.status_banner = format!(
+                    "Blender로 '{item_name}' (.blend -> .glb) 백그라운드 변환 중..."
+                );
+                let join = std::thread::spawn(move || {
+                    let res =
+                        convert_blend_to_cached_glb_cancellable(&blend_path, Some(&cancel_worker))
+                            .map(|glb| BgJobOutcome::LoadConvertedActor {
+                                actor_path: glb.to_string_lossy().to_string(),
+                                message: format!(
+                                    "프리셋 '{item_name}' 변환 및 불러오기 완료 (캐시 저장됨)"
+                                ),
+                                preferred_shading: pref_mode,
+                            });
+                    let _ = tx.send(res);
+                });
+                *self.bg_job = Some(BgJobHandle {
+                    rx,
+                    cancel,
+                    join: Some(join),
+                });
+            }
+        } else {
+            let mut cmds = vec![ForgeCommand::LoadActor {
+                actor_id: it.model_path.to_string_lossy().to_string(),
+            }];
+            if let Some(mode) = pref_mode {
+                cmds.push(ForgeCommand::SetShadingMode { mode });
+            }
+            self.pending_cmd.push(ForgeCommand::Batch {
+                label: format!("프리셋 불러오기: {}", it.short_preset_label()),
+                commands: cmds,
+            });
+            self.core.status_banner = format!("모델 불러오는 중: {}", it.short_preset_label());
         }
     }
 
@@ -2908,6 +3070,7 @@ pub fn run_interactive_gui_e2e(
     let mut catalog = CatalogUiState {
         index: CatalogIndex::load_from_config(CatalogConfig::default()),
         search: String::new(),
+        preset_search: String::new(),
         source_filter: None,
         format_filter: CatalogFormatFilter::All,
         thumb_cache: std::collections::HashMap::new(),
