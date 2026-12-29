@@ -251,4 +251,102 @@ pub fn draw_viewport_overlays(
         FontId::proportional(10.5),
         Color32::from_rgb(162, 180, 208),
     );
+
+    // 4. Bottom Always-Visible Quick Keycap Bar (1-second readable camera & tool shortcuts!)
+    let items: &[(&str, &str)] = match doc.viewport.nav_preset {
+        NavPreset::Unity => &[
+            ("우클릭+WASD/QE", "비행(Shift가속)"),
+            ("Alt+좌드래그", "회전"),
+            ("휠드래그", "이동"),
+            ("휠", "줌"),
+            ("F", "포커스"),
+            ("Space", "재생"),
+            ("1-6", "도구"),
+            ("Ctrl+Z/Y", "취소/복구"),
+            ("H", "전체 단축키"),
+        ],
+        NavPreset::Blender => &[
+            ("휠드래그", "회전"),
+            ("Shift+휠드래그", "이동"),
+            ("휠", "줌"),
+            ("F", "포커스"),
+            ("Space", "재생"),
+            ("1-6", "도구"),
+            ("Ctrl+Z/Y", "취소/복구"),
+            ("H", "전체 단축키"),
+        ],
+    };
+    let bar_h = 28.0;
+    let bar_margin = 10.0;
+    let max_bar_w = (rect.width() - bar_margin * 2.0).max(160.0);
+    let key_font = FontId::monospace(10.5);
+    let desc_font = FontId::proportional(10.5);
+
+    // Measure pills so the bar auto-fits cleanly without ever clipping off the viewport edge
+    let mut laid_out: Vec<(egui::Galley, egui::Galley, f32)> = Vec::new();
+    let mut total_w = 14.0f32;
+    for &(key_txt, desc_txt) in items {
+        let key_g = painter.layout_no_wrap(
+            key_txt.to_string(),
+            key_font.clone(),
+            Color32::from_rgb(236, 244, 255),
+        );
+        let desc_g = painter.layout_no_wrap(
+            desc_txt.to_string(),
+            desc_font.clone(),
+            Color32::from_rgb(176, 194, 218),
+        );
+        let pill_w = key_g.size().x + 10.0 + 4.0 + desc_g.size().x + 12.0;
+        if total_w + pill_w > max_bar_w && !laid_out.is_empty() {
+            break;
+        }
+        total_w += pill_w;
+        laid_out.push(((*key_g).clone(), (*desc_g).clone(), pill_w));
+    }
+
+    if !laid_out.is_empty() {
+        let bar_w = total_w.min(max_bar_w);
+        let bar_x = rect.left() + bar_margin;
+        let bar_y = rect.bottom() - bar_h - bar_margin;
+        let bar_rect = Rect::from_min_size(Pos2::new(bar_x, bar_y), EguiVec2::new(bar_w, bar_h));
+        painter.rect_filled(bar_rect, 7.0, Color32::from_rgba_unmultiplied(12, 16, 24, 214));
+        painter.rect_stroke(
+            bar_rect,
+            7.0,
+            Stroke::new(1.0, Color32::from_rgb(62, 76, 102)),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut cx = bar_rect.left() + 8.0;
+        let cy = bar_rect.center().y;
+        for (key_g, desc_g, pill_w) in laid_out {
+            let cap_w = key_g.size().x + 10.0;
+            let cap_h = 18.0;
+            let cap_rect = Rect::from_min_size(
+                Pos2::new(cx, cy - cap_h * 0.5),
+                EguiVec2::new(cap_w, cap_h),
+            );
+            painter.rect_filled(cap_rect, 4.0, Color32::from_rgb(36, 48, 70));
+            painter.rect_stroke(
+                cap_rect,
+                4.0,
+                Stroke::new(1.0, Color32::from_rgb(92, 124, 174)),
+                egui::StrokeKind::Inside,
+            );
+            let kw = key_g.size().x;
+            let kh = key_g.size().y;
+            painter.galley(
+                Pos2::new(cap_rect.left() + (cap_w - kw) * 0.5, cy - kh * 0.5),
+                std::sync::Arc::new(key_g),
+                Color32::from_rgb(236, 244, 255),
+            );
+            let dh = desc_g.size().y;
+            painter.galley(
+                Pos2::new(cap_rect.right() + 4.0, cy - dh * 0.5),
+                std::sync::Arc::new(desc_g),
+                Color32::from_rgb(176, 194, 218),
+            );
+            cx += pill_w;
+        }
+    }
 }

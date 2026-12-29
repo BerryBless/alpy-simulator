@@ -172,6 +172,7 @@ pub struct ForgeStudioApp {
     )>,
     blender_label: String,
     catalog: CatalogUiState,
+    show_shortcuts: bool,
 }
 
 impl Drop for ForgeStudioApp {
@@ -309,6 +310,7 @@ impl ForgeStudioApp {
             ext_mcp_jobs: Vec::new(),
             blender_label: "탐지 중...".to_string(),
             catalog: CatalogUiState::load_default(),
+            show_shortcuts: false,
         }
     }
 
@@ -444,6 +446,7 @@ impl ForgeStudioApp {
             &mut self.core,
             &mut self.pending_cmd,
             &mut self.physical_keys_down,
+            &mut self.show_shortcuts,
         );
     }
 
@@ -454,6 +457,7 @@ impl ForgeStudioApp {
             &mut self.pending_cmd,
             &self.session_path,
             self.http_bridge.as_ref(),
+            &mut self.show_shortcuts,
         );
     }
 }
@@ -465,6 +469,7 @@ fn apply_global_shortcuts(
     core: &mut StudioCore,
     pending_cmd: &mut Vec<ForgeCommand>,
     physical_keys_down: &mut HashSet<Key>,
+    show_shortcuts: &mut bool,
 ) {
     // Track physical key hold states for IME-immune WASD/Q/E camera fly (L03)
     ctx.input(|inp| {
@@ -536,6 +541,13 @@ fn apply_global_shortcuts(
             if let Err(e) = core.redo() {
                 core.status_banner = format!("다시실행 오류: {e}");
             }
+        } else if phys_pressed(Key::Escape) && *show_shortcuts {
+            *show_shortcuts = false;
+        } else if !inp.modifiers.ctrl
+            && !inp.modifiers.alt
+            && (phys_pressed(Key::H) || phys_pressed(Key::F1))
+        {
+            *show_shortcuts = !*show_shortcuts;
         } else if phys_pressed(Key::Space) {
             pending_cmd.push(ForgeCommand::SetPaused {
                 paused: !core.doc.timeline.paused,
@@ -598,6 +610,7 @@ fn draw_studio_top_bar(
     pending_cmd: &mut Vec<ForgeCommand>,
     session_path: &std::path::Path,
     http_bridge: Option<&LiveHttpBridge>,
+    show_shortcuts: &mut bool,
 ) {
     egui::Panel::top("forge_top_bar").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
@@ -767,6 +780,24 @@ fn draw_studio_top_bar(
                 }
             });
 
+            ui.separator();
+            if ui
+                .selectable_label(
+                    *show_shortcuts,
+                    RichText::new("단축키 [H]")
+                        .strong()
+                        .color(if *show_shortcuts {
+                            Color32::from_rgb(255, 224, 128)
+                        } else {
+                            Color32::from_rgb(138, 206, 255)
+                        }),
+                )
+                .on_hover_text("전체 단축키 안내 창 열기 / 닫기 (단축키 H 또는 F1)")
+                .clicked()
+            {
+                *show_shortcuts = !*show_shortcuts;
+            }
+
             if let Some(b) = http_bridge {
                 ui.separator();
                 ui.label(
@@ -777,6 +808,140 @@ fn draw_studio_top_bar(
             }
         });
     });
+}
+
+fn draw_shortcuts_window(
+    ctx: &egui::Context,
+    core: &StudioCore,
+    pending_cmd: &mut Vec<ForgeCommand>,
+    show_shortcuts: &mut bool,
+) {
+    if !*show_shortcuts {
+        return;
+    }
+    let mut open = *show_shortcuts;
+    egui::Window::new("단축키 안내 (H / F1)")
+        .id(egui::Id::NULL.with("forge_shortcuts_help_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .default_width(520.0)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let key_row = |ui: &mut egui::Ui, key: &str, desc: &str, active: bool| {
+                ui.horizontal(|ui| {
+                    let bg = if active {
+                        Color32::from_rgb(48, 86, 138)
+                    } else {
+                        Color32::from_rgb(32, 40, 56)
+                    };
+                    egui::Frame::NONE
+                        .fill(bg)
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if active {
+                                Color32::from_rgb(120, 192, 255)
+                            } else {
+                                Color32::from_rgb(76, 92, 122)
+                            },
+                        ))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(key)
+                                    .monospace()
+                                    .strong()
+                                    .color(Color32::from_rgb(236, 244, 255)),
+                            );
+                        });
+                });
+                ui.label(
+                    RichText::new(desc).color(if active {
+                        Color32::from_rgb(255, 232, 148)
+                    } else {
+                        Color32::from_rgb(208, 218, 234)
+                    }),
+                );
+                ui.end_row();
+            };
+
+            ui.horizontal(|ui| {
+                let mode_name = match core.doc.viewport.nav_preset {
+                    NavPreset::Unity => "Unity 모드 (기본)",
+                    NavPreset::Blender => "Blender 모드",
+                };
+                ui.label(
+                    RichText::new(format!("1. 카메라 조작 — 현재 {mode_name}"))
+                        .strong()
+                        .color(Color32::from_rgb(138, 206, 255)),
+                );
+                if ui.small_button("Unity / Blender 전환").clicked() {
+                    let next = match core.doc.viewport.nav_preset {
+                        NavPreset::Unity => NavPreset::Blender,
+                        NavPreset::Blender => NavPreset::Unity,
+                    };
+                    pending_cmd.push(ForgeCommand::SetNavPreset { preset: next });
+                }
+            });
+            egui::Grid::new(egui::Id::NULL.with("sc_cam_grid"))
+                .num_columns(2)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| match core.doc.viewport.nav_preset {
+                    NavPreset::Unity => {
+                        key_row(ui, "우클릭 드래그", "시점 둘러보기 (프리룩)", false);
+                        key_row(ui, "우클릭 + W/A/S/D", "전·좌·후·우 비행 이동 (Shift 누르면 가속)", false);
+                        key_row(ui, "우클릭 + Q / E", "카메라 하강 / 상승", false);
+                        key_row(ui, "Alt + 좌클릭 드래그", "캐릭터 중심 궤도 회전", false);
+                        key_row(ui, "중클릭(휠) 드래그", "화면 패닝 이동", false);
+                        key_row(ui, "마우스 휠", "확대 / 축소", false);
+                        key_row(ui, "F", "캐릭터 전신 포커스 (현미경 모드: 원점 리셋)", false);
+                    }
+                    NavPreset::Blender => {
+                        key_row(ui, "중클릭(휠) 드래그", "캐릭터 중심 궤도 회전", false);
+                        key_row(ui, "Shift + 중클릭 드래그", "화면 패닝 이동", false);
+                        key_row(ui, "마우스 휠", "확대 / 축소", false);
+                        key_row(ui, "F", "캐릭터 전신 포커스 (현미경 모드: 원점 리셋)", false);
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("2. 뷰포트 작업 도구 (숫자키 1–6 · 한영 전환 무관)")
+                    .strong()
+                    .color(Color32::from_rgb(138, 206, 255)),
+            );
+            let cur_tool = core.doc.viewport.active_tool;
+            egui::Grid::new(egui::Id::NULL.with("sc_tool_grid"))
+                .num_columns(2)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    key_row(ui, "1", "선택 — 클릭으로 뼈대(본) 선택", cur_tool == ViewportTool::Select);
+                    key_row(ui, "2", "찌르기 — 좌드래그로 연조직 실시간 터치·흔들기", cur_tool == ViewportTool::Poke);
+                    key_row(ui, "3", "압입 — 피부 눌림 (Shift+좌클릭: 나일론 올풀림)", cur_tool == ViewportTool::SkinDent);
+                    key_row(ui, "4", "의상 핀 — 실크 의상 정점 고정 및 당기기", cur_tool == ViewportTool::ClothPin);
+                    key_row(ui, "5", "바람 — 좌드래그로 머리카락·의상 돌풍", cur_tool == ViewportTool::HairWind);
+                    key_row(ui, "6", "본 포즈 — 선택한 본 3축 기즈모 회전", cur_tool == ViewportTool::BonePose);
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("3. 재생 · 편집 · 파일")
+                    .strong()
+                    .color(Color32::from_rgb(138, 206, 255)),
+            );
+            egui::Grid::new(egui::Id::NULL.with("sc_edit_grid"))
+                .num_columns(2)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    key_row(ui, "Space", "모션 재생 / 일시정지", false);
+                    key_row(ui, "Ctrl + Z", "실행취소 (Undo)", false);
+                    key_row(ui, "Ctrl + Y / Ctrl+Shift+Z", "다시실행 (Redo)", false);
+                    key_row(ui, "파일 드래그 앤 드롭", "FBX / VRM / GLB / OBJ / BLEND / BVH / ANIM 즉시 열기", false);
+                    key_row(ui, "H / F1 / Esc", "이 단축키 안내 창 열기 · 닫기", false);
+                });
+        });
+    *show_shortcuts = open;
 }
 
 struct ForgeTabViewer<'a> {
@@ -2648,6 +2813,8 @@ impl eframe::App for ForgeStudioApp {
             );
         }
 
+        draw_shortcuts_window(&ctx, &self.core, &mut self.pending_cmd, &mut self.show_shortcuts);
+
         self.process_pending_commands(&wgpu_state.device, &wgpu_state.queue);
         ctx.request_repaint();
     }
@@ -2696,6 +2863,7 @@ pub fn run_interactive_gui_e2e(
     let mut viewport_drag_owner: Option<PointerButton> = None;
     let mut camera_drag_start: Option<CameraState> = None;
     let mut physical_keys_down: HashSet<Key> = HashSet::new();
+    let mut show_shortcuts = false;
     let mut bg_job: Option<BgJobHandle> = None;
     let mut catalog = CatalogUiState {
         index: CatalogIndex::load_from_config(CatalogConfig::default()),
@@ -2735,8 +2903,21 @@ pub fn run_interactive_gui_e2e(
         let full_output = ctx.run_ui(raw, |ui| {
             let ctx_ref = ui.ctx().clone();
             // H-07: Invoke the EXACT shared production shortcut handler & top bar!
-            apply_global_shortcuts(&ctx_ref, core, &mut pending_cmd, &mut physical_keys_down);
-            draw_studio_top_bar(ui, core, &mut pending_cmd, &e2e_session_path, None);
+            apply_global_shortcuts(
+                &ctx_ref,
+                core,
+                &mut pending_cmd,
+                &mut physical_keys_down,
+                &mut show_shortcuts,
+            );
+            draw_studio_top_bar(
+                ui,
+                core,
+                &mut pending_cmd,
+                &e2e_session_path,
+                None,
+                &mut show_shortcuts,
+            );
 
             for c in std::mem::take(&mut pending_cmd) {
                 let _ = core.execute(c, ActionSource::Human);
@@ -2767,6 +2948,7 @@ pub fn run_interactive_gui_e2e(
                 .style(dock_style)
                 .show_inside(ui, &mut viewer);
             vp_rect = viewer.last_viewport_rect;
+            draw_shortcuts_window(&ctx_ref, core, &mut pending_cmd, &mut show_shortcuts);
 
             for c in std::mem::take(&mut pending_cmd) {
                 let _ = core.execute(c, ActionSource::Human);
