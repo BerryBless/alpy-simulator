@@ -1,0 +1,1913 @@
+use crate::cycles_bridge::{
+    PosedSceneSnapshot, find_blender_executable, query_blender_version_cancellable,
+    render_snapshot_cycles_cancellable, verify_external_mcp_host_roundtrip_cancellable,
+};
+use crate::font::{apply_pro_dcc_theme, configure_korean_fonts};
+use crate::gizmo::draw_viewport_overlays;
+use crate::studio_state::{StudioCore, StudioMcpAdapter};
+use egui::{Color32, Key, PointerButton, RichText, TextureId};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_plot::{Legend, Line, Plot, PlotPoints};
+use forge_assets::BuiltinAssetPaths;
+use forge_core::{
+    ActionSource, BODY_CHANNEL_LABELS_KO, BODY_PRESET_NAMES, CameraState, ForgeCommand,
+    ForgeDocument, ForgeRanges, HairPreset, LightingPreset, MotionClipId, NavPreset,
+    SOFT_REGION_LABELS_KO, ShadingMode, SoftPhysicsPreset, SpecimenKind, TextileKind, ViewportTool,
+};
+use forge_mcp::{
+    ExternalMcpCallArgs, ExternalMcpHost, JsonRpcResponse, LiveHttpBridge, RpcGate,
+    dispatch_jsonrpc,
+};
+use forge_physics::{
+    OPTICS_PRESET_SPANS_MM, VTUBER_EXPRESSION_NAMES, VTUBER_VOWEL_NAMES, WAVEFORM_LEN,
+    compute_scale_bar, format_length_mm, specimen_profile,
+};
+use forge_render::ForgeRenderer;
+use glam::Vec2;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockTab {
+    Outliner,
+    Viewport,
+    InspectorSoft,
+    InspectorHairCloth,
+    InspectorBody,
+    InspectorMotion,
+    InspectorVtuber,
+    InspectorOptics,
+    InspectorExt,
+    TimelineWaveform,
+    AiActionLog,
+}
+
+impl DockTab {
+    fn title(self) -> &'static str {
+        match self {
+            DockTab::Outliner => "씬 아웃라이너",
+            DockTab::Viewport => "3D 뷰포트",
+            DockTab::InspectorSoft => "연조직 (240 Hz)",
+            DockTab::InspectorHairCloth => "헤어 · 의상",
+            DockTab::InspectorBody => "체형 (14ch)",
+            DockTab::InspectorMotion => "모션 · 무기",
+            DockTab::InspectorVtuber => "VTuber 표정",
+            DockTab::InspectorOptics => "2m–2µm 현미경",
+            DockTab::InspectorExt => "확장 · MCP",
+            DockTab::TimelineWaveform => "타임라인 & 파형",
+            DockTab::AiActionLog => "AI 작업 로그",
+        }
+    }
+}
+
+struct BgJobHandle {
+    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl BgJobHandle {
+    fn cancel_and_join(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub struct ForgeStudioApp {
+    core: StudioCore,
+    renderer: ForgeRenderer,
+    viewport_tex_id: TextureId,
+    dock_state: DockState<DockTab>,
+    http_bridge: Option<LiveHttpBridge>,
+    last_frame: Instant,
+    fps_smooth: f32,
+    pending_cmd: Vec<ForgeCommand>,
+    session_path: PathBuf,
+    viewport_drag_owner: Option<PointerButton>,
+    camera_drag_start: Option<CameraState>,
+    physical_keys_down: HashSet<Key>,
+    bg_job: Option<BgJobHandle>,
+    blender_probe_rx: Option<std::sync::mpsc::Receiver<String>>,
+    blender_probe_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    blender_probe_join: Option<std::thread::JoinHandle<()>>,
+    ext_mcp_jobs: Vec<(
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::thread::JoinHandle<()>,
+    )>,
+    blender_label: String,
+}
+
+impl Drop for ForgeStudioApp {
+    fn drop(&mut self) {
+        // M-05: Signal cancellation and join EVERY active background Cycles, Blender-probe, and
+        // live external-MCP thread so `ChildGuard` kills & reaps all subprocesses and cleans tempdirs!
+        if let Some(mut job) = self.bg_job.take() {
+            job.cancel_and_join();
+        }
+        self.blender_probe_cancel
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(j) = self.blender_probe_join.take() {
+            let _ = j.join();
+        }
+        for (cancel, j) in self.ext_mcp_jobs.drain(..) {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = j.join();
+        }
+    }
+}
+
+impl ForgeStudioApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, bridge_port: Option<u16>) -> Self {
+        configure_korean_fonts(&cc.egui_ctx);
+        apply_pro_dcc_theme(&cc.egui_ctx);
+
+        let wgpu_state = cc
+            .wgpu_render_state
+            .as_ref()
+            .expect("eframe must run with wgpu backend");
+        let adapter_info = wgpu_state.adapter.get_info();
+        // H04: Graceful startup fallback if default assets are missing (never panics!)
+        let mut core = StudioCore::new_with_fallback(
+            adapter_info.name,
+            format!("{:?}", adapter_info.backend),
+        );
+
+        let mut renderer = ForgeRenderer::new(&wgpu_state.device, &wgpu_state.queue, 1024, 640);
+        renderer.upload_actor(&wgpu_state.device, &wgpu_state.queue, &core.sim.actor);
+        core.actor_dirty_for_gpu = false;
+
+        let viewport_tex_id = wgpu_state.renderer.write().register_native_texture(
+            &wgpu_state.device,
+            &renderer.targets.resolve_view,
+            wgpu::FilterMode::Linear,
+        );
+
+        // L-01: Blender 5.0 5-Zone Layout:
+        // Left Outliner (full height) | Center Viewport (top) + Timeline/AiLog (bottom ONLY under viewport!) | Right Inspector (full height)
+        let mut dock_state = DockState::new(vec![DockTab::Viewport]);
+        let surface = dock_state.main_surface_mut();
+        let [center_left, _right] = surface.split_right(
+            NodeIndex::root(),
+            0.76,
+            vec![
+                DockTab::InspectorSoft,
+                DockTab::InspectorHairCloth,
+                DockTab::InspectorBody,
+                DockTab::InspectorMotion,
+                DockTab::InspectorVtuber,
+                DockTab::InspectorOptics,
+                DockTab::InspectorExt,
+            ],
+        );
+        let [viewport_idx, _left] =
+            surface.split_left(center_left, 0.24, vec![DockTab::Outliner]);
+        let [_, _bottom] = surface.split_below(
+            viewport_idx,
+            0.74,
+            vec![DockTab::TimelineWaveform, DockTab::AiActionLog],
+        );
+
+        // H-02: NEVER print the Bearer auth token to stderr/stdout! Persist atomically and verify result!
+        let http_bridge = bridge_port.and_then(|p| {
+            let b = LiveHttpBridge::start(p).ok()?;
+            let token_dir = PathBuf::from("Sessions");
+            let save_res = std::fs::create_dir_all(&token_dir).and_then(|_| {
+                let token_path = token_dir.join(".mcp_bridge_token");
+                let mut tmp = tempfile::NamedTempFile::new_in(&token_dir)?;
+                use std::io::Write;
+                tmp.write_all(b.auth_token.as_bytes())?;
+                tmp.as_file().sync_all()?;
+                tmp.persist(&token_path).map_err(|e| e.error)?;
+                Ok(())
+            });
+            match save_res {
+                Ok(()) => eprintln!(
+                    "FORGE_MCP_HTTP_BRIDGE listening on http://{} (Bearer token saved to Sessions/.mcp_bridge_token)",
+                    b.bound_addr
+                ),
+                Err(e) => eprintln!(
+                    "FORGE_MCP_HTTP_BRIDGE listening on http://{} (WARNING: failed to save Bearer token file: {e})",
+                    b.bound_addr
+                ),
+            }
+            Some(b)
+        });
+        let session_path = PathBuf::from("Sessions").join("last_session.forge.json");
+        // L-01 + M-05: Probe Blender version asynchronously with cancellation support on shutdown!
+        let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+        let probe_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe_cancel_worker = std::sync::Arc::clone(&probe_cancel);
+        let probe_join = std::thread::spawn(move || {
+            let label = find_blender_executable()
+                .and_then(|p| query_blender_version_cancellable(&p, Some(&probe_cancel_worker)).ok())
+                .unwrap_or_else(|| "미탐지 (FORGE_BLENDER_EXE 설정 가능)".to_string());
+            let _ = probe_tx.send(label);
+        });
+
+        Self {
+            core,
+            renderer,
+            viewport_tex_id,
+            dock_state,
+            http_bridge,
+            last_frame: Instant::now(),
+            fps_smooth: 60.0,
+            pending_cmd: Vec::new(),
+            session_path,
+            viewport_drag_owner: None,
+            camera_drag_start: None,
+            physical_keys_down: HashSet::new(),
+            bg_job: None,
+            blender_probe_rx: Some(probe_rx),
+            blender_probe_cancel: probe_cancel,
+            blender_probe_join: Some(probe_join),
+            ext_mcp_jobs: Vec::new(),
+            blender_label: "탐지 중...".to_string(),
+        }
+    }
+
+    fn process_pending_commands(&mut self, wgpu_state: &egui_wgpu::RenderState) {
+        let cmds = std::mem::take(&mut self.pending_cmd);
+        for c in cmds {
+            if let Err(err) = self.core.execute(c, ActionSource::Human) {
+                self.core.status_banner = format!("오류: {err}");
+            }
+        }
+        if self.core.actor_dirty_for_gpu {
+            self.renderer
+                .upload_actor(&wgpu_state.device, &wgpu_state.queue, &self.core.sim.actor);
+            self.core.actor_dirty_for_gpu = false;
+        }
+        if self.core.weapon_dirty_for_gpu {
+            self.renderer.upload_weapon_prop(
+                &wgpu_state.device,
+                &wgpu_state.queue,
+                self.core.loaded_weapon.clone(),
+            );
+            self.core.weapon_dirty_for_gpu = false;
+        }
+    }
+
+    fn poll_live_mcp_bridge(&mut self, wgpu_state: &egui_wgpu::RenderState) {
+        let Some(bridge) = self.http_bridge.as_ref() else {
+            return;
+        };
+        while let Ok(pending) = bridge.rx.try_recv() {
+            // M4-06: Skip any RPC whose HTTP request already timed out before starting!
+            {
+                let g = pending.gate.lock().unwrap_or_else(|e| e.into_inner());
+                if *g == RpcGate::TimedOut {
+                    continue;
+                }
+            }
+            // H05: Never block the UI render loop waiting on an external MCP subprocess!
+            if pending.request.method == "tools/call"
+                && pending
+                    .request
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    == Some("forge_call_external_mcp")
+            {
+                let id = pending.request.id.clone();
+                let args_val = pending
+                    .request
+                    .params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_default();
+                let parsed: Result<ExternalMcpCallArgs, _> = serde_json::from_value(args_val);
+                let reply = pending.reply;
+                match parsed {
+                    Ok(args) => {
+                        let cfg = self
+                            .core
+                            .trusted_mcps
+                            .servers
+                            .iter()
+                            .find(|s| s.name == args.server_name)
+                            .cloned();
+                        let cancel_ext =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel_worker = std::sync::Arc::clone(&cancel_ext);
+                        let join = std::thread::spawn(move || {
+                            let resp = match cfg {
+                                Some(server_cfg) => {
+                                    match ExternalMcpHost::call_tool_cancellable(
+                                        &server_cfg,
+                                        &args.tool_name,
+                                        args.arguments,
+                                        std::time::Duration::from_secs(15),
+                                        Some(&cancel_worker),
+                                    ) {
+                                        Ok(v) => {
+                                            let txt = serde_json::to_string_pretty(&v)
+                                                .unwrap_or_else(|_| v.to_string());
+                                            JsonRpcResponse::ok(
+                                                id,
+                                                serde_json::json!({
+                                                    "content": [{ "type": "text", "text": txt }],
+                                                    "structuredContent": v,
+                                                    "isError": false
+                                                }),
+                                            )
+                                        }
+                                        Err(e) => JsonRpcResponse::ok(
+                                            id,
+                                            serde_json::json!({
+                                                "content": [{ "type": "text", "text": format!("ERROR: {e}") }],
+                                                "isError": true
+                                            }),
+                                        ),
+                                    }
+                                }
+                                None => JsonRpcResponse::ok(
+                                    id,
+                                    serde_json::json!({
+                                        "content": [{ "type": "text", "text": format!("ERROR: unknown external MCP '{}' in trusted_mcp_hosts.json", args.server_name) }],
+                                        "isError": true
+                                    }),
+                                ),
+                            };
+                            let _ = reply.send(resp);
+                        });
+                        self.ext_mcp_jobs.push((cancel_ext, join));
+                    }
+                    Err(e) => {
+                        let _ = reply.send(JsonRpcResponse::err(
+                            id,
+                            -32602,
+                            format!("invalid args: {e}"),
+                        ));
+                    }
+                }
+                continue;
+            }
+            let mut adapter = StudioMcpAdapter {
+                core: &mut self.core,
+                renderer: &mut self.renderer,
+                device: &wgpu_state.device,
+                queue: &wgpu_state.queue,
+                gate: Some(&pending.gate),
+            };
+            let resp = dispatch_jsonrpc(&pending.request, &mut adapter);
+            let _ = pending.reply.send(resp);
+        }
+    }
+
+    fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
+        // Track physical key hold states for IME-immune WASD/Q/E camera fly (L03)
+        ctx.input(|inp| {
+            for ev in &inp.events {
+                if let egui::Event::Key {
+                    key,
+                    physical_key,
+                    pressed,
+                    ..
+                } = ev
+                {
+                    let k = physical_key.unwrap_or(*key);
+                    if *pressed {
+                        self.physical_keys_down.insert(k);
+                    } else {
+                        self.physical_keys_down.remove(&k);
+                    }
+                }
+            }
+        });
+
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|inp| {
+            let phys_pressed = |target: Key| -> bool {
+                inp.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::Key {
+                            key,
+                            physical_key,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        } if *key == target || *physical_key == Some(target)
+                    )
+                })
+            };
+
+            if inp.modifiers.ctrl && phys_pressed(Key::Z) {
+                if inp.modifiers.shift {
+                    if let Err(e) = self.core.redo() {
+                        self.core.status_banner = format!("다시실행 오류: {e}");
+                    }
+                } else if let Err(e) = self.core.undo() {
+                    self.core.status_banner = format!("실행취소 오류: {e}");
+                }
+            } else if inp.modifiers.ctrl && phys_pressed(Key::Y) {
+                if let Err(e) = self.core.redo() {
+                    self.core.status_banner = format!("다시실행 오류: {e}");
+                }
+            } else if phys_pressed(Key::Space) {
+                self.pending_cmd.push(ForgeCommand::SetPaused {
+                    paused: !self.core.doc.timeline.paused,
+                });
+            } else if self.core.doc.optics.enabled {
+                // M-10: In Optical Bench mode, NEVER route `F` or `Q/W/E/R/T/Z` to hidden character camera/tools!
+                // Pressing `F` cleanly resets the optical bench view instead.
+                if phys_pressed(Key::F) {
+                    let mut op = self.core.doc.optics.clone();
+                    op.pan_mm = [0.0, 0.0, 0.0];
+                    op.yaw_rad = 0.0;
+                    op.pitch_rad = 0.0;
+                    op.span_mm = 24.0;
+                    self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+                }
+            } else if phys_pressed(Key::F) {
+                let (bmin, bmax) = self.core.sim.compute_world_bounds();
+                let mut focused = self.core.camera.clone();
+                focused.focus_bounds(bmin, bmax);
+                self.pending_cmd.push(ForgeCommand::SetCamera {
+                    camera: focused.state,
+                });
+            } else if !inp.pointer.button_down(PointerButton::Secondary) {
+                if phys_pressed(Key::Q) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::Select,
+                    });
+                } else if phys_pressed(Key::W) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::Poke,
+                    });
+                } else if phys_pressed(Key::E) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::SkinDent,
+                    });
+                } else if phys_pressed(Key::R) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::ClothPin,
+                    });
+                } else if phys_pressed(Key::T) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::HairWind,
+                    });
+                } else if phys_pressed(Key::Z) {
+                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
+                        tool: ViewportTool::BonePose,
+                    });
+                }
+            }
+        });
+    }
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("forge_top_bar").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("PHYSICS FORGE STUDIO")
+                        .strong()
+                        .color(Color32::from_rgb(106, 188, 255)),
+                );
+                ui.separator();
+
+                if ui.button("파일 열기").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                        .pick_file()
+                {
+                    self.pending_cmd.push(ForgeCommand::LoadActor {
+                        actor_id: path.to_string_lossy().to_string(),
+                    });
+                }
+                if ui.button("세션 저장").clicked() {
+                    self.core.doc.camera = self.core.camera.state.clone();
+                    self.core.doc.normalize_for_save();
+                    match self.core.doc.save_atomic(&self.session_path) {
+                        Ok(()) => self.core.status_banner = "세션 안전 저장 완료".into(),
+                        Err(e) => self.core.status_banner = format!("저장 실패: {e}"),
+                    }
+                }
+                if ui.button("세션 불러오기").clicked() {
+                    match ForgeDocument::load_strict(&self.session_path) {
+                        Ok(d) => self.pending_cmd.push(ForgeCommand::ReplaceDocument {
+                            document: Box::new(d),
+                        }),
+                        Err(e) => self.core.status_banner = format!("불러오기 실패: {e}"),
+                    }
+                }
+
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        self.core.stack.can_undo(),
+                        egui::Button::new(format!("↩ 실행취소 ({})", self.core.stack.undo_len())),
+                    )
+                    .clicked()
+                {
+                    if let Err(e) = self.core.undo() {
+                        self.core.status_banner = format!("실행취소 오류: {e}");
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        self.core.stack.can_redo(),
+                        egui::Button::new(format!("↪ 다시실행 ({})", self.core.stack.redo_len())),
+                    )
+                    .clicked()
+                {
+                    if let Err(e) = self.core.redo() {
+                        self.core.status_banner = format!("다시실행 오류: {e}");
+                    }
+                }
+
+                ui.separator();
+                for (mode, label) in [
+                    (ShadingMode::StandardPbr, "PBR"),
+                    (ShadingMode::EndfieldNpr, "Endfield"),
+                    (ShadingMode::SilverPalace, "Silver"),
+                    (ShadingMode::FemHeatmap, "변위 열지도"),
+                    (ShadingMode::SolidClay, "점토"),
+                    (ShadingMode::Wireframe, "와이어"),
+                ] {
+                    if ui
+                        .selectable_label(self.core.doc.viewport.shading_mode == mode, label)
+                        .clicked()
+                    {
+                        self.pending_cmd
+                            .push(ForgeCommand::SetShadingMode { mode });
+                    }
+                }
+
+                ui.separator();
+                let mut bones = self.core.doc.viewport.show_bones;
+                let mut nodes = self.core.doc.viewport.show_soft_nodes;
+                let mut com = self.core.doc.viewport.show_com_fulcrum;
+                if ui.checkbox(&mut bones, "뼈대").changed() {
+                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: Some(bones),
+                        show_soft_nodes: None,
+                        show_com_fulcrum: None,
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+                if ui.checkbox(&mut nodes, "노드").changed() {
+                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: None,
+                        show_soft_nodes: Some(nodes),
+                        show_com_fulcrum: None,
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+                if ui.checkbox(&mut com, "CoM/지지면").changed() {
+                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: None,
+                        show_soft_nodes: None,
+                        show_com_fulcrum: Some(com),
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+
+                ui.separator();
+                for (tool, label) in [
+                    (ViewportTool::Select, "선택[Q]"),
+                    (ViewportTool::Poke, "찌르기[W]"),
+                    (ViewportTool::SkinDent, "압입[E]"),
+                    (ViewportTool::ClothPin, "핀[R]"),
+                    (ViewportTool::HairWind, "바람[T]"),
+                    (ViewportTool::BonePose, "포즈[Z]"),
+                ] {
+                    if ui
+                        .selectable_label(self.core.doc.viewport.active_tool == tool, label)
+                        .clicked()
+                    {
+                        self.pending_cmd
+                            .push(ForgeCommand::SetActiveTool { tool });
+                    }
+                }
+
+                ui.separator();
+                let nav_label = match self.core.doc.viewport.nav_preset {
+                    NavPreset::Unity => "조작: Unity(기본)",
+                    NavPreset::Blender => "조작: Blender",
+                };
+                if ui.button(nav_label).clicked() {
+                    let next = match self.core.doc.viewport.nav_preset {
+                        NavPreset::Unity => NavPreset::Blender,
+                        NavPreset::Blender => NavPreset::Unity,
+                    };
+                    self.pending_cmd
+                        .push(ForgeCommand::SetNavPreset { preset: next });
+                }
+
+                if let Some(b) = &self.http_bridge {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("MCP Live: {}", b.bound_addr))
+                            .color(Color32::from_rgb(95, 224, 150))
+                            .small(),
+                    );
+                }
+            });
+        });
+    }
+}
+
+struct ForgeTabViewer<'a> {
+    core: &'a mut StudioCore,
+    renderer: &'a mut ForgeRenderer,
+    viewport_tex_id: TextureId,
+    wgpu_state: &'a egui_wgpu::RenderState,
+    pending_cmd: &'a mut Vec<ForgeCommand>,
+    viewport_drag_owner: &'a mut Option<PointerButton>,
+    camera_drag_start: &'a mut Option<CameraState>,
+    physical_keys_down: &'a HashSet<Key>,
+    bg_job: &'a mut Option<BgJobHandle>,
+    blender_label: &'a str,
+    fps: f32,
+    dt: f32,
+}
+
+impl<'a> TabViewer for ForgeTabViewer<'a> {
+    type Tab = DockTab;
+
+    fn id(&mut self, tab: &mut Self::Tab) -> egui::Id {
+        egui::Id::NULL.with(*tab as u8)
+    }
+
+    fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
+        tab.title().into()
+    }
+
+    fn scroll_bars(&self, tab: &Self::Tab) -> [bool; 2] {
+        if *tab == DockTab::Viewport {
+            [false, false]
+        } else {
+            [false, true]
+        }
+    }
+
+    fn clear_background(&self, tab: &Self::Tab) -> bool {
+        *tab != DockTab::Viewport
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        match tab {
+            DockTab::Viewport => self.ui_viewport(ui),
+            DockTab::Outliner => self.ui_outliner(ui),
+            DockTab::InspectorSoft => self.ui_inspector_soft(ui),
+            DockTab::InspectorHairCloth => self.ui_inspector_hair_cloth(ui),
+            DockTab::InspectorBody => self.ui_inspector_body(ui),
+            DockTab::InspectorMotion => self.ui_inspector_motion(ui),
+            DockTab::InspectorVtuber => self.ui_inspector_vtuber(ui),
+            DockTab::InspectorOptics => self.ui_inspector_optics(ui),
+            DockTab::InspectorExt => self.ui_inspector_ext(ui),
+            DockTab::TimelineWaveform => self.ui_timeline_waveform(ui),
+            DockTab::AiActionLog => self.ui_ai_log(ui),
+        }
+    }
+}
+
+impl<'a> ForgeTabViewer<'a> {
+    fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let ppp = ui.ctx().pixels_per_point();
+        let px_w = (rect.width() * ppp).round().max(64.0) as u32;
+        let px_h = (rect.height() * ppp).round().max(64.0) as u32;
+
+        if self.renderer.resize_if_needed(&self.wgpu_state.device, px_w, px_h) {
+            self.wgpu_state
+                .renderer
+                .write()
+                .update_egui_texture_from_wgpu_texture(
+                    &self.wgpu_state.device,
+                    &self.renderer.targets.resolve_view,
+                    wgpu::FilterMode::Linear,
+                    self.viewport_tex_id,
+                );
+        }
+
+        // Render live 3D frame into 4x MSAA offscreen texture
+        self.renderer.render_frame(
+            &self.wgpu_state.device,
+            &self.wgpu_state.queue,
+            &self.core.camera,
+            &self.core.doc,
+            &self.core.sim,
+        );
+
+        let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        ui.painter().image(
+            self.viewport_tex_id,
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+
+        // M-10: Completely isolate Optical Bench viewport input from character camera & character editing tools!
+        let inp = ui.input(|i| i.clone());
+        if self.core.doc.optics.enabled {
+            *self.viewport_drag_owner = None;
+            *self.camera_drag_start = None;
+            if resp.hovered() {
+                let scroll = inp.smooth_scroll_delta.y;
+                if scroll.abs() > 0.01 {
+                    let mut op = self.core.doc.optics.clone();
+                    let factor = 0.85_f64.powf(scroll as f64 * 0.08);
+                    op.span_mm = (op.span_mm * factor).clamp(
+                        ForgeRanges::MIN_OPTICS_SPAN_MM,
+                        ForgeRanges::MAX_OPTICS_SPAN_MM,
+                    );
+                    self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+                }
+                if inp.pointer.primary_down() {
+                    let delta = Vec2::new(inp.pointer.delta().x, inp.pointer.delta().y);
+                    if delta.length_squared() > 0.0 {
+                        let mut op = self.core.doc.optics.clone();
+                        let mm_per_px = op.span_mm / rect.height().max(1.0) as f64;
+                        op.pan_mm[0] = (op.pan_mm[0] - delta.x as f64 * mm_per_px).clamp(-500.0, 500.0);
+                        op.pan_mm[1] = (op.pan_mm[1] + delta.y as f64 * mm_per_px).clamp(-500.0, 500.0);
+                        self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+                    }
+                } else if inp.pointer.secondary_down() {
+                    let delta = Vec2::new(inp.pointer.delta().x, inp.pointer.delta().y);
+                    if delta.length_squared() > 0.0 {
+                        let mut op = self.core.doc.optics.clone();
+                        op.yaw_rad = (op.yaw_rad + delta.x * 0.006).clamp(-std::f32::consts::PI, std::f32::consts::PI);
+                        op.pitch_rad = (op.pitch_rad + delta.y * 0.006).clamp(-1.4, 1.4);
+                        self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+                    }
+                }
+            }
+            let bar = compute_scale_bar(
+                self.core.doc.optics.span_mm,
+                rect.width().round().max(1.0) as u32,
+                rect.height().round().max(1.0) as u32,
+            );
+            let prof = specimen_profile(self.core.doc.optics.specimen);
+            let hud_pos = egui::pos2(rect.left() + 36.0, rect.bottom() - 62.0);
+            let scale_str = if bar.label.is_empty() {
+                "숨김".to_string()
+            } else {
+                bar.label
+            };
+            ui.painter().text(
+                hud_pos,
+                egui::Align2::LEFT_BOTTOM,
+                format!(
+                    "{}  |  스케일 {}  |  시야 {}  |  Lift 2^{}",
+                    prof.label_ko, scale_str, bar.span_label, bar.lift_exponent
+                ),
+                egui::FontId::proportional(13.0),
+                Color32::from_rgb(245, 248, 255),
+            );
+            return;
+        }
+
+        // Scoped Unity-Easy / Blender Camera & Authoring Controls:
+        // - L02: Lock drag ownership ONLY when None (second button never hijacks!)
+        // - M03: Commit human camera changes onto unified Undo/Redo stack on release!
+        // - L03: Use physical_keys_down for IME-immune WASD/Q/E camera fly!
+        if resp.hovered() {
+            let scroll = inp.smooth_scroll_delta.y;
+            if scroll.abs() > 0.01 {
+                let mut zoomed = self.core.camera.clone();
+                zoomed.zoom(scroll);
+                self.pending_cmd.push(ForgeCommand::SetCamera {
+                    camera: zoomed.state,
+                });
+            }
+            if self.viewport_drag_owner.is_none() {
+                for btn in [
+                    PointerButton::Primary,
+                    PointerButton::Middle,
+                    PointerButton::Secondary,
+                ] {
+                    if inp.pointer.button_pressed(btn) {
+                        *self.viewport_drag_owner = Some(btn);
+                        *self.camera_drag_start = Some(self.core.camera.state.clone());
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(owned) = *self.viewport_drag_owner
+            && !inp.pointer.button_down(owned)
+        {
+            *self.viewport_drag_owner = None;
+            if let Some(start_cam) = self.camera_drag_start.take()
+                && start_cam != self.core.camera.state
+            {
+                let end_cam = self.core.camera.state.clone();
+                self.core.doc.camera = start_cam;
+                self.pending_cmd.push(ForgeCommand::SetCamera { camera: end_cam });
+            }
+        }
+
+        if let Some(owned) = *self.viewport_drag_owner {
+            let delta = Vec2::new(inp.pointer.delta().x, inp.pointer.delta().y);
+            match self.core.doc.viewport.nav_preset {
+                NavPreset::Unity => match owned {
+                    PointerButton::Secondary => {
+                        if delta.length_squared() > 0.0 {
+                            self.core.camera.freelook(delta);
+                        }
+                        let fwd = (self.physical_keys_down.contains(&Key::W) as i32
+                            - self.physical_keys_down.contains(&Key::S) as i32)
+                            as f32;
+                        let right = (self.physical_keys_down.contains(&Key::D) as i32
+                            - self.physical_keys_down.contains(&Key::A) as i32)
+                            as f32;
+                        let up = (self.physical_keys_down.contains(&Key::E) as i32
+                            - self.physical_keys_down.contains(&Key::Q) as i32)
+                            as f32;
+                        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+                            self.core
+                                .camera
+                                .fly(fwd, right, up, self.dt, inp.modifiers.shift);
+                        }
+                    }
+                    PointerButton::Middle => {
+                        self.core.camera.pan(delta, rect.height());
+                    }
+                    PointerButton::Primary => {
+                        if inp.modifiers.alt {
+                            self.core.camera.orbit(delta);
+                        } else {
+                            self.handle_viewport_lmb_tool(rect, &inp, delta);
+                        }
+                    }
+                    _ => {}
+                },
+                NavPreset::Blender => match owned {
+                    PointerButton::Middle => {
+                        if inp.modifiers.shift {
+                            self.core.camera.pan(delta, rect.height());
+                        } else {
+                            self.core.camera.orbit(delta);
+                        }
+                    }
+                    PointerButton::Primary => {
+                        self.handle_viewport_lmb_tool(rect, &inp, delta);
+                    }
+                    _ => {}
+                },
+            }
+        }
+
+        draw_viewport_overlays(
+            ui.painter(),
+            rect,
+            &self.core.camera,
+            &self.core.doc,
+            &self.core.sim,
+            self.core.selected_bone,
+            self.fps,
+        );
+    }
+
+    fn handle_viewport_lmb_tool(&mut self, rect: egui::Rect, inp: &egui::InputState, delta: Vec2) {
+        let Some(pos) = inp.pointer.interact_pos() else {
+            return;
+        };
+        let uv = Vec2::new(
+            ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+            ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0),
+        );
+        let aspect = rect.width() / rect.height().max(1.0);
+        let (ray_o, ray_d) = self.core.camera.screen_ray(uv, aspect);
+
+        match self.core.doc.viewport.active_tool {
+            ViewportTool::Select => {
+                // Interactive ray-to-bone picking for Select [Q]
+                if inp.pointer.button_pressed(PointerButton::Primary) {
+                    let mut best: Option<(usize, f32)> = None;
+                    for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
+                        if !b.is_skinned {
+                            continue;
+                        }
+                        let wp = self.core.sim.pose.world_pos(bi);
+                        let to_b = wp - ray_o;
+                        if to_b.dot(ray_d) <= 0.0 {
+                            continue;
+                        }
+                        let d = ray_d.cross(to_b).length();
+                        if d < 0.075 && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((bi, d));
+                        }
+                    }
+                    if let Some((bi, _)) = best {
+                        self.core.selected_bone = Some(bi);
+                        self.core.status_banner = format!(
+                            "본 선택됨: {}",
+                            self.core.sim.actor.skeleton.bones[bi].name
+                        );
+                    }
+                }
+            }
+            ViewportTool::Poke => {
+                let drag_world =
+                    self.core.camera.right() * (delta.x * 0.015) - self.core.camera.up() * (delta.y * 0.015);
+                if let Some(hit) = self
+                    .core
+                    .sim
+                    .soft_tissue
+                    .try_poke_ray(ray_o, ray_d, drag_world, 1.15)
+                {
+                    self.core.status_banner = format!("실시간 터치 반응: {hit}");
+                }
+            }
+            ViewportTool::SkinDent => {
+                // Raycast against actor deformed body vertices for interactive 180 Hz Mexican-hat skin indentation!
+                let mut best: Option<(glam::Vec3, f32)> = None;
+                for (sm, def) in self
+                    .core
+                    .sim
+                    .actor
+                    .submeshes
+                    .iter()
+                    .zip(self.core.sim.deformed.iter())
+                {
+                    if !sm.is_body_mesh {
+                        continue;
+                    }
+                    for &vp in def.positions.iter().step_by(4) {
+                        let to_v = vp - ray_o;
+                        let along = to_v.dot(ray_d);
+                        if along <= 0.0 {
+                            continue;
+                        }
+                        let perp = ray_d.cross(to_v).length();
+                        if perp < 0.032 && best.is_none_or(|(_, bd)| along < bd) {
+                            best = Some((vp, along));
+                        }
+                    }
+                }
+                if let Some((hit_p, _)) = best {
+                    let pressed = inp.pointer.primary_pressed();
+                    // N01: Only record SkinDent on click or drag movement (never spam stationary hold),
+                    // and edge-trigger Shift+LMB NylonSnag strictly on `primary_pressed()`!
+                    if pressed || delta.length_squared() > 0.25 {
+                        self.pending_cmd.push(ForgeCommand::ApplySkinDent {
+                            world_pos: hit_p.to_array(),
+                            depth_mm: 9.5,
+                            radius_mm: 34.0,
+                        });
+                    }
+                    // M05 + N01: Map real clicked leg & circumferential angle to exact stocking UV
+                    // (`u ≈ 0.25` front left thigh, `u ≈ 0.75` front right thigh; never hardcoded back seam 0.5!)
+                    if pressed
+                        && self.core.doc.cloth.nylon_enabled
+                        && inp.modifiers.shift
+                        && let Some(uv) = self.core.sim.nylon_snag.world_pos_to_leg_uv(hit_p)
+                    {
+                        self.pending_cmd.push(ForgeCommand::TriggerNylonSnag {
+                            uv,
+                            severity: 0.85,
+                        });
+                    }
+                    self.core.status_banner = format!(
+                        "피부 압입 적용: ({:.2}, {:.2}, {:.2})",
+                        hit_p.x, hit_p.y, hit_p.z
+                    );
+                }
+            }
+            ViewportTool::ClothPin => {
+                // M11: True ray-to-cloth-surface picking on actual free silk vertices!
+                let pull = self.core.camera.right() * (delta.x * 0.008)
+                    - self.core.camera.up() * (delta.y * 0.008);
+                if self.core.doc.cloth.enabled
+                    && pull.length_squared() > 1e-6
+                    && let Some(hit) = self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
+                {
+                    self.pending_cmd.push(ForgeCommand::PinClothVertex {
+                        world_pos: hit.to_array(),
+                        pull_delta: pull.to_array(),
+                    });
+                }
+            }
+            ViewportTool::HairWind => {
+                if delta.length_squared() > 0.25 {
+                    let imp = self.core.camera.right() * (delta.x * 0.12)
+                        - self.core.camera.up() * (delta.y * 0.08);
+                    self.pending_cmd.push(ForgeCommand::PushHairWind {
+                        impulse: imp.to_array(),
+                    });
+                }
+            }
+            ViewportTool::BonePose => {
+                if let Some(bi) = self.core.selected_bone
+                    && delta.length_squared() > 0.25
+                {
+                    let bname = self.core.sim.actor.skeleton.bones[bi].name.clone();
+                    let cur = self
+                        .core
+                        .doc
+                        .bone_overrides
+                        .get(&bname)
+                        .copied()
+                        .unwrap_or([0.0; 3]);
+                    let next = [
+                        (cur[0] + delta.y * 0.4).clamp(-180.0, 180.0),
+                        (cur[1] + delta.x * 0.4).clamp(-180.0, 180.0),
+                        cur[2],
+                    ];
+                    self.pending_cmd.push(ForgeCommand::SetBoneEulerOverride {
+                        bone: bname,
+                        euler_deg: next,
+                    });
+                }
+            }
+        }
+    }
+
+    fn ui_outliner(&mut self, ui: &mut egui::Ui) {
+        ui.heading("캐릭터 프리셋");
+        ui.horizontal_wrapped(|ui| {
+            for (id, label) in [
+                ("alet_default", "Alet (기본)"),
+                ("cinder_vrm", "Cinder VRM1"),
+                ("beacon_vrm", "Beacon VRM1"),
+                ("byeolha_vrm", "Byeolha VRM1"),
+            ] {
+                if ui
+                    .selectable_label(self.core.doc.actor_id == id, label)
+                    .clicked()
+                {
+                    self.pending_cmd.push(ForgeCommand::LoadActor {
+                        actor_id: id.to_string(),
+                    });
+                }
+            }
+        });
+        ui.separator();
+
+        ui.label(format!(
+            "고유 스킨 뼈: {}개  |  연조직 노드: {}개",
+            self.core.sim.actor.skeleton.unique_skinned_count(),
+            self.core.sim.soft_tissue.nodes.len()
+        ));
+        ui.horizontal(|ui| {
+            ui.label("검색:");
+            ui.text_edit_singleline(&mut self.core.bone_filter);
+        });
+        if !self.core.doc.bone_overrides.is_empty() && ui.button("본 포즈 오프셋 초기화").clicked() {
+            self.pending_cmd.push(ForgeCommand::ResetBoneOverrides);
+        }
+
+        let filter = self.core.bone_filter.to_ascii_lowercase();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
+                if !b.is_skinned {
+                    continue;
+                }
+                if !filter.is_empty() && !b.name.to_ascii_lowercase().contains(&filter) {
+                    continue;
+                }
+                let sel = self.core.selected_bone == Some(bi);
+                if ui.selectable_label(sel, &b.name).clicked() {
+                    self.core.selected_bone = Some(bi);
+                }
+            }
+        });
+    }
+
+    fn ui_inspector_soft(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut en = self.core.doc.soft_tissue.enabled;
+            if ui.checkbox(&mut en, "240 Hz 연조직 물리 활성화").changed() {
+                self.pending_cmd
+                    .push(ForgeCommand::SetSoftTissueEnabled { enabled: en });
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                for p in [
+                    SoftPhysicsPreset::Off,
+                    SoftPhysicsPreset::Realistic,
+                    SoftPhysicsPreset::Soft,
+                    SoftPhysicsPreset::Extreme,
+                    SoftPhysicsPreset::JellyOverdrive,
+                ] {
+                    if ui
+                        .selectable_label(self.core.doc.soft_tissue.preset == p, p.label_ko())
+                        .clicked()
+                    {
+                        self.pending_cmd
+                            .push(ForgeCommand::SetSoftTissuePreset { preset: p });
+                    }
+                }
+            });
+
+            if ui
+                .button(RichText::new("⚡ 전신 충격파 발사").strong())
+                .clicked()
+            {
+                self.pending_cmd
+                    .push(ForgeCommand::TriggerShockwave { strength: 1.25 });
+            }
+
+            let mut grav = self.core.doc.soft_tissue.gravity_scale;
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut grav,
+                        ForgeRanges::MIN_GRAVITY_SCALE..=ForgeRanges::MAX_GRAVITY_SCALE,
+                    )
+                    .text("중력 배율"),
+                )
+                .changed()
+            {
+                self.pending_cmd
+                    .push(ForgeCommand::SetSoftGravity { gravity_scale: grav });
+            }
+
+            let mut coup = self.core.doc.soft_tissue.coupling;
+            if ui
+                .add(
+                    egui::Slider::new(&mut coup, ForgeRanges::MIN_COUPLING..=ForgeRanges::MAX_COUPLING)
+                        .text("이웃 파동 결합"),
+                )
+                .changed()
+            {
+                self.pending_cmd
+                    .push(ForgeCommand::SetSoftCoupling { coupling: coup });
+            }
+
+            ui.separator();
+            for r in 0..5 {
+                let live = self.core.sim.soft_tissue.telemetry.live_disp_mm[r];
+                let peak = self.core.sim.soft_tissue.telemetry.peak_disp_mm[r];
+                // L04: Fixed id_salt so changing live/peak mm numbers never collapses the header!
+                egui::CollapsingHeader::new(format!(
+                    "{} — 실시간 {:.1}mm / 피크 {:.1}mm",
+                    SOFT_REGION_LABELS_KO[r], live, peak
+                ))
+                .id_salt(("soft_region_card", r))
+                .default_open(r == 0)
+                .show(ui, |ui| {
+                    let rp = self.core.doc.soft_tissue.regions[r].clone();
+                    let mut inten = rp.intensity;
+                    let mut stiff = rp.stiffness_scale;
+                    let mut damp = rp.damping_scale;
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut inten,
+                                ForgeRanges::MIN_INTENSITY..=ForgeRanges::MAX_INTENSITY,
+                            )
+                            .text("강도"),
+                        )
+                        .changed()
+                    {
+                        self.pending_cmd.push(ForgeCommand::SetSoftRegionParam {
+                            region_index: r,
+                            intensity: Some(inten),
+                            stiffness_scale: None,
+                            damping_scale: None,
+                            max_disp_scale: None,
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut stiff,
+                                ForgeRanges::MIN_STIFFNESS..=ForgeRanges::MAX_STIFFNESS,
+                            )
+                            .text("탄성 강성"),
+                        )
+                        .changed()
+                    {
+                        self.pending_cmd.push(ForgeCommand::SetSoftRegionParam {
+                            region_index: r,
+                            intensity: None,
+                            stiffness_scale: Some(stiff),
+                            damping_scale: None,
+                            max_disp_scale: None,
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Slider::new(
+                                &mut damp,
+                                ForgeRanges::MIN_DAMPING..=ForgeRanges::MAX_DAMPING,
+                            )
+                            .text("감쇠"),
+                        )
+                        .changed()
+                    {
+                        self.pending_cmd.push(ForgeCommand::SetSoftRegionParam {
+                            region_index: r,
+                            intensity: None,
+                            stiffness_scale: None,
+                            damping_scale: Some(damp),
+                            max_disp_scale: None,
+                        });
+                    }
+                });
+            }
+        });
+    }
+
+    fn ui_inspector_hair_cloth(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("헤어 (120 Hz) & VRM1 SpringBone");
+            let mut h = self.core.doc.hair.clone();
+            let mut hair_changed = false;
+            hair_changed |= ui.checkbox(&mut h.enabled, "헤어 & 스프링본 물리 활성화").changed();
+
+            ui.horizontal_wrapped(|ui| {
+                for (preset, label) in [
+                    (HairPreset::Standard, "스탠다드"),
+                    (HairPreset::Silky, "실키"),
+                    (HairPreset::Heavy, "헤비"),
+                    (HairPreset::Bouncy, "바운시"),
+                ] {
+                    if ui.selectable_label(h.preset == preset, label).clicked() {
+                        h.preset = preset;
+                        hair_changed = true;
+                    }
+                }
+            });
+            hair_changed |= ui
+                .add(egui::Slider::new(&mut h.wind_strength, 0.0..=6.0).text("바람 세기"))
+                .changed();
+            hair_changed |= ui
+                .add(egui::Slider::new(&mut h.gust, 0.0..=2.0).text("돌풍 난류"))
+                .changed();
+            if hair_changed {
+                self.pending_cmd.push(ForgeCommand::SetHairState { hair: h });
+            }
+            if ui.button("💨 순간 돌풍 불기").clicked() {
+                self.pending_cmd.push(ForgeCommand::PushHairWind {
+                    impulse: [3.2, 0.4, 0.9],
+                });
+            }
+            ui.label(format!(
+                "헤어 체인: {}개 ({}본) · 최대 흔들림 {:.1}°",
+                self.core.sim.hair_sim.chain_count(),
+                self.core.sim.hair_sim.joint_count(),
+                self.core.sim.hair_sim.max_sway_deg
+            ));
+            ui.label(format!(
+                "VRM1 SpringBone: {}그룹 ({}본) · 최대 변위 {:.1}mm",
+                self.core.sim.vrm_spring.group_count(),
+                self.core.sim.vrm_spring.joint_count(),
+                self.core.sim.vrm_spring.max_disp_mm
+            ));
+
+            ui.separator();
+            ui.heading("실크 · 가터 (120 Hz XPBD)");
+            let mut c = self.core.doc.cloth.clone();
+            let mut cloth_changed = false;
+            cloth_changed |= ui.checkbox(&mut c.enabled, "실크 드레이프 & 가터 활성화").changed();
+            ui.horizontal_wrapped(|ui| {
+                for (tk, label) in [
+                    (TextileKind::Jacquard, "자카드 실크"),
+                    (TextileKind::Chantilly, "샹티이 레이스"),
+                    (TextileKind::Velvet, "벨벳"),
+                ] {
+                    if ui.selectable_label(c.textile == tk, label).clicked() {
+                        c.textile = tk;
+                        cloth_changed = true;
+                    }
+                }
+            });
+            cloth_changed |= ui
+                .add(egui::Slider::new(&mut c.garter_tension, 0.0..=2.5).text("가터 압박 장력"))
+                .changed();
+            if ui.button("의상 핀 해제").clicked() {
+                self.pending_cmd.push(ForgeCommand::ReleaseClothPin);
+            }
+            ui.label(format!(
+                "실크 정점: {} · 최대 신장 {:.1}% · 최대 관통 {:.2}mm",
+                self.core.sim.silk_cloth.total_vertex_count(),
+                self.core.sim.silk_cloth.max_stretch_pct,
+                self.core.sim.silk_cloth.max_penetration_mm
+            ));
+
+            ui.separator();
+            ui.heading("나일론 스타킹 · 피부 압입 (180 Hz PBD)");
+            cloth_changed |= ui.checkbox(&mut c.nylon_enabled, "나일론 스타킹 활성화").changed();
+            cloth_changed |= ui
+                .add(egui::Slider::new(&mut c.denier, 8.0..=120.0).text("데니어 (D)"))
+                .changed();
+            if cloth_changed {
+                self.pending_cmd.push(ForgeCommand::SetClothState { cloth: c });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("⚡ 올풀림(Snag) 발생").clicked() {
+                    self.pending_cmd.push(ForgeCommand::TriggerNylonSnag {
+                        uv: [0.25, 0.30],
+                        severity: 0.85,
+                    });
+                }
+                if ui.button("✨ 스타킹 복구").clicked() {
+                    self.pending_cmd.push(ForgeCommand::RepairNylon);
+                }
+                if ui.button("👇 허벅지 압입").clicked() {
+                    let pt = self.core.sim.nylon_snag.default_thigh_touch_point();
+                    self.pending_cmd.push(ForgeCommand::ApplySkinDent {
+                        world_pos: pt.to_array(),
+                        depth_mm: 9.5,
+                        radius_mm: 36.0,
+                    });
+                }
+                if ui.button("압입 해제").clicked() {
+                    self.pending_cmd.push(ForgeCommand::ClearSkinDent);
+                }
+            });
+            ui.label(format!(
+                "손상 이벤트: {}회 · 구멍 {}px · 올풀림 {}px · 압입 {:.1}mm",
+                self.core.sim.nylon_snag.damage_events,
+                self.core.sim.nylon_snag.aperture_pixels,
+                self.core.sim.nylon_snag.run_pixels,
+                self.core.sim.nylon_snag.skin_dent.current_depth_m * 1000.0
+            ));
+        });
+    }
+
+    fn ui_inspector_body(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            let mut en = self.core.doc.body.enabled;
+            if ui.checkbox(&mut en, "14채널 인체공학적 체형 변형").changed() {
+                self.pending_cmd
+                    .push(ForgeCommand::SetBodyEnabled { enabled: en });
+            }
+            ui.horizontal_wrapped(|ui| {
+                for (i, name) in BODY_PRESET_NAMES.iter().enumerate() {
+                    if ui
+                        .selectable_label(self.core.doc.body.preset_index == i, *name)
+                        .clicked()
+                    {
+                        self.pending_cmd
+                            .push(ForgeCommand::SetBodyPreset { preset_index: i });
+                    }
+                }
+            });
+            ui.separator();
+            for i in 0..14 {
+                let mut v = self.core.doc.body.channels[i];
+                if ui
+                    .add(
+                        egui::Slider::new(
+                            &mut v,
+                            ForgeRanges::MIN_BODY_SLIDER..=ForgeRanges::MAX_BODY_SLIDER,
+                        )
+                        .text(BODY_CHANNEL_LABELS_KO[i]),
+                    )
+                    .changed()
+                {
+                    self.pending_cmd.push(ForgeCommand::SetBodyChannel {
+                        channel_index: i,
+                        value: v,
+                    });
+                }
+            }
+        });
+    }
+
+    fn ui_inspector_motion(&mut self, ui: &mut egui::Ui) {
+        let mut en = self.core.doc.timeline.motion_enabled;
+        if ui.checkbox(&mut en, "2-Bone 맨발 IK & 모션 활성화").changed() {
+            self.pending_cmd
+                .push(ForgeCommand::SetMotionEnabled { enabled: en });
+        }
+        // L4-05: Only highlight a built-in clip when no external motion clip is overriding playback!
+        if let Some(ext_path) = self.core.doc.timeline.external_motion_path.as_deref() {
+            ui.label(
+                RichText::new(format!("외부 모션 활성: {ext_path}"))
+                    .small()
+                    .color(Color32::from_rgb(130, 210, 255)),
+            );
+        }
+        let ext_active = self.core.doc.timeline.external_motion_path.is_some();
+        ui.horizontal_wrapped(|ui| {
+            for c in MotionClipId::ALL {
+                if ui
+                    .selectable_label(!ext_active && self.core.doc.timeline.clip == c, c.label_ko())
+                    .clicked()
+                {
+                    self.pending_cmd.push(ForgeCommand::SetClip { clip: c });
+                }
+            }
+        });
+        ui.separator();
+        ui.heading("False Ledger 액션 클립 (18종) · 무기 소품 (7종)");
+        let cur_wep = self.core.doc.timeline.weapon_prop.as_deref();
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(cur_wep.is_none(), "무기 없음").clicked() {
+                self.pending_cmd
+                    .push(ForgeCommand::SetWeaponProp { weapon: None });
+            }
+            for w in BuiltinAssetPaths::list_builtin_weapons() {
+                if ui.selectable_label(cur_wep == Some(w.as_str()), &w).clicked() {
+                    self.pending_cmd
+                        .push(ForgeCommand::SetWeaponProp { weapon: Some(w) });
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for clip_path in BuiltinAssetPaths::list_builtin_clips() {
+                let stem = clip_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("clip");
+                let path_str = clip_path.to_string_lossy().to_string();
+                let active = self.core.doc.timeline.external_motion_path.as_deref()
+                    == Some(path_str.as_str());
+                if ui.selectable_label(active, stem).clicked() {
+                    self.pending_cmd.push(ForgeCommand::LoadExternalMotion {
+                        path: Some(path_str),
+                    });
+                }
+            }
+        });
+        if self.core.sim.retarget_metrics.is_false_ledger_action {
+            let rm = &self.core.sim.retarget_metrics;
+            let grip_text = if rm.left_hand_attached_to_grip {
+                format!(
+                    "양손 그립 오차 R {:.2}mm / L {:.2}mm (최대 {:.2}mm)",
+                    rm.right_hand_grip_err_mm, rm.left_hand_grip_err_mm, rm.hand_grip_err_mm
+                )
+            } else {
+                format!("오른손 그립 오차 {:.2}mm", rm.right_hand_grip_err_mm)
+            };
+            ui.label(
+                RichText::new(format!(
+                    "리타게팅 접지 오차 {:.2}mm · {grip_text}",
+                    rm.foot_floor_err_mm,
+                ))
+                .small()
+                .color(Color32::from_rgb(130, 230, 175)),
+            );
+        }
+
+        ui.separator();
+        ui.heading("조명 · 노출");
+        ui.horizontal_wrapped(|ui| {
+            for (lp, label) in [
+                (LightingPreset::Studio3Point, "스튜디오 3점"),
+                (LightingPreset::RimDramatic, "림 드라마틱"),
+                (LightingPreset::SoftDaylight, "소프트 자연광"),
+                (LightingPreset::LabNeutral, "과학 랩 중립"),
+            ] {
+                if ui
+                    .selectable_label(self.core.doc.viewport.lighting_preset == lp, label)
+                    .clicked()
+                {
+                    self.pending_cmd
+                        .push(ForgeCommand::SetLightingPreset { preset: lp });
+                }
+            }
+        });
+        let mut exp = self.core.doc.viewport.exposure;
+        if ui
+            .add(
+                egui::Slider::new(&mut exp, ForgeRanges::MIN_EXPOSURE..=ForgeRanges::MAX_EXPOSURE)
+                    .text("노출"),
+            )
+            .changed()
+        {
+            self.pending_cmd
+                .push(ForgeCommand::SetExposure { exposure: exp });
+        }
+
+        ui.separator();
+        ui.heading("Cascadeur 생체역학 텔레메트리");
+        let bm = &self.core.sim.motion_ik.biomech;
+        ui.label(format!(
+            "무게중심 (CoM): ({:.2}, {:.2}, {:.2}) m",
+            bm.com_world.x, bm.com_world.y, bm.com_world.z
+        ));
+        ui.label(if bm.is_airborne {
+            "지지면 상태: 공중 상태 (비접지)"
+        } else if bm.com_in_support {
+            "지지면 안정: 내부 (균형 안정)"
+        } else {
+            "지지면 경고: 외부 (동적 이동 중)"
+        });
+    }
+
+    fn ui_inspector_vtuber(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("VTuber 9종 표정 · 5모음 립싱크 · 시선");
+            let mut vt = self.core.doc.vtuber.clone();
+            let mut changed = false;
+
+            ui.horizontal_wrapped(|ui| {
+                for &expr in &VTUBER_EXPRESSION_NAMES {
+                    if ui
+                        .selectable_label(vt.expression.eq_ignore_ascii_case(expr), expr)
+                        .clicked()
+                    {
+                        vt.expression = expr.to_string();
+                        changed = true;
+                    }
+                }
+            });
+            changed |= ui
+                .add(egui::Slider::new(&mut vt.expr_strength, 0.0..=1.0).text("표정 강도"))
+                .changed();
+
+            ui.separator();
+            changed |= ui.checkbox(&mut vt.auto_blink, "자동 눈깜빡임 (윙크 시 자동 억제)").changed();
+            changed |= ui.checkbox(&mut vt.vowel_auto, "자동 5모음 립싱크 파형").changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut vt.lip_volume, 0.0..=1.5).text("발화 음량"))
+                .changed();
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.selectable_label(vt.vowel_index.is_none(), "수동 모음 없음").clicked() {
+                    vt.vowel_index = None;
+                    changed = true;
+                }
+                for (i, &vname) in VTUBER_VOWEL_NAMES.iter().enumerate() {
+                    if ui
+                        .selectable_label(vt.vowel_index == Some(i as u8), vname)
+                        .clicked()
+                    {
+                        vt.vowel_index = Some(i as u8);
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.separator();
+            changed |= ui
+                .add(egui::Slider::new(&mut vt.gaze_xy[0], -1.0..=1.0).text("시선 좌/우"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut vt.gaze_xy[1], -1.0..=1.0).text("시선 상/하"))
+                .changed();
+
+            if changed {
+                self.pending_cmd.push(ForgeCommand::SetVtuberState { vtuber: vt });
+            }
+
+            ui.separator();
+            ui.label(format!(
+                "활성 표정 모프: {}개 · 최대 얼굴 정점 변위: {:.2} mm",
+                self.core.sim.vtuber.last_active_morphs,
+                self.core.sim.vtuber.last_face_vertex_disp_mm
+            ));
+        });
+    }
+
+    fn ui_inspector_optics(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("2 m – 2 µm Lifted-Origin 광학 현미경");
+            let mut op = self.core.doc.optics.clone();
+            let mut changed = false;
+
+            changed |= ui.checkbox(&mut op.enabled, "현미경 광학 뷰포트 활성화").changed();
+
+            ui.separator();
+            ui.label("표본 선택 (5종):");
+            ui.horizontal_wrapped(|ui| {
+                for sp in SpecimenKind::ALL {
+                    let prof = specimen_profile(sp);
+                    if ui.selectable_label(op.specimen == sp, prof.label_ko).clicked() {
+                        op.specimen = sp;
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.separator();
+            ui.label("7단계 줌 프리셋 (2 m → 2 µm):");
+            ui.horizontal_wrapped(|ui| {
+                for &s in &OPTICS_PRESET_SPANS_MM {
+                    let lbl = format_length_mm(s);
+                    let active = (op.span_mm - s).abs() < s * 0.02;
+                    if ui.selectable_label(active, lbl).clicked() {
+                        op.span_mm = s;
+                        changed = true;
+                    }
+                }
+            });
+            let mut log_span = op.span_mm.log10();
+            if ui
+                .add(
+                    egui::Slider::new(&mut log_span, (0.002f64).log10()..=(2000.0f64).log10())
+                        .text("로그 시야 (mm)"),
+                )
+                .changed()
+            {
+                op.span_mm = 10.0_f64.powf(log_span).clamp(
+                    ForgeRanges::MIN_OPTICS_SPAN_MM,
+                    ForgeRanges::MAX_OPTICS_SPAN_MM,
+                );
+                changed = true;
+            }
+
+            ui.separator();
+            ui.label("A/B 분할 비교 모드:");
+            ui.horizontal_wrapped(|ui| {
+                for (id, lbl) in [
+                    (0u32, "단일 뷰"),
+                    (1, "전체 vs 매크로"),
+                    (2, "단정밀도 f32 vs Lifted hi/lo"),
+                    (3, "AA vs 무필터"),
+                ] {
+                    if ui.selectable_label(op.split_mode == id, lbl).clicked() {
+                        op.split_mode = id;
+                        changed = true;
+                    }
+                }
+            });
+            if op.split_mode != 0 {
+                changed |= ui
+                    .add(egui::Slider::new(&mut op.split_x, 0.05..=0.95).text("분할선 위치"))
+                    .changed();
+            }
+            changed |= ui
+                .add(egui::Slider::new(&mut op.lamp_deg, -180.0..=180.0).text("조명 회전(°)"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut op.exposure, -1.5..=1.5).text("광학 노출(EV)"))
+                .changed();
+
+            if changed {
+                self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+            }
+        });
+    }
+
+    fn ui_inspector_ext(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.heading("Blender 5.3 Cycles 오프라인 패스트레이싱 브리지");
+            ui.label(format!("감지된 Blender: {}", self.blender_label));
+            let busy = self.bg_job.is_some();
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new("🎬 현재 포즈 Cycles 원클릭 렌더 (Captures/cycles_render.png)"),
+                )
+                .clicked()
+            {
+                let snap = PosedSceneSnapshot::capture(
+                    &self.core.sim,
+                    self.core.loaded_weapon.as_ref(),
+                    &self.core.camera,
+                    self.core.doc.viewport.exposure,
+                );
+                let (tx, rx) = std::sync::mpsc::channel();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_worker = std::sync::Arc::clone(&cancel);
+                self.core.status_banner = "Blender Cycles 백그라운드 렌더링 중...".into();
+                let join = std::thread::spawn(move || {
+                    let res = render_snapshot_cycles_cancellable(
+                        &snap,
+                        "Captures/cycles_render.png",
+                        1600,
+                        960,
+                        32,
+                        Some(&cancel_worker),
+                    )
+                    .map(|r| {
+                        format!(
+                            "Cycles 렌더 완료 ({} {}x{}, 정점 {}, 명암범위 {})",
+                            r.blender_version, r.width, r.height, r.exported_vertices, r.luma_span
+                        )
+                    })
+                    .map_err(|e| e.to_string());
+                    let _ = tx.send(res);
+                });
+                *self.bg_job = Some(BgJobHandle {
+                    rx,
+                    cancel,
+                    join: Some(join),
+                });
+            }
+
+            ui.separator();
+            ui.heading("신뢰된 외부 MCP 호스트 (세션 문서와 분리됨)");
+            ui.label("보안을 위해 외부 실행 명령은 세션(.forge.json)이 아닌 로컬 trusted_mcp_hosts.json에만 저장됩니다.");
+            let mut changed = false;
+            for srv in &mut self.core.trusted_mcps.servers {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut srv.enabled, "").changed() {
+                            changed = true;
+                        }
+                        ui.strong(&srv.name);
+                        ui.label(format!("({} {})", srv.command, srv.args.join(" ")));
+                    });
+                });
+            }
+            if changed {
+                match self
+                    .core
+                    .trusted_mcps
+                    .save_atomic(&self.core.trusted_mcp_path)
+                {
+                    Ok(()) => {
+                        self.core.status_banner = "신뢰된 외부 MCP 호스트 설정 저장 완료".into()
+                    }
+                    Err(e) => self.core.status_banner = format!("호스트 설정 저장 실패: {e}"),
+                }
+            }
+            if ui
+                .add_enabled(!busy, egui::Button::new("🧪 외부 MCP 연결 왕복 테스트 (Tripo3D Mock)"))
+                .clicked()
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let cancel_worker = std::sync::Arc::clone(&cancel);
+                self.core.status_banner = "외부 MCP 호스트 왕복 검증 중...".into();
+                let join = std::thread::spawn(move || {
+                    let res = verify_external_mcp_host_roundtrip_cancellable(Some(&cancel_worker))
+                        .map(|v| format!("외부 MCP 왕복 검증 성공 (GLB 로드 정점 {v}개)"));
+                    let _ = tx.send(res);
+                });
+                *self.bg_job = Some(BgJobHandle {
+                    rx,
+                    cancel,
+                    join: Some(join),
+                });
+            }
+            ui.separator();
+            ui.label(format!("상태: {}", self.core.status_banner));
+        });
+    }
+
+    fn ui_timeline_waveform(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            let play_txt = if self.core.doc.timeline.paused {
+                "▶ 재생"
+            } else {
+                "⏸ 일시정지"
+            };
+            if ui.button(play_txt).clicked() {
+                self.pending_cmd.push(ForgeCommand::SetPaused {
+                    paused: !self.core.doc.timeline.paused,
+                });
+            }
+            if ui.button("⏮ -1f").clicked() {
+                let prev = (self.core.doc.timeline.frame + ForgeRanges::TOTAL_FRAMES - 1)
+                    % ForgeRanges::TOTAL_FRAMES;
+                self.pending_cmd.push(ForgeCommand::SetPaused { paused: true });
+                self.pending_cmd.push(ForgeCommand::SetFrame { frame: prev });
+            }
+            if ui.button("+1f ⏭").clicked() {
+                let next = (self.core.doc.timeline.frame + 1) % ForgeRanges::TOTAL_FRAMES;
+                self.pending_cmd.push(ForgeCommand::SetPaused { paused: true });
+                self.pending_cmd.push(ForgeCommand::SetFrame { frame: next });
+            }
+
+            let mut f = self.core.doc.timeline.frame;
+            if ui
+                .add(egui::Slider::new(&mut f, 0..=(ForgeRanges::TOTAL_FRAMES - 1)).text("프레임"))
+                .changed()
+            {
+                self.pending_cmd.push(ForgeCommand::SetPaused { paused: true });
+                self.pending_cmd.push(ForgeCommand::SetFrame { frame: f });
+            }
+
+            let mut ts = self.core.doc.timeline.time_scale;
+            if ui
+                .add(
+                    egui::Slider::new(&mut ts, ForgeRanges::MIN_TIME_SCALE..=ForgeRanges::MAX_TIME_SCALE)
+                        .text("배속"),
+                )
+                .changed()
+            {
+                self.pending_cmd
+                    .push(ForgeCommand::SetTimeScale { time_scale: ts });
+            }
+        });
+
+        let colors = [
+            Color32::from_rgb(255, 92, 132),
+            Color32::from_rgb(255, 178, 72),
+            Color32::from_rgb(102, 224, 146),
+            Color32::from_rgb(84, 186, 255),
+            Color32::from_rgb(192, 140, 255),
+        ];
+        Plot::new("soft_tissue_waveform")
+            .height(ui.available_height().max(80.0))
+            .legend(Legend::default())
+            .show(ui, |plot_ui| {
+                let head = self.core.sim.soft_tissue.history_head;
+                for r in 0..5 {
+                    let pts: PlotPoints = (0..WAVEFORM_LEN)
+                        .map(|i| {
+                            let idx = (head + i) % WAVEFORM_LEN;
+                            [i as f64 / 60.0, self.core.sim.soft_tissue.waveform_history[r][idx] as f64]
+                        })
+                        .collect();
+                    plot_ui.line(Line::new(SOFT_REGION_LABELS_KO[r], pts).color(colors[r]));
+                }
+            });
+    }
+
+    fn ui_ai_log(&mut self, ui: &mut egui::Ui) {
+        ui.label("사람 UI 조작과 AI MCP 명령이 동일한 Undo/Redo 커맨드 스택에 실시간 기록됩니다.");
+        ui.separator();
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            for entry in self.core.stack.action_log() {
+                let (badge, col) = match &entry.source {
+                    ActionSource::Human => ("[USER]", Color32::from_rgb(120, 195, 255)),
+                    ActionSource::AiMcp { client } => {
+                        let _ = client;
+                        ("[AI-MCP]", Color32::from_rgb(110, 235, 155))
+                    }
+                    ActionSource::System => ("[SYS]", Color32::from_rgb(180, 185, 200)),
+                };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("#{:03}", entry.seq)).monospace().weak());
+                    ui.label(RichText::new(badge).monospace().color(col));
+                    ui.label(&entry.summary);
+                });
+            }
+        });
+    }
+}
+
+impl eframe::App for ForgeStudioApp {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        // L4-04: Measure displayed FPS from unclamped real frame duration so <20 FPS drops show honestly!
+        let raw_dt = now.duration_since(self.last_frame).as_secs_f32().max(1e-4);
+        self.last_frame = now;
+        let inst_fps = 1.0 / raw_dt;
+        self.fps_smooth = self.fps_smooth * 0.92 + inst_fps * 0.08;
+        let dt = raw_dt.clamp(1.0 / 240.0, ForgeRanges::MAX_STEP_DT);
+
+        let wgpu_state = frame
+            .wgpu_render_state()
+            .expect("eframe running with wgpu backend");
+
+        // M-05: Reap completed HTTP-bridge external MCP threads cleanly each frame
+        let mut i = 0;
+        while i < self.ext_mcp_jobs.len() {
+            if self.ext_mcp_jobs[i].1.is_finished() {
+                let (_, j) = self.ext_mcp_jobs.swap_remove(i);
+                let _ = j.join();
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(rx) = &self.blender_probe_rx
+            && let Ok(lbl) = rx.try_recv()
+        {
+            self.blender_label = lbl;
+            self.blender_probe_rx = None;
+            if let Some(j) = self.blender_probe_join.take() {
+                let _ = j.join();
+            }
+        }
+        let finished_msg = self.bg_job.as_ref().and_then(|job| match job.rx.try_recv() {
+            Ok(Ok(msg)) => Some(Some(msg)),
+            Ok(Err(err)) => Some(Some(format!("백그라운드 작업 오류: {err}"))),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+        });
+        if let Some(maybe_msg) = finished_msg {
+            if let Some(msg) = maybe_msg {
+                self.core.status_banner = msg;
+            }
+            if let Some(mut job) = self.bg_job.take() {
+                job.cancel_and_join();
+            }
+        }
+
+        self.poll_live_mcp_bridge(wgpu_state);
+        self.handle_global_shortcuts(&ctx);
+        self.draw_top_bar(ui);
+        self.process_pending_commands(wgpu_state);
+
+        self.core.step_frame(dt);
+
+        let mut viewer = ForgeTabViewer {
+            core: &mut self.core,
+            renderer: &mut self.renderer,
+            viewport_tex_id: self.viewport_tex_id,
+            wgpu_state,
+            pending_cmd: &mut self.pending_cmd,
+            viewport_drag_owner: &mut self.viewport_drag_owner,
+            camera_drag_start: &mut self.camera_drag_start,
+            physical_keys_down: &self.physical_keys_down,
+            bg_job: &mut self.bg_job,
+            blender_label: &self.blender_label,
+            fps: self.fps_smooth,
+            dt,
+        };
+        let dock_style = Style::from_egui(ctx.style_of(egui::Theme::Dark).as_ref());
+        DockArea::new(&mut self.dock_state)
+            .style(dock_style)
+            .show_inside(ui, &mut viewer);
+
+        self.process_pending_commands(wgpu_state);
+        ctx.request_repaint();
+    }
+}

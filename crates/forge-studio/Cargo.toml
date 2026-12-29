@@ -1,0 +1,29 @@
+[package]
+name = "forge-studio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "physics-forge-studio"
+path = "src/main.rs"
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+forge-assets = { path = "../forge-assets" }
+forge-physics = { path = "../forge-physics" }
+forge-render = { path = "../forge-render" }
+forge-mcp = { path = "../forge-mcp" }
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+egui_plot.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+glam.workspace = true
+image.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+log.workspace = true

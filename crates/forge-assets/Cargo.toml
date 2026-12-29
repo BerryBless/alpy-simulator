@@ -1,0 +1,19 @@
+[package]
+name = "forge-assets"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+glam.workspace = true
+gltf.workspace = true
+ufbx.workspace = true
+tobj.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

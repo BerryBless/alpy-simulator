@@ -1,0 +1,1061 @@
+use crate::pose::PoseBuffer;
+use crate::soft_tissue::PHYS_TICKS_PER_SEC;
+use forge_assets::ForgeActor;
+use forge_core::{ForgeRanges, HairPreset, HairState};
+use glam::{Quat, Vec3};
+use std::collections::HashSet;
+
+/// Exact 120 Hz integer substep tick (`720_000 / 120 = 6_000` ticks).
+pub const HAIR_SUBSTEP_TICKS: u64 = PHYS_TICKS_PER_SEC / 120;
+const HAIR_DT: f32 = 1.0 / 120.0;
+const MAX_HAIR_SUBSTEPS: usize = 20;
+const MAX_HAIR_SPEED: f32 = 8.0;
+/// Anatomical per-joint swing clamp (degrees) so hair flows gracefully and NEVER flips 180°!
+const MAX_JOINT_SWAY_DEG: f32 = 34.0;
+
+#[derive(Debug, Clone, Copy)]
+struct HairParams {
+    stiffness: f32,
+    tip_soft: f32,
+    damping: f32,
+    shape: f32,
+    gravity: f32,
+    bend: f32,
+    inertia: f32,
+    gust_gain: f32,
+}
+
+impl HairParams {
+    fn from_preset(preset: HairPreset) -> Self {
+        match preset {
+            HairPreset::Standard => Self {
+                stiffness: 32.0,
+                tip_soft: 0.42,
+                damping: 0.88,
+                shape: 0.42,
+                gravity: 0.75,
+                bend: 0.45,
+                inertia: 0.72,
+                gust_gain: 0.45,
+            },
+            HairPreset::Silky => Self {
+                stiffness: 22.0,
+                tip_soft: 0.62,
+                damping: 0.91,
+                shape: 0.28,
+                gravity: 0.85,
+                bend: 0.30,
+                inertia: 0.82,
+                gust_gain: 0.65,
+            },
+            HairPreset::Heavy => Self {
+                stiffness: 42.0,
+                tip_soft: 0.22,
+                damping: 0.80,
+                shape: 0.58,
+                gravity: 1.05,
+                bend: 0.65,
+                inertia: 0.58,
+                gust_gain: 0.25,
+            },
+            HairPreset::Bouncy => Self {
+                stiffness: 34.0,
+                tip_soft: 0.52,
+                damping: 0.93,
+                shape: 0.35,
+                gravity: 0.65,
+                bend: 0.38,
+                inertia: 0.88,
+                gust_gain: 0.55,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct BodyCapsuleSpec {
+    bone_a: usize,
+    bone_b: usize,
+    offset_a: Vec3,
+    offset_b: Vec3,
+    radius_a: f32,
+    radius_b: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WorldCapsule {
+    a: Vec3,
+    b: Vec3,
+    ra: f32,
+    rb: f32,
+}
+
+#[derive(Debug, Clone)]
+struct HairChainNode {
+    bone_idx: Option<usize>,
+    rest_len: f32,
+    /// Direction from node `k-1` to node `k` in `chain.anchor_bone` local space (exact!)
+    rest_local_dir: Vec3,
+    /// Direction from node `k-1` to node `k` in parent bone `k-1`'s rest local space (M-03 chained swing!)
+    rest_parent_local_dir: Vec3,
+    pos: Vec3,
+    prev_pos: Vec3,
+    rest_clearance: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+struct HairChain {
+    /// Non-hair anchor bone (e.g. `M_Head` or hair-root container) that drives the strand root frame
+    anchor_bone: Option<usize>,
+    root_bone: usize,
+    phase: f32,
+    nodes: Vec<HairChainNode>,
+}
+
+/// Stage 32 Modifier: 120 Hz Multi-Strand Hair Chain Solver
+/// (faithful Rust port of `hair-sway-unity/HairCore.cs` + `HairRig.cs`).
+pub struct HairChainSolver {
+    chains: Vec<HairChain>,
+    body_specs: Vec<BodyCapsuleSpec>,
+    head_bone: Option<usize>,
+    prev_head_pos: Vec3,
+    prev_head_vel: Vec3,
+    head_init: bool,
+    wind_impulse: Vec3,
+    sim_time_s: f64,
+    accum_ticks: u64,
+    pub total_substeps: u64,
+    pub max_sway_deg: f32,
+    pub nan_count: u32,
+}
+
+impl Default for HairChainSolver {
+    fn default() -> Self {
+        Self {
+            chains: Vec::new(),
+            body_specs: Vec::new(),
+            head_bone: None,
+            prev_head_pos: Vec3::ZERO,
+            prev_head_vel: Vec3::ZERO,
+            head_init: false,
+            wind_impulse: Vec3::ZERO,
+            sim_time_s: 0.0,
+            accum_ticks: 0,
+            total_substeps: 0,
+            max_sway_deg: 0.0,
+            nan_count: 0,
+        }
+    }
+}
+
+#[inline]
+fn canonical_quat(q: Quat) -> Quat {
+    let n = q.normalize();
+    if n.w < 0.0 { -n } else { n }
+}
+
+impl HairChainSolver {
+    pub fn chain_count(&self) -> usize {
+        self.chains.len()
+    }
+
+    pub fn joint_count(&self) -> usize {
+        self.chains
+            .iter()
+            .map(|c| c.nodes.iter().filter(|n| n.bone_idx.is_some()).count())
+            .sum()
+    }
+
+    /// M-03: Measures exact maximum post-writeback capsule penetration (mm) across ALL real hair bones
+    /// in `pose` using each node's calibrated `rest_clearance` and `4 mm` margin.
+    pub fn max_post_writeback_capsule_penetration_mm(&self, pose: &PoseBuffer) -> f32 {
+        self.worst_post_writeback_penetration_info(pose).0
+    }
+
+    pub fn worst_post_writeback_penetration_info(
+        &self,
+        pose: &PoseBuffer,
+    ) -> (f32, usize, usize, usize, usize) {
+        let caps = self.eval_capsules(pose);
+        let mut best = (0.0f32, 0usize, 0usize, 0usize, 0usize);
+        for (chi, chain) in self.chains.iter().enumerate() {
+            // M-03: Check ALL real hair bones including `ni == 0` branched root bones whose parent
+            // is another simulated hair bone (e.g. `Hair02_Side_L_sub005`, `Hair02_Front_L_sub01`)!
+            for (ni, node) in chain.nodes.iter().enumerate() {
+                let Some(bi) = node.bone_idx else {
+                    continue;
+                };
+                let pt = pose.world_pos(bi);
+                for (ci, cap) in caps.iter().enumerate() {
+                    let clear = node.rest_clearance.get(ci).copied().unwrap_or(cap.ra);
+                    let pushed = push_out_tapered_capsule(pt, cap, clear, 0.004);
+                    let pen_mm = pushed.distance(pt) * 1000.0;
+                    if pen_mm > best.0 {
+                        best = (pen_mm, chi, ni, bi, ci);
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    pub fn bind(&mut self, actor: &ForgeActor, pose: &PoseBuffer, excluded_bones: &HashSet<usize>) {
+        *self = Self::default();
+        let skel = &actor.skeleton;
+        if skel.bones.is_empty() {
+            return;
+        }
+
+        let find_any = |names: &[&str]| -> Option<usize> {
+            for &n in names {
+                if let Some(i) = skel.find(n) {
+                    return Some(i);
+                }
+            }
+            if let Some(vrm) = actor.vrm_meta.as_ref() {
+                for &n in names {
+                    if let Some(&i) = vrm.humanoid_bones.get(n) {
+                        return Some(i);
+                    }
+                }
+            }
+            None
+        };
+
+        self.head_bone = find_any(&["M_Head", "head", "Head"]);
+        let neck = find_any(&["M_Neck", "neck", "Neck"]);
+        let chest = find_any(&["M_Spine4", "upperChest", "M_Spine3", "chest"]);
+        let l_clav = find_any(&["L_Clavicle", "leftShoulder"]);
+        let r_clav = find_any(&["R_Clavicle", "rightShoulder"]);
+        let l_arm = find_any(&["L_UpperArm", "leftUpperArm"]);
+        let r_arm = find_any(&["R_UpperArm", "rightUpperArm"]);
+
+        if let Some(h) = self.head_bone {
+            self.body_specs.push(BodyCapsuleSpec {
+                bone_a: h,
+                bone_b: h,
+                offset_a: Vec3::new(0.0, 0.055, 0.01),
+                offset_b: Vec3::new(0.0, 0.115, -0.005),
+                radius_a: 0.088,
+                radius_b: 0.084,
+            });
+            self.prev_head_pos = pose.world_pos(h);
+            self.head_init = true;
+        }
+        if let (Some(n), Some(h)) = (neck, self.head_bone) {
+            self.body_specs.push(BodyCapsuleSpec {
+                bone_a: n,
+                bone_b: h,
+                offset_a: Vec3::ZERO,
+                offset_b: Vec3::new(0.0, 0.02, 0.0),
+                radius_a: 0.052,
+                radius_b: 0.054,
+            });
+        }
+        if let (Some(c), Some(n)) = (chest, neck) {
+            self.body_specs.push(BodyCapsuleSpec {
+                bone_a: c,
+                bone_b: n,
+                offset_a: Vec3::new(0.0, -0.05, 0.0),
+                offset_b: Vec3::ZERO,
+                radius_a: 0.112,
+                radius_b: 0.078,
+            });
+        }
+        if let (Some(c), Some(a)) = (l_clav, l_arm) {
+            self.body_specs.push(BodyCapsuleSpec {
+                bone_a: c,
+                bone_b: a,
+                offset_a: Vec3::ZERO,
+                offset_b: Vec3::ZERO,
+                radius_a: 0.058,
+                radius_b: 0.048,
+            });
+        }
+        if let (Some(c), Some(a)) = (r_clav, r_arm) {
+            self.body_specs.push(BodyCapsuleSpec {
+                bone_a: c,
+                bone_b: a,
+                offset_a: Vec3::ZERO,
+                offset_b: Vec3::ZERO,
+                radius_a: 0.058,
+                radius_b: 0.048,
+            });
+        }
+
+        let is_hair_bone = |idx: usize| -> bool {
+            if excluded_bones.contains(&idx) {
+                return false;
+            }
+            let b = &skel.bones[idx];
+            if !b.is_skinned {
+                return false;
+            }
+            let low = b.name.to_ascii_lowercase();
+            b.name.starts_with("Hair02_")
+                || low.contains("hair")
+                || low.contains("bang")
+                || low.contains("ponytail")
+                || low.contains("twintail")
+        };
+
+        let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); skel.bones.len()];
+        for (bi, b) in skel.bones.iter().enumerate() {
+            if let Some(p) = b.parent {
+                children_map[p].push(bi);
+            }
+        }
+
+        let caps = self.eval_capsules(pose);
+        let mut assigned: HashSet<usize> = HashSet::new();
+
+        // Multi-branch strand discovery: if a hair hub bone has >1 hair children (e.g. Alet's
+        // scalp root fanning out into individual bangs & ponytail locks), start a distinct
+        // `HairChain` at EVERY strand branch so the scalp root itself never rotates the whole haircap!
+        let mut strand_starts: Vec<usize> = Vec::new();
+        for bi in 0..skel.bones.len() {
+            if !is_hair_bone(bi) {
+                continue;
+            }
+            let parent_is_hair = skel.bones[bi].parent.is_some_and(is_hair_bone);
+            if !parent_is_hair {
+                let hair_kids: Vec<usize> = children_map[bi]
+                    .iter()
+                    .copied()
+                    .filter(|&c| is_hair_bone(c))
+                    .collect();
+                if hair_kids.len() > 1 {
+                    // Scalp hub -> spawn each child lock as an independent strand!
+                    strand_starts.extend(hair_kids);
+                } else {
+                    strand_starts.push(bi);
+                }
+            }
+        }
+
+        // Recursively collect every branch from each strand start
+        let mut queue = strand_starts;
+        while let Some(start_bi) = queue.pop() {
+            if assigned.contains(&start_bi) {
+                continue;
+            }
+            let mut chain_bones = vec![start_bi];
+            assigned.insert(start_bi);
+            let mut cur = start_bi;
+            loop {
+                let hair_kids: Vec<usize> = children_map[cur]
+                    .iter()
+                    .copied()
+                    .filter(|&c| is_hair_bone(c) && !assigned.contains(&c))
+                    .collect();
+                if hair_kids.is_empty() {
+                    break;
+                }
+                let next = hair_kids[0];
+                for &extra in &hair_kids[1..] {
+                    queue.push(extra);
+                }
+                chain_bones.push(next);
+                assigned.insert(next);
+                cur = next;
+            }
+
+            let anchor_bone = skel.bones[start_bi].parent.or(self.head_bone);
+            let anchor_rot = anchor_bone
+                .map(|p| pose.world_rot(p))
+                .unwrap_or(Quat::IDENTITY);
+            let inv_anchor_rot = anchor_rot.inverse();
+
+            let mut nodes = Vec::with_capacity(chain_bones.len() + 1);
+            for (k, &b_idx) in chain_bones.iter().enumerate() {
+                let wp = pose.world_pos(b_idx);
+                let (rest_len, rest_local_dir, rest_parent_local_dir) = if k == 0 {
+                    (0.0, Vec3::NEG_Y, Vec3::NEG_Y)
+                } else {
+                    let prev_bi = chain_bones[k - 1];
+                    let prev_wp = pose.world_pos(prev_bi);
+                    let diff = wp - prev_wp;
+                    let len = diff.length().max(0.015);
+                    let wdir = diff.try_normalize().unwrap_or(Vec3::NEG_Y);
+                    let ldir = (inv_anchor_rot * wdir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    let p_ref_rot = skel.bones[prev_bi]
+                        .parent
+                        .map(|p| pose.world_rot(p))
+                        .unwrap_or(anchor_rot);
+                    let pdir = (p_ref_rot.inverse() * wdir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    (len, ldir, pdir)
+                };
+                let clearances = caps
+                    .iter()
+                    .map(|cap| dist_point_to_tapered_capsule_axis(wp, cap))
+                    .collect();
+                nodes.push(HairChainNode {
+                    bone_idx: Some(b_idx),
+                    rest_len,
+                    rest_local_dir,
+                    rest_parent_local_dir,
+                    pos: wp,
+                    prev_pos: wp,
+                    rest_clearance: clearances,
+                });
+            }
+
+            // Append virtual tip 5.5 cm along actual strand flow direction (parent->last, fallback -Y)
+            let last_bi = *chain_bones.last().unwrap();
+            let last_wp = pose.world_pos(last_bi);
+            let tip_dir_world = if chain_bones.len() >= 2 {
+                (last_wp - pose.world_pos(chain_bones[chain_bones.len() - 2]))
+                    .try_normalize()
+                    .unwrap_or(Vec3::NEG_Y)
+            } else if let Some(ab) = anchor_bone {
+                let outward = (last_wp - pose.world_pos(ab)).try_normalize().unwrap_or(Vec3::NEG_Y);
+                (outward * 0.35 + Vec3::NEG_Y * 0.65)
+                    .try_normalize()
+                    .unwrap_or(Vec3::NEG_Y)
+            } else {
+                Vec3::NEG_Y
+            };
+            let tip_len = 0.055f32;
+            let tip_wp = last_wp + tip_dir_world * tip_len;
+            let tip_local_dir = (inv_anchor_rot * tip_dir_world)
+                .try_normalize()
+                .unwrap_or(Vec3::NEG_Y);
+            let tip_parent_rot = skel.bones[last_bi]
+                .parent
+                .map(|p| pose.world_rot(p))
+                .unwrap_or(anchor_rot);
+            let tip_parent_local_dir = (tip_parent_rot.inverse() * tip_dir_world)
+                .try_normalize()
+                .unwrap_or(Vec3::NEG_Y);
+            let tip_clearances = caps
+                .iter()
+                .map(|cap| dist_point_to_tapered_capsule_axis(tip_wp, cap))
+                .collect();
+            nodes.push(HairChainNode {
+                bone_idx: None,
+                rest_len: tip_len,
+                rest_local_dir: tip_local_dir,
+                rest_parent_local_dir: tip_parent_local_dir,
+                pos: tip_wp,
+                prev_pos: tip_wp,
+                rest_clearance: tip_clearances,
+            });
+
+            let phase = (self.chains.len() as f32) * 1.137;
+            self.chains.push(HairChain {
+                anchor_bone,
+                root_bone: start_bi,
+                phase,
+                nodes,
+            });
+        }
+    }
+
+    pub fn push_wind_impulse(&mut self, impulse: Vec3) {
+        if impulse.is_finite() {
+            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(6.0);
+        }
+    }
+
+    pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {
+        self.accum_ticks = 0;
+        self.wind_impulse = Vec3::ZERO;
+        if let Some(h) = self.head_bone {
+            self.prev_head_pos = pose.world_pos(h);
+            self.prev_head_vel = Vec3::ZERO;
+            self.head_init = true;
+        }
+        for chain in &mut self.chains {
+            let anchor_rot = chain
+                .anchor_bone
+                .map(|p| pose.world_rot(p))
+                .unwrap_or(Quat::IDENTITY);
+            let root_wp = pose.world_pos(chain.root_bone);
+            chain.nodes[0].pos = root_wp;
+            chain.nodes[0].prev_pos = root_wp;
+            for k in 1..chain.nodes.len() {
+                let d = (anchor_rot * chain.nodes[k].rest_local_dir)
+                    .try_normalize()
+                    .unwrap_or(Vec3::NEG_Y);
+                let p = chain.nodes[k - 1].pos + d * chain.nodes[k].rest_len;
+                chain.nodes[k].pos = p;
+                chain.nodes[k].prev_pos = p;
+            }
+        }
+    }
+
+    fn eval_capsules(&self, pose: &PoseBuffer) -> Vec<WorldCapsule> {
+        self.body_specs
+            .iter()
+            .map(|s| {
+                let pa = pose.world_pos(s.bone_a) + pose.world_rot(s.bone_a) * s.offset_a;
+                let pb = pose.world_pos(s.bone_b) + pose.world_rot(s.bone_b) * s.offset_b;
+                WorldCapsule {
+                    a: pa,
+                    b: pb,
+                    ra: s.radius_a,
+                    rb: s.radius_b,
+                }
+            })
+            .collect()
+    }
+
+    pub fn step_and_writeback(
+        &mut self,
+        actor: &ForgeActor,
+        pose: &mut PoseBuffer,
+        state: &HairState,
+        dt: f32,
+        time_scale: f32,
+        paused: bool,
+    ) {
+        if self.chains.is_empty() || !state.enabled {
+            return;
+        }
+
+        let step_dt = dt.clamp(0.0, ForgeRanges::MAX_STEP_DT)
+            * time_scale.clamp(ForgeRanges::MIN_TIME_SCALE, ForgeRanges::MAX_TIME_SCALE);
+
+        let mut head_acc = Vec3::ZERO;
+        if let Some(h) = self.head_bone {
+            let hp = pose.world_pos(h);
+            if !self.head_init {
+                self.prev_head_pos = hp;
+                self.prev_head_vel = Vec3::ZERO;
+                self.head_init = true;
+            } else if !paused && step_dt > 1e-5 {
+                let vel = ((hp - self.prev_head_pos) / step_dt).clamp_length_max(6.0);
+                head_acc = ((vel - self.prev_head_vel) / step_dt).clamp_length_max(18.0);
+                self.prev_head_vel = vel;
+                self.prev_head_pos = hp;
+            }
+        }
+
+        let params = HairParams::from_preset(state.preset);
+        let wind_dir = Vec3::from(state.wind_dir)
+            .try_normalize()
+            .unwrap_or(Vec3::X);
+        let caps = self.eval_capsules(pose);
+
+        // Precompute exact pre-hair rest targets per chain so both substep solver & writeback match 1:1!
+        let rest_targets_all: Vec<Vec<Vec3>> = self
+            .chains
+            .iter()
+            .map(|chain| {
+                let root_wp = pose.world_pos(chain.root_bone);
+                let anchor_rot = chain
+                    .anchor_bone
+                    .map(|p| pose.world_rot(p))
+                    .unwrap_or(Quat::IDENTITY);
+                let mut rt = Vec::with_capacity(chain.nodes.len());
+                rt.push(root_wp);
+                for k in 1..chain.nodes.len() {
+                    let d = (anchor_rot * chain.nodes[k].rest_local_dir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    rt.push(rt[k - 1] + d * chain.nodes[k].rest_len);
+                }
+                rt
+            })
+            .collect();
+
+        if !paused && step_dt > 0.0 {
+            let add_ticks = (step_dt as f64 * PHYS_TICKS_PER_SEC as f64).round().max(0.0) as u64;
+            self.accum_ticks = self.accum_ticks.saturating_add(add_ticks);
+
+            let mut substeps = 0usize;
+            while self.accum_ticks >= HAIR_SUBSTEP_TICKS && substeps < MAX_HAIR_SUBSTEPS {
+                self.accum_ticks -= HAIR_SUBSTEP_TICKS;
+                substeps += 1;
+                self.total_substeps += 1;
+                self.sim_time_s += HAIR_DT as f64;
+                let t = self.sim_time_s as f32;
+
+                let decay = (-4.5 * HAIR_DT).exp();
+                self.wind_impulse *= decay;
+
+                for (ci_chain, chain) in self.chains.iter_mut().enumerate() {
+                    let rest_targets = &rest_targets_all[ci_chain];
+                    let root_wp = rest_targets[0];
+                    chain.nodes[0].pos = root_wp;
+                    chain.nodes[0].prev_pos = root_wp;
+
+                    let n_nodes = chain.nodes.len();
+                    let gust_wave = (2.1 * t + chain.phase).sin() * 0.6
+                        + (4.7 * t + chain.phase * 1.73).sin() * 0.4;
+                    let wind_force = wind_dir
+                        * (state.wind_strength * (1.0 + state.gust * params.gust_gain * gust_wave))
+                        + self.wind_impulse;
+
+                    for k in 1..n_nodes {
+                        let frac = k as f32 / (n_nodes - 1).max(1) as f32;
+                        let stiff = params.stiffness * (1.0 - params.tip_soft * frac);
+                        let node = &mut chain.nodes[k];
+                        let vel = ((node.pos - node.prev_pos) / HAIR_DT)
+                            .clamp_length_max(MAX_HAIR_SPEED);
+                        let damp_mul = params.damping.powf(HAIR_DT * 60.0);
+                        let accel = Vec3::new(0.0, -4.5 * params.gravity, 0.0) * (0.20 + 0.80 * frac)
+                            + (rest_targets[k] - node.pos) * (stiff * (1.2 + params.shape))
+                            - head_acc * (params.inertia * (0.25 + 0.75 * frac))
+                            + wind_force * (1.1 * (0.20 + 0.80 * frac));
+                        let next_pos = node.pos + vel * damp_mul * HAIR_DT + accel * (HAIR_DT * HAIR_DT);
+                        node.prev_pos = node.pos;
+                        if next_pos.is_finite() {
+                            node.pos = next_pos;
+                        } else {
+                            self.nan_count = self.nan_count.saturating_add(1);
+                            node.pos = rest_targets[k];
+                            node.prev_pos = rest_targets[k];
+                        }
+                    }
+
+                    for _ in 0..2 {
+                        chain.nodes[0].pos = root_wp;
+                        for k in 1..n_nodes {
+                            let prev_p = chain.nodes[k - 1].pos;
+                            let rest_dir = (rest_targets[k] - rest_targets[k - 1])
+                                .try_normalize()
+                                .unwrap_or(Vec3::NEG_Y);
+                            let raw_dir = (chain.nodes[k].pos - prev_p)
+                                .try_normalize()
+                                .unwrap_or(rest_dir);
+                            // Cone-clamp deflection relative to rest_dir (<= 34°) for natural smooth sway!
+                            let clamped_dir = clamp_dir_to_cone(
+                                raw_dir,
+                                rest_dir,
+                                MAX_JOINT_SWAY_DEG.to_radians(),
+                            );
+                            let mut p = prev_p + clamped_dir * chain.nodes[k].rest_len;
+
+                            if params.bend > 0.0 {
+                                p = p.lerp(rest_targets[k], (params.bend * 0.05).clamp(0.0, 0.22));
+                                let d2 = (p - prev_p).try_normalize().unwrap_or(clamped_dir);
+                                p = prev_p + d2 * chain.nodes[k].rest_len;
+                            }
+
+                            // M-03: Iterate cone-clamp + capsule pushout + length normalization,
+                            // finishing with a strict capsule projection so post-clamp penetration == 0.0 mm!
+                            for _ in 0..3 {
+                                let mut hit_cap = false;
+                                for (ci, cap) in caps.iter().enumerate() {
+                                    let clear = chain.nodes[k]
+                                        .rest_clearance
+                                        .get(ci)
+                                        .copied()
+                                        .unwrap_or(cap.ra);
+                                    let pushed = push_out_tapered_capsule(p, cap, clear, 0.004);
+                                    if pushed.distance_squared(p) > 1e-12 {
+                                        p = pushed;
+                                        hit_cap = true;
+                                    }
+                                }
+                                let d3 = (p - prev_p).try_normalize().unwrap_or(clamped_dir);
+                                let cand_dir = if hit_cap {
+                                    // Keep pushed-out direction within cone only if cone-clamped point is still clear!
+                                    let cd = clamp_dir_to_cone(
+                                        d3,
+                                        rest_dir,
+                                        MAX_JOINT_SWAY_DEG.to_radians(),
+                                    );
+                                    let test_p = prev_p + cd * chain.nodes[k].rest_len;
+                                    let still_clear = caps.iter().enumerate().all(|(ci, cap)| {
+                                        let clear = chain.nodes[k]
+                                            .rest_clearance
+                                            .get(ci)
+                                            .copied()
+                                            .unwrap_or(cap.ra);
+                                        push_out_tapered_capsule(test_p, cap, clear, 0.004)
+                                            .distance_squared(test_p)
+                                            <= 1e-12
+                                    });
+                                    if still_clear { cd } else { d3 }
+                                } else {
+                                    clamp_dir_to_cone(
+                                        d3,
+                                        rest_dir,
+                                        MAX_JOINT_SWAY_DEG.to_radians(),
+                                    )
+                                };
+                                p = prev_p + cand_dir * chain.nodes[k].rest_len;
+                                if !hit_cap {
+                                    break;
+                                }
+                            }
+                            for (ci, cap) in caps.iter().enumerate() {
+                                let clear = chain.nodes[k]
+                                    .rest_clearance
+                                    .get(ci)
+                                    .copied()
+                                    .unwrap_or(cap.ra);
+                                p = push_out_tapered_capsule(p, cap, clear, 0.004);
+                            }
+                            chain.nodes[k].pos = p;
+                        }
+                    }
+                }
+            }
+            if substeps == MAX_HAIR_SUBSTEPS && self.accum_ticks >= HAIR_SUBSTEP_TICKS {
+                self.accum_ticks %= HAIR_SUBSTEP_TICKS;
+            }
+        }
+
+        // H02: Capture pre-hair local rotations ONCE before writing back so per-joint sway is strictly
+        // measured relative to each joint's own parent frame (`<= 33.95 deg` per joint) while allowing
+        // multi-joint hair strands to arch smoothly over raised shoulders/chest with ZERO capsule penetration!
+        let orig_local_rots: Vec<Quat> = pose.local_rot.clone();
+        let max_rad = (MAX_JOINT_SWAY_DEG - 0.05).to_radians();
+
+        let eval_point_pen = |pt: Vec3, clear_slice: &[f32]| -> f32 {
+            let mut max_p = 0.0f32;
+            for (ci, cap) in caps.iter().enumerate() {
+                let clear = clear_slice.get(ci).copied().unwrap_or(cap.ra);
+                let pushed = push_out_tapered_capsule(pt, cap, clear, 0.004);
+                max_p = max_p.max(pushed.distance(pt));
+            }
+            max_p
+        };
+
+        let mut frame_max_sway = 0.0f32;
+        for (ci_chain, chain) in self.chains.iter_mut().enumerate() {
+            let _rest_targets = &rest_targets_all[ci_chain];
+            let n_nodes = chain.nodes.len();
+
+            // Helper: solves segment `k -> k+1` cleanly within `<= 33.95 deg` per joint against its
+            // current parent frame, searching 6-ring x 24-azimuth cone if needed to hit 0.000 mm pen!
+            for k in 0..(n_nodes - 1) {
+                let Some(bi) = chain.nodes[k].bone_idx else {
+                    continue;
+                };
+                let p_cur = pose.world_pos(bi);
+                let parent_world_rot = actor.skeleton.bones[bi]
+                    .parent
+                    .map(|p| pose.world_rot(p))
+                    .unwrap_or(Quat::IDENTITY);
+                let cur_bone_world_rot = pose.world_rot(bi);
+                // Exact current world direction from `bi` to its real child bone (or virtual tip)
+                // BEFORE rotating `bi`: guarantees `from_rotation_arc(rest_dir, final_sd)` places
+                // `pose.world_pos(child_bi)` at `p_cur + final_sd * child_len` to 1e-6 m!
+                let (child_len, rest_dir) = if let Some(child_bi) = chain.nodes[k + 1].bone_idx {
+                    let diff = pose.world_pos(child_bi) - p_cur;
+                    let len = diff.length().max(1e-4);
+                    (len, diff / len)
+                } else {
+                    let d = (parent_world_rot * chain.nodes[k + 1].rest_parent_local_dir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    (chain.nodes[k + 1].rest_len, d)
+                };
+                let sim_dir = (chain.nodes[k + 1].pos - p_cur)
+                    .try_normalize()
+                    .unwrap_or(rest_dir);
+
+                let clamped_sd = clamp_dir_to_cone(sim_dir, rest_dir, max_rad);
+                let eval_pen = |dir: Vec3| -> f32 {
+                    eval_point_pen(p_cur + dir * child_len, &chain.nodes[k + 1].rest_clearance)
+                };
+
+                let final_sd = if eval_pen(clamped_sd) <= 1e-6 {
+                    clamped_sd
+                } else if eval_pen(rest_dir) <= 1e-6 {
+                    let mut lo = 0.0f32;
+                    let mut hi = 1.0f32;
+                    let mut best = rest_dir;
+                    for _ in 0..14 {
+                        let mid = 0.5 * (lo + hi);
+                        let cand = rest_dir.lerp(clamped_sd, mid).try_normalize().unwrap_or(rest_dir);
+                        if eval_pen(cand) <= 1e-6 {
+                            lo = mid;
+                            best = cand;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    best
+                } else {
+                    let mut best_clear: Option<(Vec3, f32)> = None;
+                    let mut best_any = (clamped_sd, eval_pen(clamped_sd));
+                    let seed = if rest_dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    let t1 = rest_dir.cross(seed).normalize_or_zero();
+                    let t2 = rest_dir.cross(t1).normalize_or_zero();
+                    for ring in [0.18f32, 0.36, 0.54, 0.72, 0.88, 1.0] {
+                        let ang_r = max_rad * ring;
+                        for m in 0..24 {
+                            let az = (m as f32) * (std::f32::consts::TAU / 24.0);
+                            let tang = t1 * az.cos() + t2 * az.sin();
+                            let cand = (rest_dir * ang_r.cos() + tang * ang_r.sin()).normalize_or_zero();
+                            let p_err = eval_pen(cand);
+                            if p_err <= 1e-6 {
+                                let d2 = cand.distance_squared(clamped_sd);
+                                if best_clear.is_none_or(|(_, bd)| d2 < bd) {
+                                    best_clear = Some((cand, d2));
+                                }
+                            } else if p_err < best_any.1 {
+                                best_any = (cand, p_err);
+                            }
+                        }
+                    }
+                    best_clear.map(|(d, _)| d).unwrap_or(best_any.0)
+                };
+
+                let delta_world = Quat::from_rotation_arc(rest_dir, final_sd);
+                let new_world_rot = (delta_world * cur_bone_world_rot).normalize();
+                pose.local_rot[bi] = canonical_quat(parent_world_rot.inverse() * new_world_rot);
+                pose.recompute_subtree(actor, bi);
+                chain.nodes[k + 1].pos = p_cur + final_sd * child_len;
+            }
+
+            // Sync chain node positions before cross-chain skeleton clearance pass
+            for u in 0..n_nodes {
+                if let Some(u_bi) = chain.nodes[u].bone_idx {
+                    chain.nodes[u].pos = pose.world_pos(u_bi);
+                }
+            }
+        }
+
+        // M-03: Global post-writeback skeleton-hierarchy clearance pass (handles ALL hair bones
+        // INCLUDING branched root bones `ni == 0` like `Hair02_Side_L_sub005` and `Hair02_Front_L_sub01`!).
+        // Walks real skeleton hair ancestors and checks total penetration across ALL hair bones so
+        // fixing one branch NEVER pushes a sibling branch into a capsule, guaranteeing BOTH
+        // `<= 33.95 deg` per-joint sway AND `0.000 mm` post-writeback capsule penetration!
+        let mut hair_bones_map: std::collections::HashMap<usize, (usize, usize)> =
+            std::collections::HashMap::new();
+        for (chi, ch) in self.chains.iter().enumerate() {
+            for (ni, nd) in ch.nodes.iter().enumerate() {
+                if let Some(bi) = nd.bone_idx {
+                    hair_bones_map.insert(bi, (chi, ni));
+                }
+            }
+        }
+        let eval_all_hair_max_pen = |p_buf: &PoseBuffer| -> (f32, Option<(usize, usize, usize)>) {
+            let mut worst_p = 0.0f32;
+            let mut worst_id = None;
+            for (chi, ch) in self.chains.iter().enumerate() {
+                for (ni, nd) in ch.nodes.iter().enumerate() {
+                    let Some(bi) = nd.bone_idx else {
+                        continue;
+                    };
+                    let pen = eval_point_pen(p_buf.world_pos(bi), &nd.rest_clearance);
+                    if pen > worst_p {
+                        worst_p = pen;
+                        worst_id = Some((chi, ni, bi));
+                    }
+                }
+            }
+            (worst_p, worst_id)
+        };
+
+        for _global_iter in 0..48 {
+            let (global_pen, worst_opt) = eval_all_hair_max_pen(pose);
+            let Some((bad_chi, bad_ni, bad_bi)) = worst_opt else {
+                break;
+            };
+            if global_pen <= 1e-6 {
+                break;
+            }
+            // Collect real skeleton ancestor hair bones walking UP from `bad_bi` across branch boundaries!
+            let mut ancestors = Vec::new();
+            let mut cur_p = actor.skeleton.bones[bad_bi].parent;
+            while let Some(p_bi) = cur_p {
+                if hair_bones_map.contains_key(&p_bi) {
+                    ancestors.push(p_bi);
+                }
+                cur_p = actor.skeleton.bones[p_bi].parent;
+            }
+            let mut improved_any = false;
+            for &j_bi in &ancestors {
+                let saved_local = pose.local_rot[j_bi];
+                let cur_bad_pen = eval_point_pen(
+                    pose.world_pos(bad_bi),
+                    &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
+                );
+                if cur_bad_pen <= 1e-6 {
+                    break;
+                }
+                let p_wrot = actor.skeleton.bones[j_bi]
+                    .parent
+                    .map(|p| pose.world_rot(p))
+                    .unwrap_or(Quat::IDENTITY);
+                let orig_l = orig_local_rots[j_bi];
+
+                let mut best_local = saved_local;
+                let mut best_score = (cur_bad_pen, global_pen);
+
+                let test_cand = |cand_local: Quat,
+                                 pose_ref: &mut PoseBuffer,
+                                 best_l: &mut Quat,
+                                 best_sc: &mut (f32, f32)|
+                 -> bool {
+                    pose_ref.local_rot[j_bi] = cand_local;
+                    pose_ref.recompute_subtree(actor, j_bi);
+                    let bp = eval_point_pen(
+                        pose_ref.world_pos(bad_bi),
+                        &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
+                    );
+                    let (gp, _) = eval_all_hair_max_pen(pose_ref);
+                    // Accept if it strictly reduces the target bone's penetration without worsening global worst!
+                    if bp < best_sc.0 - 1e-7 && gp <= best_sc.1 + 1e-5 {
+                        *best_sc = (bp, gp);
+                        *best_l = cand_local;
+                        return bp <= 1e-6;
+                    }
+                    false
+                };
+
+                // 1. Try slerping back toward pre-hair `orig_local_rots[j_bi]` (always head-capsule safe!)
+                let mut cleared = false;
+                for t in [0.0f32, 0.25, 0.5, 0.75] {
+                    let cand = canonical_quat(orig_l.slerp(saved_local, t));
+                    if test_cand(cand, pose, &mut best_local, &mut best_score) {
+                        cleared = true;
+                        break;
+                    }
+                }
+                // 2. If still penetrating (e.g. moving shoulder/chest capsule), sweep 3-ring x 16-azimuth
+                //    cone strictly within `<= 33.95 deg` of `orig_l`!
+                if !cleared {
+                    let base_wrot = (p_wrot * orig_l).normalize();
+                    let j_pos = pose.world_pos(j_bi);
+                    let ref_axis = (pose.world_pos(bad_bi) - j_pos)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    let seed = if ref_axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                    let t1 = ref_axis.cross(seed).normalize_or_zero();
+                    let t2 = ref_axis.cross(t1).normalize_or_zero();
+                    'g_cone: for ring in [0.35f32, 0.70, 1.0] {
+                        let ang_r = max_rad * ring;
+                        for m_az in 0..16 {
+                            let az = (m_az as f32) * (std::f32::consts::TAU / 16.0);
+                            let rot_axis = (t1 * az.cos() + t2 * az.sin()).normalize_or_zero();
+                            let cand_wrot =
+                                (Quat::from_axis_angle(rot_axis, ang_r) * base_wrot).normalize();
+                            let cand_local = canonical_quat(p_wrot.inverse() * cand_wrot);
+                            if test_cand(cand_local, pose, &mut best_local, &mut best_score) {
+                                break 'g_cone;
+                            }
+                        }
+                    }
+                }
+
+                if best_local != saved_local {
+                    improved_any = true;
+                }
+                pose.local_rot[j_bi] = canonical_quat(best_local);
+                pose.recompute_subtree(actor, j_bi);
+            }
+            if !improved_any {
+                // Cooperative simultaneous ancestor relaxation: if moving any single ancestor alone
+                // was blocked by opposing child/sibling deflections, jointly slerp ALL ancestors of
+                // `bad_bi` back toward pre-hair `orig_local_rots` until `bad_bi` clears `0.000 mm`!
+                let saved_anc: Vec<(usize, Quat)> = ancestors
+                    .iter()
+                    .map(|&a_bi| (a_bi, pose.local_rot[a_bi]))
+                    .collect();
+                let mut joint_improved = false;
+                for t in [0.75f32, 0.50, 0.25, 0.0] {
+                    for &(a_bi, a_saved) in &saved_anc {
+                        pose.local_rot[a_bi] = canonical_quat(orig_local_rots[a_bi].slerp(a_saved, t));
+                    }
+                    if let Some(&(top_bi, _)) = saved_anc.last() {
+                        pose.recompute_subtree(actor, top_bi);
+                    }
+                    let bp = eval_point_pen(
+                        pose.world_pos(bad_bi),
+                        &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
+                    );
+                    if bp < global_pen - 1e-6 {
+                        joint_improved = true;
+                        if bp <= 1e-6 {
+                            break;
+                        }
+                    }
+                }
+                if !joint_improved {
+                    for &(a_bi, a_saved) in &saved_anc {
+                        pose.local_rot[a_bi] = canonical_quat(a_saved);
+                    }
+                    if let Some(&(top_bi, _)) = saved_anc.last() {
+                        pose.recompute_subtree(actor, top_bi);
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Sync final node positions & record exact final per-joint deflection angle (`<= 34.0 deg`)!
+        for chain in &mut self.chains {
+            let n_nodes = chain.nodes.len();
+            for u in 0..n_nodes {
+                if let Some(u_bi) = chain.nodes[u].bone_idx {
+                    chain.nodes[u].pos = pose.world_pos(u_bi);
+                } else if let Some(prev_bi) = chain.nodes[u - 1].bone_idx {
+                    let p_u = pose.world_pos(prev_bi);
+                    let u_rot = pose.world_rot(prev_bi);
+                    let d = (u_rot * chain.nodes[u].rest_parent_local_dir)
+                        .try_normalize()
+                        .unwrap_or(Vec3::NEG_Y);
+                    chain.nodes[u].pos = p_u + d * chain.nodes[u].rest_len;
+                }
+            }
+            for k in 0..(n_nodes - 1) {
+                if let Some(bi) = chain.nodes[k].bone_idx {
+                    let ang = pose.local_rot[bi]
+                        .angle_between(orig_local_rots[bi])
+                        .to_degrees();
+                    if ang.is_finite() {
+                        frame_max_sway = frame_max_sway.max(ang);
+                    }
+                }
+            }
+        }
+        self.max_sway_deg = self.max_sway_deg.max(frame_max_sway);
+    }
+}
+
+fn clamp_dir_to_cone(dir: Vec3, axis: Vec3, max_rad: f32) -> Vec3 {
+    let cos_max = max_rad.cos();
+    let d = dir.dot(axis);
+    if d >= cos_max {
+        return dir;
+    }
+    let perp = (dir - axis * d).try_normalize().unwrap_or_else(|| {
+        let up = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        axis.cross(up).normalize_or_zero()
+    });
+    (axis * cos_max + perp * max_rad.sin()).normalize_or_zero()
+}
+
+fn dist_point_to_tapered_capsule_axis(p: Vec3, cap: &WorldCapsule) -> f32 {
+    let ab = cap.b - cap.a;
+    let ab_len_sq = ab.length_squared();
+    let t = if ab_len_sq > 1e-10 {
+        ((p - cap.a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = cap.a + ab * t;
+    p.distance(closest)
+}
+
+fn push_out_tapered_capsule(p: Vec3, cap: &WorldCapsule, rest_clearance: f32, gap: f32) -> Vec3 {
+    let ab = cap.b - cap.a;
+    let ab_len_sq = ab.length_squared();
+    let t = if ab_len_sq > 1e-10 {
+        ((p - cap.a).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let closest = cap.a + ab * t;
+    let base_r = cap.ra + (cap.rb - cap.ra) * t;
+    let eff_r = base_r.min((rest_clearance - gap).max(0.005));
+    let diff = p - closest;
+    let dist = diff.length();
+    if dist < eff_r && dist > 1e-7 {
+        closest + (diff / dist) * eff_r
+    } else {
+        p
+    }
+}

@@ -1,0 +1,23 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Local third-party assets (not redistributed under MIT; app falls back to procedural mannequin)
+/Assets/
+
+# Runtime captures, sessions, logs, and local MCP trust/token state
+/Captures/
+/Sessions/
+/Logs/
+trusted_mcp_hosts.json
+.mcp_bridge_token
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
+/.vscode/
+/.idea/

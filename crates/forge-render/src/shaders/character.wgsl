@@ -1,0 +1,582 @@
+// Unified Physics Forge Studio Character Shader (WGSL)
+// Modes:
+//   0 = Standard PBR (Cook-Torrance GGX + URP MaskMap R=Metal/G=AO/A=Smooth + ACES Filmic + Cornea Catchlight)
+//   1 = Endfield Cel-NPR (+ Inverted-Hull Outline pass)
+//   2 = Silver Palace Hybrid PBR-NPR (Porcelain SSS / Dual-Shifted Kajiya-Kay Hair / Gem Iris / GGX)
+//   3 = Calibrated Linear-Space FEM Soft-Tissue Heatmap (exact 6-stop 0/4/8/14/20/28+ mm stops)
+//   4 = Solid Studio Clay (Sculptor Matcap + Rim)
+//   5 = Density-Adaptive Barycentric Wireframe
+
+struct SceneUniforms {
+    view_proj: mat4x4<f32>,
+    cam_pos: vec4<f32>,
+    key_dir: vec4<f32>,
+    key_color: vec4<f32>,
+    fill_dir: vec4<f32>,
+    fill_color: vec4<f32>,
+    rim_dir: vec4<f32>,
+    rim_color: vec4<f32>,
+    ambient_exposure: vec4<f32>,
+    render_flags: vec4<u32>, // x=shading_mode, y=wire_overlay, z=outline_pass, w=soft_node_count
+    soft_nodes_pos_rad: array<vec4<f32>, 24>,
+    soft_nodes_disp_mm: array<vec4<f32>, 6>,
+    skin_dent_pos_rad: vec4<f32>,   // xyz = world pos, w = radius_m
+    skin_dent_nrm_depth: vec4<f32>, // xyz = surface normal, w = depth_m
+    phase2_params: vec4<f32>,       // x = denier, y = garter_tension, z = textile_kind, w = sim_time_s
+    garter_groove: vec4<f32>,       // xyz = thigh garter ring center, w = indent_m (M08)
+    garter_axis: vec4<f32>,         // xyz = normalized thigh bone axis, w = unused (M08)
+    skin_dent_plane: vec4<f32>,     // xyz = leg axis hint, w = topological target_leg_id (1=left, 2=right, 0=none; H-04)
+};
+
+struct MaterialUniforms {
+    base_color: vec4<f32>,
+    shade_color: vec4<f32>,
+    mat_params: vec4<f32>, // x=metallic, y=roughness, z=alpha_cutoff, w=flip_normal_green
+    mat_flags: vec4<u32>,  // x=surface_role, y=has_urp_mask, z=is_cornea_catchlight, w=is_occluder
+};
+
+@group(0) @binding(0) var<uniform> scene: SceneUniforms;
+@group(1) @binding(0) var<uniform> mat: MaterialUniforms;
+@group(1) @binding(1) var albedo_tex: texture_2d<f32>;
+@group(1) @binding(2) var normal_tex: texture_2d<f32>;
+@group(1) @binding(3) var mask_tex: texture_2d<f32>;
+@group(1) @binding(4) var linear_samp: sampler;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) tangent: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) bary: vec3<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) leg_id: f32,
+};
+
+struct VertexOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_n: vec3<f32>,
+    @location(2) world_t: vec4<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) bary: vec3<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) leg_id: f32,
+};
+
+@vertex
+fn vs_main(v: VertexIn) -> VertexOut {
+    var out: VertexOut;
+    var wp = v.pos;
+    var n = normalize(v.normal);
+
+    // Phase 2 (H-04): Volume-preserving Mexican-hat skin indentation (`Contact.cginc` exact formula!)
+    // Strictly isolated by per-vertex bone-weight topological leg ownership (`abs(v.leg_id - target_leg_id) < 0.25`)
+    // so large-radius (`80 mm`, `18 mm`) dents NEVER deform the opposite thigh under ANY leg pose!
+    if (mat.mat_flags.x == 1u
+        && scene.skin_dent_nrm_depth.w > 0.00005
+        && scene.skin_dent_pos_rad.w > 0.001
+        && scene.skin_dent_plane.w > 0.5
+        && abs(v.leg_id - scene.skin_dent_plane.w) < 0.25) {
+        let dvec = wp - scene.skin_dent_pos_rad.xyz;
+        let rad = max(scene.skin_dent_pos_rad.w, 0.006);
+        let s = dot(dvec, dvec) / (rad * rad);
+        if (s < 6.0) {
+            let dent_n = normalize(scene.skin_dent_nrm_depth.xyz);
+            let depth = scene.skin_dent_nrm_depth.w;
+            let ex = exp(-s);
+            let h = depth * (s - 1.0) * ex;
+            wp = wp + dent_n * h;
+            // Analytic Mexican-hat radial slope normal perturbation
+            let tang_vec = dvec - dent_n * dot(dvec, dent_n);
+            let dh_dr = depth * (2.0 - s) * ex * (2.0 / (rad * rad));
+            n = normalize(n - tang_vec * clamp(dh_dr, -18.0, 18.0));
+        }
+    }
+
+    // Phase 2 (M08): Circumferential thigh garter groove aligned to the actual tilted thigh bone axis!
+    // Compresses thigh skin inward under the strap AND bulges soft flesh above/below with analytic normal tilt!
+    if (mat.mat_flags.x == 1u && scene.garter_groove.w > 0.00005) {
+        let gvec = wp - scene.garter_groove.xyz;
+        let gaxis = normalize(scene.garter_axis.xyz);
+        let g_along = dot(gvec, gaxis);
+        let g_rad_vec = gvec - gaxis * g_along;
+        let gr = length(g_rad_vec);
+        if (abs(g_along) < 0.055 && gr < 0.14 && gr > 0.02) {
+            let w_g = 0.017;
+            let s_g = (g_along * g_along) / (w_g * w_g);
+            let ex_g = exp(-s_g);
+            let h_g = scene.garter_groove.w * (s_g - 1.0) * ex_g;
+            let rad_dir = g_rad_vec / gr;
+            wp = wp + rad_dir * h_g;
+            let dh_dz = scene.garter_groove.w * (2.0 - s_g) * ex_g * (2.0 * g_along / (w_g * w_g));
+            n = normalize(n - gaxis * clamp(dh_dz, -1.6, 1.6));
+        }
+    }
+
+    if (scene.render_flags.z == 1u) {
+        let dist = distance(scene.cam_pos.xyz, wp);
+        let width = min(0.0022, dist * 0.00082);
+        wp = wp + n * width;
+    }
+    out.clip_pos = scene.view_proj * vec4<f32>(wp, 1.0);
+    out.world_pos = wp;
+    out.world_n = n;
+    out.world_t = v.tangent;
+    out.uv = v.uv;
+    out.bary = v.bary;
+    out.color = v.color;
+    out.leg_id = v.leg_id;
+    return out;
+}
+
+fn srgb_to_linear_c(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(srgb_to_linear_c(rgb.x), srgb_to_linear_c(rgb.y), srgb_to_linear_c(rgb.z));
+}
+
+fn linear_to_srgb_c(c: f32) -> f32 {
+    let x = max(c, 0.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(linear_to_srgb_c(rgb.x), linear_to_srgb_c(rgb.y), linear_to_srgb_c(rgb.z));
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn studio_ggx(f0: vec3<f32>, rough: f32, nl: f32, nv: f32, nh: f32, vh: f32) -> vec3<f32> {
+    let r2 = rough * rough;
+    let a2 = r2 * r2;
+    let d = nh * nh * (a2 - 1.0) + 1.0;
+    let k = (rough + 1.0) * (rough + 1.0) * 0.125;
+    let vis = 0.25 / max(0.001, mix(nv, 1.0, k) * mix(nl, 1.0, k));
+    let fresnel = mix(f0, vec3<f32>(1.0), pow(1.0 - vh, 5.0));
+    return fresnel * a2 * vis * nl / max(0.00001, d * d);
+}
+
+fn get_soft_disp_mm(idx: u32) -> f32 {
+    let vec_i = idx / 4u;
+    let lane = idx % 4u;
+    let v = scene.soft_nodes_disp_mm[vec_i];
+    if (lane == 0u) { return v.x; }
+    if (lane == 1u) { return v.y; }
+    if (lane == 2u) { return v.z; }
+    return v.w;
+}
+
+// Exact proportional 0–32 mm sRGB scientific colormap (even 8 mm steps + crisp >32 mm overflow magenta)
+// matching UI colorbar legend AND burned PNG colorbar pixel-for-pixel (applied post-tonemap!).
+fn fem_colormap_srgb(mm: f32) -> vec3<f32> {
+    let c0 = vec3<f32>(0.10, 0.24, 0.58); // 0 mm   -> (26, 61, 148)
+    let c1 = vec3<f32>(0.07, 0.64, 0.78); // 8 mm   -> (18, 163, 199)
+    let c2 = vec3<f32>(0.24, 0.80, 0.38); // 16 mm  -> (61, 204, 97)
+    let c3 = vec3<f32>(0.96, 0.84, 0.16); // 24 mm  -> (245, 214, 41)
+    let c4 = vec3<f32>(0.94, 0.22, 0.14); // 32 mm  -> (240, 56, 36)
+    let c_over = vec3<f32>(0.95, 0.16, 0.78); // >32 mm -> (242, 41, 199) exact overflow step
+
+    if (mm > 32.0) {
+        return c_over;
+    }
+    let t = clamp(mm / 32.0, 0.0, 1.0) * 4.0;
+    if (t <= 1.0) { return mix(c0, c1, t); }
+    if (t <= 2.0) { return mix(c1, c2, t - 1.0); }
+    if (t <= 3.0) { return mix(c2, c3, t - 2.0); }
+    return mix(c3, c4, t - 3.0);
+}
+
+fn evaluate_fem_field_mm(wp: vec3<f32>) -> vec2<f32> {
+    let n_count = min(scene.render_flags.w, 24u);
+    var max_mm = 0.0;
+    var max_influence = 0.0;
+    for (var i = 0u; i < n_count; i = i + 1u) {
+        let nr = scene.soft_nodes_pos_rad[i];
+        let rad = max(nr.w, 0.04);
+        let d = distance(wp, nr.xyz);
+        if (d < rad * 2.2) {
+            let u = d / rad;
+            let w = exp(-1.65 * u * u);
+            let disp = get_soft_disp_mm(i) * w;
+            max_mm = max(max_mm, disp);
+            max_influence = max(max_influence, w);
+        }
+    }
+    return vec2<f32>(max_mm, max_influence);
+}
+
+fn wireframe_edge_factor(bary: vec3<f32>) -> f32 {
+    let g = sqrt(dpdx(bary) * dpdx(bary) + dpdy(bary) * dpdy(bary));
+    let dist_px = bary / max(g, vec3<f32>(1e-6));
+    let w = 0.92;
+    let line = 1.0 - smoothstep(w - 0.35, w + 0.35, min(dist_px.x, min(dist_px.y, dist_px.z)));
+    // Density-aware screen-space fade: hides sub-pixel hair/face clumping (<1.35px) while keeping body topology crisp!
+    let tri_height_px = 1.0 / max(max(g.x, g.y), max(g.z, 1e-6));
+    let density_fade = smoothstep(1.35, 3.8, tri_height_px);
+    return line * density_fade;
+}
+
+@fragment
+fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    if (mat.mat_flags.w == 1u) {
+        discard;
+    }
+
+    let albedo_sample = textureSample(albedo_tex, linear_samp, in.uv);
+
+    // Inverted-hull Endfield outline pass
+    if (scene.render_flags.z == 1u) {
+        if (mat.mat_params.z > 0.0 || mat.mat_flags.z == 1u || mat.mat_flags.x == 3u || mat.mat_flags.x == 6u) {
+            discard;
+        }
+        let base_lin = albedo_sample.rgb * mat.base_color.rgb;
+        let out_col = linear_to_srgb(0.12 * base_lin + vec3<f32>(0.026, 0.012, 0.025));
+        return vec4<f32>(out_col, 1.0);
+    }
+
+    // Cornea catchlight overlay (T_Eye_REF.png): render bright specular catchlights transparently, NEVER black eyes!
+    if (mat.mat_flags.z == 1u) {
+        let mode = scene.render_flags.x;
+        if (mode >= 3u) {
+            discard;
+        }
+        let luma = dot(albedo_sample.rgb, vec3<f32>(0.299, 0.587, 0.114));
+        if (luma < 0.04) {
+            discard;
+        }
+        let glow = clamp(albedo_sample.rgb * 1.45, vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(glow, clamp(luma * 1.35, 0.0, 0.92));
+    }
+
+    var out_alpha = 1.0;
+    // L9-03: Clamp vertex COLOR_0 to [0, 1] per Khronos glTF 2.0 before multiplying into alpha & baseColor!
+    let vcol = clamp(in.color, vec4<f32>(0.0), vec4<f32>(1.0));
+    let eff_alpha = albedo_sample.a * mat.base_color.a * vcol.a;
+    if (mat.mat_flags.z == 2u) {
+        // M-09 + M8-04: True glTF/VRM1 AlphaMode::Blend translucency (`baseColorFactor.a * albedo.a * COLOR_0.a`)!
+        out_alpha = clamp(eff_alpha, 0.0, 1.0);
+        if (out_alpha < 0.004) {
+            discard;
+        }
+    } else if (mat.mat_params.z > 0.0) {
+        // M5-05 + M7-06 + M8-04: Exact Khronos glTF 2.0 Section 5.19.10 MASK rule including `COLOR_0.a`:
+        // discard whenever `alpha < alphaCutoff`, otherwise render fully opaque (`out_alpha = 1.0`)!
+        let cut = mat.mat_params.z;
+        if (eff_alpha < cut) {
+            discard;
+        }
+        out_alpha = 1.0;
+    }
+
+    var n = normalize(in.world_n);
+    if (!front_facing) {
+        n = -n;
+    }
+
+    // Perturb normal via tangent-space normal map
+    let t_raw = in.world_t.xyz;
+    let t_ortho = normalize(t_raw - n * dot(t_raw, n));
+    let b_vec = cross(n, t_ortho) * in.world_t.w;
+    let nmap_raw = textureSample(normal_tex, linear_samp, in.uv).xyz * 2.0 - 1.0;
+    if (length(nmap_raw) > 0.25) {
+        var nx = nmap_raw.x;
+        var ny = nmap_raw.y;
+        if (mat.mat_params.w > 0.5) {
+            ny = -ny;
+        }
+        let nz = max(nmap_raw.z, 0.05);
+        n = normalize(t_ortho * nx + b_vec * ny + n * nz);
+    }
+
+    let v = normalize(scene.cam_pos.xyz - in.world_pos);
+    let l = normalize(scene.key_dir.xyz);
+    let h = normalize(l + v);
+    let nl = dot(n, l);
+    let nl_sat = max(nl, 0.0);
+    let nv = clamp(dot(n, v), 0.001, 1.0);
+    let nh = clamp(dot(n, h), 0.0, 1.0);
+    let vh = clamp(dot(v, h), 0.0, 1.0);
+    let fill_nl = max(dot(n, normalize(scene.fill_dir.xyz)), 0.0);
+    let rim_nl = max(dot(n, normalize(scene.rim_dir.xyz)), 0.0);
+    let edge = pow(1.0 - nv, 3.0);
+
+    var metal = clamp(mat.mat_params.x, 0.0, 1.0);
+    var rough = clamp(mat.mat_params.y, 0.16, 0.96);
+    var ao = 1.0;
+    if (mat.mat_flags.y == 1u) {
+        let m = textureSample(mask_tex, linear_samp, in.uv);
+        metal = clamp(m.r, 0.0, 1.0);
+        ao = clamp(m.g, 0.25, 1.0);
+        rough = clamp(1.0 - m.a, 0.18, 0.95);
+    }
+
+    var base_c = albedo_sample.rgb * mat.base_color.rgb * vcol.rgb;
+    let role = mat.mat_flags.x;
+    let mode = scene.render_flags.x;
+    let exposure = scene.ambient_exposure.w;
+    let amb = scene.ambient_exposure.xyz;
+
+    // Phase 2 (H-04): Concave indentation crease AO + capillary pressure flush (topologically leg-isolated!)
+    if (role == 1u
+        && scene.skin_dent_nrm_depth.w > 0.0002
+        && scene.skin_dent_pos_rad.w > 0.001
+        && scene.skin_dent_plane.w > 0.5
+        && abs(in.leg_id - scene.skin_dent_plane.w) < 0.25)
+    {
+        let dd = in.world_pos - scene.skin_dent_pos_rad.xyz;
+        let rad = max(scene.skin_dent_pos_rad.w, 0.006);
+        let s = dot(dd, dd) / (rad * rad);
+        if (s < 3.5) {
+            let pit_ao = (1.0 - smoothstep(0.0, 1.15, s)) * clamp(scene.skin_dent_nrm_depth.w * 48.0, 0.0, 0.46);
+            ao = ao * (1.0 - pit_ao);
+            let flush = smoothstep(0.25, 1.1, s) * (1.0 - smoothstep(1.2, 3.2, s)) * clamp(scene.skin_dent_nrm_depth.w * 75.0, 0.0, 0.42);
+            base_c = mix(base_c, base_c * vec3<f32>(1.14, 0.84, 0.82) + vec3<f32>(0.05, 0.01, 0.012), flush);
+        }
+    }
+    // Phase 2: Subtle flesh-compression AO & capillary warmth along the thigh garter crease
+    if (role == 1u && scene.garter_groove.w > 0.0002) {
+        let gvec = in.world_pos - scene.garter_groove.xyz;
+        let gaxis = normalize(scene.garter_axis.xyz);
+        let g_along = dot(gvec, gaxis);
+        let gr = length(gvec - gaxis * g_along);
+        if (abs(g_along) < 0.055 && gr < 0.14 && gr > 0.02) {
+            let s_g = (g_along * g_along) / (0.017 * 0.017);
+            let groove_ao = exp(-s_g * 1.4) * clamp(scene.garter_groove.w * 65.0, 0.0, 0.42);
+            ao = ao * (1.0 - groove_ao);
+            let rim_flush = smoothstep(0.5, 1.3, s_g) * (1.0 - smoothstep(1.6, 3.6, s_g)) * clamp(scene.garter_groove.w * 50.0, 0.0, 0.28);
+            base_c = mix(base_c, base_c * vec3<f32>(1.10, 0.86, 0.84), rim_flush);
+        }
+    }
+
+    // Phase 2: Procedural Chantilly Floral Lace (role == 8) alpha & sheen modulation
+    if (role == 8u && mode < 3u) {
+        let lu = in.uv.x * 14.0;
+        let lv = in.uv.y * 22.0;
+        let cell = fract(vec2<f32>(lu, lv)) - vec2<f32>(0.5);
+        let ring = abs(length(cell) - 0.30);
+        let floral = smoothstep(0.11, 0.03, ring);
+        let vine = smoothstep(0.16, 0.04, abs(sin(lu * 3.14159) * cos(lv * 3.14159)));
+        let mesh_tulle = 0.26 + 0.14 * (sin(in.uv.x * 260.0) * sin(in.uv.y * 260.0) * 0.5 + 0.5);
+        let scallop = smoothstep(0.92, 0.99, in.uv.y + 0.03 * sin(in.uv.x * 38.0));
+        if (scallop > 0.65) {
+            discard;
+        }
+        let lace_solid = max(floral, vine * 0.85);
+        out_alpha = clamp(mix(mesh_tulle, 0.94, lace_solid), 0.18, 0.96);
+        base_c = mix(base_c * 0.82, base_c * 1.25 + vec3<f32>(0.06, 0.05, 0.08), lace_solid);
+    }
+
+    // Phase 2: Beer-Lambert Optical Nylon Stocking + Live Snag/Run/Rung Damage Mask (role == 10, `Nylon.shader` port!)
+    if (role == 10u && mode < 3u) {
+        // M05: Half-texel clamp inside each leg's half-domain ([0,0.5) left, [0.5,1] right)
+        // so bilinear GPU filtering NEVER bleeds damage across the u=0.5 leg boundary!
+        let half_texel = 0.5 / 256.0;
+        let clamped_u = select(
+            clamp(in.uv.x, half_texel, 0.5 - half_texel),
+            clamp(in.uv.x, 0.5 + half_texel, 1.0 - half_texel),
+            in.uv.x >= 0.5,
+        );
+        let dmg = textureSample(mask_tex, linear_samp, vec2<f32>(clamped_u, in.uv.y));
+        let aperture = dmg.r;
+        let run = dmg.g;
+        let rung = dmg.b;
+        let rim = dmg.a;
+        if (aperture > 0.52) {
+            discard;
+        }
+        let denier = clamp(scene.phase2_params.x, 8.0, 120.0);
+        let denier_k = clamp(denier / 42.0, 0.22, 2.8);
+        // Grazing Beer-Lambert optical path length (`tau = k / nv`)
+        let tau = (0.36 * denier_k) / max(nv, 0.22);
+        var coverage = 1.0 - exp(-tau);
+        // Micro-knit course/wale weave shimmer
+        let weave = 0.5 + 0.5 * sin(in.uv.x * 280.0) * sin(in.uv.y * 240.0);
+        // Ladder run opens sheer channel with horizontal cross-rungs & rolled rim
+        coverage = coverage * (1.0 - 0.78 * run) + rung * 0.52 + rim * 0.38;
+        // Top cuff reinforcement band (v < 0.07)
+        let cuff = 1.0 - smoothstep(0.04, 0.08, in.uv.y);
+        coverage = mix(coverage, 0.92, cuff);
+        out_alpha = clamp(coverage, 0.08, 0.96);
+
+        // Topologically leg-isolated concave pit AO & stretched-rim sheen on the indented nylon stocking
+        var nylon_ao = 1.0;
+        var dent_rim_boost = 0.0;
+        if (scene.skin_dent_nrm_depth.w > 0.0002
+            && scene.skin_dent_pos_rad.w > 0.001
+            && scene.skin_dent_plane.w > 0.5
+            && abs(in.leg_id - scene.skin_dent_plane.w) < 0.25)
+        {
+            let dd = in.world_pos - scene.skin_dent_pos_rad.xyz;
+            let rad = max(scene.skin_dent_pos_rad.w, 0.006);
+            let s = dot(dd, dd) / (rad * rad);
+            if (s < 3.5) {
+                let pit = (1.0 - smoothstep(0.0, 1.05, s)) * clamp(scene.skin_dent_nrm_depth.w * 45.0, 0.0, 0.44);
+                nylon_ao = 1.0 - pit;
+                dent_rim_boost = smoothstep(0.45, 1.1, s) * (1.0 - smoothstep(1.2, 2.8, s))
+                    * clamp(scene.skin_dent_nrm_depth.w * 42.0, 0.0, 0.26);
+            }
+        }
+        let sheer_tint = mix(vec3<f32>(0.18, 0.13, 0.12), vec3<f32>(0.04, 0.038, 0.055), coverage);
+        let knit_sheen = pow(1.0 - nv, 2.4) * (0.14 + 0.08 * weave) + rim * 0.18 + rung * 0.14 + dent_rim_boost;
+        let nylon_lit = sheer_tint * (0.28 + 0.72 * nl_sat * nylon_ao + 0.28 * fill_nl * nylon_ao)
+            + vec3<f32>(0.42, 0.36, 0.38) * knit_sheen
+            + vec3<f32>(0.32, 0.28, 0.32) * pow(nh, 36.0) * (0.18 + dent_rim_boost * 0.65);
+        return vec4<f32>(linear_to_srgb(aces_filmic(nylon_lit * exposure)), out_alpha);
+    }
+
+    // Mode 3: Exact Unshaded Calibrated Displacement Heatmap (1:1 sRGB match with HUD & PNG colorbar!)
+    if (mode == 3u) {
+        let fem = evaluate_fem_field_mm(in.world_pos);
+        let disp_mm = fem.x;
+        let hm_srgb = fem_colormap_srgb(disp_mm);
+        return vec4<f32>(hm_srgb, out_alpha);
+    }
+
+    // Mode 4: Solid Studio Clay
+    if (mode == 4u) {
+        let clay_albedo = vec3<f32>(0.76, 0.72, 0.68);
+        let wrap = clamp((nl + 0.32) / 1.32, 0.0, 1.0);
+        let spec = pow(nh, 28.0) * 0.14;
+        let col = clay_albedo * (0.20 + 0.76 * wrap * ao + 0.16 * fill_nl) + vec3<f32>(spec) + vec3<f32>(0.10, 0.12, 0.16) * edge;
+        return vec4<f32>(linear_to_srgb(aces_filmic(col * exposure)), out_alpha);
+    }
+
+    // Mode 5: Pro Blender-Style Dark Charcoal Achromatic Wireframe over Neutral Studio Clay
+    if (mode == 5u) {
+        let clay = vec3<f32>(0.54, 0.56, 0.59) * (0.28 + 0.72 * (0.5 * nl + 0.5));
+        let wf = wireframe_edge_factor(in.bary);
+        let line_col = vec3<f32>(0.07, 0.08, 0.09);
+        let final_srgb = mix(linear_to_srgb(aces_filmic(clay * exposure)), line_col, wf * 0.64);
+        return vec4<f32>(final_srgb, out_alpha);
+    }
+
+    var rgb = vec3<f32>(0.0);
+
+    if (mode == 1u) {
+        // Endfield Cel-NPR (exact port of StudioLighting.cginc::EndfieldLight)
+        let coord = clamp(0.5 * nl + 0.58, 0.0, 1.0);
+        let aa = max(0.015, fwidth(coord) * 0.65);
+        let band = smoothstep(0.51 - aa, 0.51 + aa, coord);
+        let mid = smoothstep(0.33 - aa, 0.33 + aa, coord);
+        let cool = mix(vec3<f32>(0.57, 0.51, 0.68), clamp(mat.shade_color.rgb, vec3<f32>(0.3), vec3<f32>(0.86)), 0.26);
+        let dark = base_c * cool + vec3<f32>(0.003, 0.002, 0.008);
+        rgb = mix(dark, base_c * (0.93 + 0.10 * nl_sat), 0.22 * mid + 0.78 * band);
+        let glint = smoothstep(0.959, 0.978, nh);
+        let rim_e = vec3<f32>(1.0, 0.73, 0.48) * pow(1.0 - nv, 3.5) * clamp(0.5 + 0.5 * nl, 0.0, 1.0);
+        rgb = rgb * (0.54 + 0.46 * scene.key_color.w + 0.46 * amb.x);
+        rgb = rgb + rim_e * (0.23 + 0.5 * scene.rim_color.w) + glint * (0.012 + metal * 0.24) * mix(vec3<f32>(1.0), base_c, metal);
+    } else if (mode == 2u) {
+        // Silver Palace Hybrid PBR-NPR (exact port of StudioLighting.cginc::SilverLight)
+        let pearl = vec3<f32>(0.68, 0.83, 1.0);
+        let rose = vec3<f32>(1.0, 0.64, 0.59);
+        let key_w = scene.key_color.w;
+        let fill_w = amb.x + 0.12 + scene.fill_color.w * clamp(n.y * 0.6 + 0.5, 0.0, 1.0);
+        let wrap = clamp((nl + 0.38) / 1.38, 0.0, 1.0);
+
+        if (role == 1u) {
+            // Porcelain wavelength-dependent SSS Skin
+            let scatter = clamp((vec3<f32>(nl) + vec3<f32>(0.74, 0.45, 0.38)) / vec3<f32>(1.74, 1.45, 1.38), vec3<f32>(0.0), vec3<f32>(1.0));
+            let red_s = exp(-9.0 * nl * nl) * 0.067 + 0.08 * edge * clamp(-nl, 0.0, 1.0);
+            let porcelain = mix(base_c, base_c * vec3<f32>(1.10, 0.99, 1.015) + vec3<f32>(0.017, 0.012, 0.021), 0.56);
+            rgb = porcelain * (fill_w * ao + 0.06 + key_w * scatter);
+            rgb = rgb + red_s * vec3<f32>(1.0, 0.19, 0.12) * base_c + vec3<f32>(0.048 * pow(nh, 32.0) + 0.022 * pow(nh, 96.0));
+            rgb = rgb + edge * 0.082 * rose;
+        } else if (role == 2u) {
+            // Dual-Shifted Kajiya-Kay Anisotropic Hair
+            var axis = b_vec - n * dot(b_vec, n);
+            if (dot(axis, axis) < 0.1) {
+                axis = vec3<f32>(0.0, 1.0, 0.0) - n * n.y;
+            }
+            axis = normalize(axis + vec3<f32>(0.0001));
+            let along = dot(axis, h);
+            let a = along - 0.14 * nh;
+            let b = along + 0.22 * nh;
+            let wide = exp(-34.0 * a * a) * pow(nh, 4.0);
+            let fine = exp(-145.0 * b * b) * pow(nh, 8.0);
+            let body = pow(max(base_c, vec3<f32>(0.0001)), vec3<f32>(1.15)) * vec3<f32>(0.96, 0.975, 1.035);
+            rgb = body * (fill_w * 0.83 + key_w * (0.15 + 0.75 * wrap)) + 0.011 * pearl;
+            rgb = rgb + mix(rose, vec3<f32>(1.0), 0.46) * wide * 0.25 + pearl * fine * 0.36 + pearl * edge * 0.13;
+        } else if (role == 3u) {
+            // Deepened Emerald/Gem Iris + Lower Caustic Glow
+            let deep = pow(max(base_c, vec3<f32>(0.0001)), vec3<f32>(1.25)) * vec3<f32>(1.11, 0.92, 1.25);
+            let lower = clamp(0.46 - n.y * 2.5, 0.0, 1.0);
+            let sparkle = normalize(v + vec3<f32>(0.27, 0.34, 0.0));
+            let gem = pow(clamp(dot(n, sparkle), 0.0, 1.0), 190.0);
+            rgb = deep * (0.65 + wrap * 0.52) + sqrt(max(base_c, vec3<f32>(0.0))) * lower * 0.31;
+            rgb = rgb + gem * 0.63 * pearl + vec3<f32>(0.25 * pow(nh, 100.0)) + edge * 0.1 * rose;
+        } else {
+            let f0 = mix(vec3<f32>(0.04), base_c, metal);
+            let spec = studio_ggx(f0, rough, nl_sat, nv, nh, vh);
+            let diff = base_c * (1.0 - 0.79 * metal) * (fill_w * 0.81 * ao + key_w * (0.93 * nl_sat + 0.11 * wrap));
+            let refl = reflect(-v, n);
+            let strip = smoothstep(0.69, 0.83, refl.y) * (1.0 - smoothstep(0.87, 1.0, refl.y));
+            let env = f0 * (0.15 + 0.51 * metal + 0.42 * edge + strip * 0.65);
+            rgb = diff + env + min(vec3<f32>(1.3), spec) * key_w;
+        }
+        rgb = rgb + pearl * (0.027 + scene.rim_color.w) * edge * clamp(1.0 - nl, 0.0, 1.0);
+    } else {
+        // Mode 0: Standard Studio PBR (Cook-Torrance GGX + Subtle Skin Wrap)
+        let f0 = mix(vec3<f32>(0.04), base_c, metal);
+        let spec = studio_ggx(f0, rough, nl_sat, nv, nh, vh);
+        let wrap = select(nl_sat, clamp((nl + 0.24) / 1.24, 0.0, 1.0), role == 1u);
+        let diff_col = base_c * (1.0 - metal * 0.82);
+        let key_lit = scene.key_color.rgb * scene.key_color.w * wrap;
+        let fill_lit = scene.fill_color.rgb * scene.fill_color.w * (0.35 + 0.65 * fill_nl);
+        let rim_lit = scene.rim_color.rgb * scene.rim_color.w * rim_nl * (0.25 + 0.75 * edge);
+        let hemi = mix(amb * 0.65, amb * 1.25, n.y * 0.5 + 0.5) * ao;
+        rgb = diff_col * (hemi + key_lit + fill_lit) + min(vec3<f32>(2.0), spec) * scene.key_color.rgb * scene.key_color.w + rim_lit * (0.20 + 0.80 * diff_col);
+        if (role == 3u) {
+            // Keep iris vibrant and clear under PBR too
+            let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.25, 0.30, 0.0))), 0.0, 1.0), 140.0);
+            rgb = rgb * 1.12 + vec3<f32>(0.55, 0.85, 0.95) * sparkle;
+        } else if (role == 5u) {
+            // Phase 2: Atelier Jacquard Anisotropic Warp/Weft Silk + Diagonal Twill & Fine Gold Brocade Lattice
+            let t_h = dot(t_ortho, h);
+            let b_h = dot(b_vec, h);
+            let warp_spec = exp(-22.0 * t_h * t_h - 4.0 * b_h * b_h) * pow(nh, 6.0);
+            let weft_spec = exp(-4.0 * t_h * t_h - 26.0 * b_h * b_h) * pow(nh, 6.0);
+            let twill = 0.5 + 0.5 * sin((in.uv.x * 160.0 + in.uv.y * 160.0) * 3.14159);
+            let du_l = abs(fract(in.uv.x * 9.0 + in.uv.y * 12.0) - 0.5);
+            let dv_l = abs(fract(in.uv.x * 9.0 - in.uv.y * 12.0) - 0.5);
+            let lattice = smoothstep(0.055, 0.015, min(du_l, dv_l));
+            let border = smoothstep(0.91, 0.96, in.uv.y) * (1.0 - smoothstep(0.97, 0.995, in.uv.y));
+            let gold = vec3<f32>(0.86, 0.66, 0.24);
+            let brocade = clamp(lattice * 0.28 + border * 0.85, 0.0, 0.90);
+            rgb = rgb * (0.94 + 0.08 * twill);
+            rgb = mix(rgb, gold * (0.35 + 0.85 * nl_sat + pow(nh, 42.0) * 0.45), brocade);
+            rgb = rgb + (base_c * 0.85 + vec3<f32>(0.24, 0.09, 0.11)) * (warp_spec * 0.34 + weft_spec * 0.22)
+                + mix(base_c * 1.4, gold, 0.35) * edge * 0.26;
+        } else if (role == 9u) {
+            // Phase 2: Velvet & Garter Band with retro-reflective sheen + gold piping edge
+            let velvet_sheen = pow(1.0 - nv, 2.2) * (0.28 + 0.72 * nl_sat);
+            let piping = 1.0 - smoothstep(0.06, 0.14, min(in.uv.y, 1.0 - in.uv.y));
+            rgb = rgb * 0.82 + (base_c * 1.45 + vec3<f32>(0.18, 0.10, 0.22)) * velvet_sheen * 0.55;
+            rgb = mix(rgb, vec3<f32>(0.88, 0.70, 0.30) * (0.45 + 0.85 * nl_sat + pow(nh, 48.0) * 0.5), piping * 0.85);
+        }
+    }
+
+    var final_srgb = linear_to_srgb(aces_filmic(rgb * exposure));
+
+    // Optional dark achromatic wireframe overlay on top of any shaded mode
+    if (scene.render_flags.y == 1u) {
+        let wf = wireframe_edge_factor(in.bary);
+        final_srgb = mix(final_srgb, vec3<f32>(0.08, 0.09, 0.10), wf * 0.60);
+    }
+
+    return vec4<f32>(final_srgb, out_alpha);
+}

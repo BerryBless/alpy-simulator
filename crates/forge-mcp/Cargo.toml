@@ -1,0 +1,12 @@
+[package]
+name = "forge-mcp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+tiny_http.workspace = true
+thiserror.workspace = true

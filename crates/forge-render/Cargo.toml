@@ -1,0 +1,16 @@
+[package]
+name = "forge-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+forge-core = { path = "../forge-core" }
+forge-assets = { path = "../forge-assets" }
+forge-physics = { path = "../forge-physics" }
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+glam.workspace = true
+image.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
