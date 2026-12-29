@@ -311,7 +311,7 @@ impl SimulationEngine {
     /// exact unified GPU-matched deformed skin surface (TetFEM dermal displacement + active garter
     /// groove + active Mexican-hat skin dent) over all 131k+ body/hand/finger/nail triangles.
     fn project_active_garments(&mut self, doc: &ForgeDocument) {
-        if doc.cloth.nylon_enabled {
+        if self.nylon_snag.skin_dent.current_depth_m > 1e-5 {
             self.nylon_snag
                 .snap_skin_dent_to_skin(&self.actor, &self.deformed);
         }
@@ -402,6 +402,7 @@ impl SimulationEngine {
                     let v = Vec3::from(impulse);
                     self.hair_sim.push_wind_impulse(v);
                     self.vrm_spring.push_wind_impulse(v);
+                    self.silk_cloth.push_wind_impulse(v);
                 }
             }
         }
@@ -1069,6 +1070,10 @@ impl SimulationEngine {
         // (including body-morph edits, paused soft-tissue edits, and Near/Mid LOD frames)!
         self.tet_fem
             .apply_to_deformed_skin(&self.pose, &mut self.deformed, &self.last_soft_tissue);
+        // Apply surface-anchored virtual soft-tissue displacement for rigs without dedicated jiggle bones
+        // (0 ns no-op on Alet where all 20 soft nodes are real bones).
+        self.soft_tissue
+            .apply_virtual_deform_to_submeshes(&self.actor, &mut self.deformed);
     }
 
     pub fn skin_and_update_biomech(&mut self) {

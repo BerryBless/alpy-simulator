@@ -57,6 +57,9 @@ pub struct SkinDentState {
     /// H-04: Owning leg (`Some(false)` = left, `Some(true)` = right) so large-radius skin dents
     /// NEVER bleed onto or relax non-penetration protection on the opposite thigh!
     pub target_leg_is_right: Option<bool>,
+    /// True when a dent targets non-leg body areas (torso, belly, arms, cheeks) or a rig without
+    /// humanoid leg bones (`gpu_skin_dent_target_leg_id() == 3.0`, isolating `v.leg_id < 0.5`).
+    pub target_general_body: bool,
 }
 
 impl Default for SkinDentState {
@@ -71,6 +74,7 @@ impl Default for SkinDentState {
             current_depth_m: 0.0,
             vel_m_s: 0.0,
             target_leg_is_right: None,
+            target_general_body: false,
         }
     }
 }
@@ -119,33 +123,11 @@ impl NylonSnagSolver {
     pub fn bind(&mut self, actor: &ForgeActor, pose: &PoseBuffer, deformed: &[DeformedSubMesh]) {
         *self = Self::default();
         let skel = &actor.skeleton;
-        let find_any = |names: &[&str]| -> Option<usize> {
-            for &n in names {
-                if let Some(i) = skel.find(n) {
-                    return Some(i);
-                }
-            }
-            if let Some(vrm) = actor.vrm_meta.as_ref() {
-                for &n in names {
-                    if let Some(&i) = vrm.humanoid_bones.get(n) {
-                        return Some(i);
-                    }
-                }
-            }
-            None
-        };
+        let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
 
         let pairs = [
-            (
-                find_any(&["L_Thigh", "leftUpperLeg"]),
-                find_any(&["L_Shin", "leftLowerLeg"]),
-                find_any(&["L_Foot", "leftFoot"]),
-            ),
-            (
-                find_any(&["R_Thigh", "rightUpperLeg"]),
-                find_any(&["R_Shin", "rightLowerLeg"]),
-                find_any(&["R_Foot", "rightFoot"]),
-            ),
+            (rig.l_thigh, rig.l_shin, rig.l_foot),
+            (rig.r_thigh, rig.r_shin, rig.r_foot),
         ];
 
         for (leg_idx, (thigh_opt, shin_opt, foot_opt)) in pairs.into_iter().enumerate() {
@@ -400,17 +382,27 @@ impl NylonSnagSolver {
         self.skin_dent.normal = best_nrm.try_normalize().unwrap_or(Vec3::Z);
         self.skin_dent.target_depth_m = (depth_mm * 0.001).clamp(0.0, 0.018);
         self.skin_dent.radius_m = (radius_mm * 0.001).clamp(0.006, 0.080);
-        self.skin_dent.target_leg_is_right = if self.skin_dent.active {
-            best_is_right
+        // If click is within 14 cm of a leg stocking surface, enforce strict H-04 single-leg
+        // isolation; otherwise allow torso/belly/arm/cheek indentation (`target_general_body = true`).
+        if self.skin_dent.active {
+            if best_is_right.is_some() && best_d < 0.14 * 0.14 {
+                self.skin_dent.target_leg_is_right = best_is_right;
+                self.skin_dent.target_general_body = false;
+            } else {
+                self.skin_dent.target_leg_is_right = None;
+                self.skin_dent.target_general_body = true;
+            }
         } else {
-            None
-        };
+            self.skin_dent.target_leg_is_right = None;
+            self.skin_dent.target_general_body = false;
+        }
     }
 
     pub fn clear_skin_dent(&mut self) {
         self.skin_dent.target_depth_m = 0.0;
         self.skin_dent.active = false;
         self.skin_dent.target_leg_is_right = None;
+        self.skin_dent.target_general_body = false;
     }
 
     /// Triggers a deterministic realistic Nylon Snag (open teardrop aperture + vertical ladder run +
@@ -574,6 +566,7 @@ impl NylonSnagSolver {
                 self.skin_dent.current_depth_m = 0.0;
                 self.skin_dent.vel_m_s = 0.0;
                 self.skin_dent.target_leg_is_right = None;
+                self.skin_dent.target_general_body = false;
             }
         }
         self.repair();
@@ -613,9 +606,9 @@ impl NylonSnagSolver {
         }
     }
 
-    /// H-04: Returns topological leg ID (`1.0 = left leg`, `2.0 = right leg`, `0.0 = inactive`)
-    /// so `character.wgsl` isolates GPU skin indentation & AO strictly by bone-weight vertex leg ownership
-    /// — 100% pose-invariant even when legs cross or adduct (`L_Thigh Y -19 deg`, `L_Shin Y -27 deg Z 12 deg`)!
+    /// H-04: Returns topological target ID (`1.0 = left leg`, `2.0 = right leg`, `3.0 = general body`,
+    /// `0.0 = inactive`) so `character.wgsl` isolates leg dents strictly by bone-weight leg ownership
+    /// while ALSO permitting torso/belly/arm/cheek indentation on ANY character!
     pub fn gpu_skin_dent_target_leg_id(&self) -> f32 {
         if self.skin_dent.current_depth_m <= 1e-5 {
             return 0.0;
@@ -623,19 +616,20 @@ impl NylonSnagSolver {
         match self.skin_dent.target_leg_is_right {
             Some(false) => 1.0,
             Some(true) => 2.0,
+            None if self.skin_dent.target_general_body => 3.0,
             None => 0.0,
         }
     }
 
-    /// H-04: Returns `[nx, ny, nz, target_leg_id]` where `w` carries the exact topological leg ID
-    /// (`1.0` left, `2.0` right, `0.0` none) for pose-invariant GPU vertex & fragment isolation.
+    /// H-04: Returns `[nx, ny, nz, target_leg_id]` where `w` carries the exact topological target ID
+    /// (`1.0` left, `2.0` right, `3.0` general torso/body, `0.0` none) for GPU vertex & fragment isolation.
     pub fn gpu_skin_dent_leg_plane(&self, pose: &PoseBuffer) -> [f32; 4] {
         let leg_id = self.gpu_skin_dent_target_leg_id();
         if leg_id < 0.5 {
             return [0.0, 0.0, 0.0, 0.0];
         }
         let Some(target_is_right) = self.skin_dent.target_leg_is_right else {
-            return [0.0, 0.0, 0.0, 0.0];
+            return [0.0, 1.0, 0.0, leg_id];
         };
         let Some(dented_leg) = self.legs.iter().find(|l| l.is_right == target_is_right) else {
             return [0.0, 0.0, 0.0, leg_id];
@@ -873,6 +867,31 @@ impl NylonSnagSolver {
             if snapped_n.dot(self.skin_dent.normal) > 0.2 {
                 self.skin_dent.normal = snapped_n;
             }
+        } else if self.skin_dent.target_general_body {
+            // Snap general torso/arm/cheek dent cleanly onto the exact nearest deformed body surface vertex + normal!
+            let raw = self.skin_dent.raw_world_pos;
+            let mut best: Option<(Vec3, Vec3, f32)> = None;
+            for (sm, def) in actor.submeshes.iter().zip(deformed.iter()) {
+                if !sm.is_body_mesh {
+                    continue;
+                }
+                for (vi, &vp) in def.positions.iter().enumerate() {
+                    let d2 = vp.distance_squared(raw);
+                    if d2 < 0.08 * 0.08 && best.is_none_or(|(_, _, bd)| d2 < bd) {
+                        let vn = def
+                            .normals
+                            .get(vi)
+                            .copied()
+                            .and_then(|n| n.try_normalize())
+                            .unwrap_or(Vec3::Z);
+                        best = Some((vp, vn, d2));
+                    }
+                }
+            }
+            if let Some((sp, sn, _)) = best {
+                self.skin_dent.world_pos = sp;
+                self.skin_dent.normal = sn;
+            }
         }
     }
 
@@ -962,31 +981,41 @@ impl NylonSnagSolver {
             garter_indent_m,
         };
 
-        // Full-body collider (`(-10.0, 10.0)` includes ALL 131k+ body/hand/finger/nail triangles)
-        // with BOTH garter groove AND target-leg skin dent applied!
+        // Clothed rigs (Silver Palace, Endfield, Beacon VRM1, Catalog models) carry loose capes,
+        // skirts, thigh holsters, and heavy boots inside `is_body_mesh` submeshes. Conform their
+        // stockings strictly to the leg's own anatomical collider so loose overhanging garments
+        // never explode stocking vertices outward; preserve full 131k-tri `all_body_collider`
+        // hand/finger/nail projection on bare-skin rigs (Alet) for exact H2-01 zero-intersection!
+        let is_bare_skin_rig =
+            actor.skeleton.find("M_Hips").is_some() && actor.skeleton.find("L_Thigh").is_some();
+
         let dent_leg_bones_ref = dent_leg.and_then(|is_r| {
             self.legs
                 .iter()
                 .find(|l| l.is_right == is_r)
                 .map(|l| l.leg_bones.clone())
         });
-        let all_body_collider = BodySkinMeshCollider::build(
-            actor,
-            deformed,
-            None,
-            0.0,
-            (-10.0, 10.0),
-            if dent_active {
-                combined_deform_params
-            } else {
-                garter_only_params
-            },
-            if dent_active {
-                dent_leg_bones_ref.as_ref()
-            } else {
-                None
-            },
-        );
+        let all_body_collider = if is_bare_skin_rig {
+            Some(BodySkinMeshCollider::build(
+                actor,
+                deformed,
+                None,
+                0.0,
+                (-10.0, 10.0),
+                if dent_active {
+                    combined_deform_params
+                } else {
+                    garter_only_params
+                },
+                if dent_active {
+                    dent_leg_bones_ref.as_ref()
+                } else {
+                    None
+                },
+            ))
+        } else {
+            None
+        };
 
         for leg in &mut self.legs {
             let apply_dent = dent_active && dent_leg == Some(leg.is_right);
@@ -1070,7 +1099,8 @@ impl NylonSnagSolver {
                 }
             };
             collider.project_surface_clear(&mut leg.pos, &leg.indices, 0.0013, 16);
-            all_body_collider.project_triangles_only_clear(&mut leg.pos, &leg.indices, 0.0008, 16);
+            if let Some(ref all_body_collider) = all_body_collider {
+                all_body_collider.project_triangles_only_clear(&mut leg.pos, &leg.indices, 0.0008, 16);
             sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
             let mut remaining = collider.project_surface_clear(&mut leg.pos, &leg.indices, 0.0013, 6);
             remaining = remaining.max(
@@ -1171,6 +1201,9 @@ impl NylonSnagSolver {
                     );
                     sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
                 }
+            }
+            } else {
+                sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
             }
             for i in 0..n {
                 if leg.pos[i].distance_squared(leg.prev[i]) > 0.02 * 0.02 {

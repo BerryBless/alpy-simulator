@@ -153,6 +153,7 @@ pub struct SilkClothSolver {
     garter_surface: DynamicRenderSurface,
     pinned_panel_vert: Option<(usize, usize, Vec3)>,
     last_pin_resolved: Option<(Vec3, usize, usize)>,
+    wind_impulse: Vec3,
 
     accum_ticks: u64,
     sim_time_s: f64,
@@ -209,6 +210,7 @@ impl Default for SilkClothSolver {
             },
             pinned_panel_vert: None,
             last_pin_resolved: None,
+            wind_impulse: Vec3::ZERO,
             accum_ticks: 0,
             sim_time_s: 0.0,
             total_substeps: 0,
@@ -239,30 +241,15 @@ impl SilkClothSolver {
     pub fn bind(&mut self, actor: &ForgeActor, pose: &PoseBuffer, deformed: &[DeformedSubMesh]) {
         *self = Self::default();
         let skel = &actor.skeleton;
-        let find_any = |names: &[&str]| -> Option<usize> {
-            for &n in names {
-                if let Some(i) = skel.find(n) {
-                    return Some(i);
-                }
-            }
-            if let Some(vrm) = actor.vrm_meta.as_ref() {
-                for &n in names {
-                    if let Some(&i) = vrm.humanoid_bones.get(n) {
-                        return Some(i);
-                    }
-                }
-            }
-            None
-        };
-
-        self.hips_bone = find_any(&["M_Hips", "hips", "Hips"]);
-        self.spine_bone = find_any(&["M_Spine2", "spine", "M_Spine3", "chest"]);
-        self.l_thigh_bone = find_any(&["L_Thigh", "leftUpperLeg"]);
-        self.r_thigh_bone = find_any(&["R_Thigh", "rightUpperLeg"]);
-        self.l_shin_bone = find_any(&["L_Shin", "leftLowerLeg"]);
-        self.r_shin_bone = find_any(&["R_Shin", "rightLowerLeg"]);
-        self.l_foot_bone = find_any(&["L_Foot", "leftFoot"]);
-        self.r_foot_bone = find_any(&["R_Foot", "rightFoot"]);
+        let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+        self.hips_bone = rig.hips;
+        self.spine_bone = rig.spine.or(rig.chest);
+        self.l_thigh_bone = rig.l_thigh;
+        self.r_thigh_bone = rig.r_thigh;
+        self.l_shin_bone = rig.l_shin;
+        self.r_shin_bone = rig.r_shin;
+        self.l_foot_bone = rig.l_foot;
+        self.r_foot_bone = rig.r_foot;
         if let Some(hi) = self.hips_bone {
             self.rest_hips_rot = pose.world_rot(hi);
         }
@@ -946,8 +933,15 @@ impl SilkClothSolver {
         }
     }
 
+    pub fn push_wind_impulse(&mut self, impulse: Vec3) {
+        if impulse.is_finite() {
+            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(8.0);
+        }
+    }
+
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer, garter_tension: f32) {
         self.accum_ticks = 0;
+        self.wind_impulse = Vec3::ZERO;
         self.pinned_panel_vert = None;
         self.live_stretch_pct = 0.0;
         self.live_penetration_mm = 0.0;
@@ -1019,8 +1013,10 @@ impl SilkClothSolver {
                 let inv_dt2 = 1.0 / (CLOTH_DT * CLOTH_DT);
 
                 let gust = 1.0 + hair_state.gust * (0.40 * (2.3 * t).sin() + 0.25 * (5.1 * t).cos());
+                self.wind_impulse *= (-4.0 * CLOTH_DT).exp();
                 // Physically scaled aerodynamic drag so silk billows gracefully instead of flying vertically!
-                let wind_accel = wind_dir * (hair_state.wind_strength.min(4.0) * 0.85 * gust);
+                let wind_accel = wind_dir * (hair_state.wind_strength.min(4.0) * 0.85 * gust)
+                    + self.wind_impulse * 2.4;
                 let pin_copy = self.pinned_panel_vert;
 
                 for (pi, panel) in self.panels.iter_mut().enumerate() {

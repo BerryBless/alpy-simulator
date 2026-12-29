@@ -8,6 +8,7 @@ pub mod optics;
 pub mod pipeline;
 pub mod pose;
 pub mod retarget;
+pub mod rig_resolver;
 pub mod silk_cloth;
 pub mod skin_collider;
 pub mod soft_tissue;
@@ -29,6 +30,7 @@ pub use optics::{
 pub use pipeline::{SimulationEngine, TemporalJitterMetrics};
 pub use pose::{DeformedSubMesh, PoseBuffer, compute_region_mass_scales};
 pub use retarget::{RetargetMetrics, is_false_ledger_action_clip};
+pub use rig_resolver::UniversalRigMap;
 pub use silk_cloth::{DynamicRenderSurface, DynamicSurfaceKind, SilkClothSolver};
 pub use skin_collider::{
     BodySkinMeshCollider, GpuSkinDeformParams, SkinTri, collect_leg_bone_sets, vertex_leg_id,
@@ -1960,6 +1962,171 @@ mod tests {
                 eng_c2.motion_ik.current_frame()
             );
             assert_eq!(eng_c2.motion_ik.clip_time, 0.0);
+        }
+    }
+
+    #[test]
+    fn universal_all_6_viewport_tools_work_across_all_4_character_rig_families() {
+        let presets = [
+            ("alet_default", "Alet FBX"),
+            ("endfield_laevat", "Endfield Bip001"),
+            ("silver_palace_alf", "Silver Palace UE5"),
+            ("beacon_vrm", "Beacon VRM1"),
+        ];
+
+        for (id, label) in presets {
+            let actor = load_actor_by_id_or_path(id)
+                .unwrap_or_else(|e| panic!("failed to load {label} ({id}): {e}"));
+            let rig = UniversalRigMap::resolve(&actor);
+            assert!(
+                rig.hips.is_some()
+                    && rig.head.is_some()
+                    && rig.l_thigh.is_some()
+                    && rig.r_thigh.is_some()
+                    && rig.l_shin.is_some()
+                    && rig.r_shin.is_some(),
+                "{label}: UniversalRigMap failed core humanoid resolution: {rig:?}"
+            );
+
+            // Leg bone sets (for GPU topological H-04 SkinDent isolation)
+            let (l_leg, r_leg) = collect_leg_bone_sets(&actor);
+            assert!(
+                !l_leg.is_empty() && !r_leg.is_empty(),
+                "{label}: collect_leg_bone_sets empty (L={}, R={})",
+                l_leg.len(),
+                r_leg.len()
+            );
+
+            let mut doc = ForgeDocument::default();
+            doc.timeline.motion_enabled = false;
+            doc.timeline.paused = false;
+            doc.hair.enabled = true;
+            doc.soft_tissue.enabled = true;
+            let mut eng = SimulationEngine::new(actor, &doc);
+
+            // [1] Select & [6] Bone Pose override works on ANY rig's head bone
+            let head_bi = rig.head.unwrap();
+            let head_name = eng.actor.skeleton.bones[head_bi].name.clone();
+            let before_rot = eng.pose.world_rot(head_bi);
+            doc.bone_overrides.insert(head_name.clone(), [18.0, -24.0, 12.0]);
+            eng.step(&mut doc, 1.0 / 60.0);
+            let after_rot = eng.pose.world_rot(head_bi);
+            assert!(
+                before_rot.angle_between(after_rot).to_degrees() > 10.0,
+                "{label}: [6] BonePose override failed to rotate {head_name}"
+            );
+            doc.bone_overrides.clear();
+
+            // [2] Soft-Tissue Poke works on ALL 4 rigs (real jiggle bones AND/OR virtual surface nodes!)
+            assert!(
+                eng.soft_tissue.nodes.len() >= 5,
+                "{label}: expected >= 5 soft-tissue nodes, got {}",
+                eng.soft_tissue.nodes.len()
+            );
+            let poke_target = eng.soft_tissue.nodes[0].sim_pos;
+            let ray_o = poke_target + glam::Vec3::new(0.0, 0.0, 1.5);
+            let ray_d = (poke_target - ray_o).normalize();
+            let hit_soft = eng
+                .soft_tissue
+                .try_poke_ray(ray_o, ray_d, glam::Vec3::new(0.4, -0.3, 0.0), 1.25);
+            assert!(hit_soft.is_some(), "{label}: [2] Poke missed soft node");
+            for _ in 0..8 {
+                eng.step(&mut doc, 1.0 / 60.0);
+            }
+            let max_live_mm = eng
+                .soft_tissue
+                .telemetry
+                .peak_disp_mm
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_live_mm > 0.5,
+                "{label}: [2] Poke produced insufficient jiggle response ({max_live_mm:.3} mm)"
+            );
+
+            // [3] SkinDent (both single-leg H-04 isolated AND general torso body) + Shift+Click NylonSnag!
+            assert!(
+                eng.nylon_snag.total_vertex_count() > 1000,
+                "{label}: [3] NylonSnagSolver failed to bind leg grids (verts={})",
+                eng.nylon_snag.total_vertex_count()
+            );
+            let leg_pt = eng.nylon_snag.default_thigh_touch_point();
+            let uv = eng
+                .nylon_snag
+                .world_pos_to_leg_uv(leg_pt)
+                .unwrap_or_else(|| panic!("{label}: world_pos_to_leg_uv returned None on thigh"));
+            doc.cloth.nylon_enabled = true;
+            doc.cloth.skin_dent = Some(forge_core::SkinDentSpec {
+                world_pos: leg_pt.to_array(),
+                depth_mm: 9.5,
+                radius_mm: 34.0,
+            });
+            doc.cloth.nylon_snags.push(forge_core::NylonSnagSpec {
+                uv,
+                severity: 0.85,
+            });
+            eng.sync_interactive_state_from_doc(&doc);
+            for _ in 0..10 {
+                eng.step(&mut doc, 1.0 / 60.0);
+            }
+            let leg_target_id = eng.nylon_snag.gpu_skin_dent_target_leg_id();
+            assert!(
+                (leg_target_id - 1.0).abs() < 0.01 || (leg_target_id - 2.0).abs() < 0.01,
+                "{label}: leg SkinDent expected target_leg_id 1.0 or 2.0, got {leg_target_id}"
+            );
+            assert!(
+                eng.nylon_snag.aperture_pixels > 0 && eng.nylon_snag.run_pixels > 0,
+                "{label}: Shift+Click NylonSnag produced 0 damage pixels"
+            );
+
+            // General torso dent (`target_leg_id == 3.0`)
+            let chest_pt = eng.pose.world_pos(rig.chest.unwrap_or(rig.hips.unwrap()))
+                + glam::Vec3::new(0.0, 0.05, 0.14);
+            doc.cloth.skin_dent = Some(forge_core::SkinDentSpec {
+                world_pos: chest_pt.to_array(),
+                depth_mm: 9.5,
+                radius_mm: 34.0,
+            });
+            eng.sync_interactive_state_from_doc(&doc);
+            eng.step(&mut doc, 1.0 / 60.0);
+            assert!(
+                (eng.nylon_snag.gpu_skin_dent_target_leg_id() - 3.0).abs() < 0.01,
+                "{label}: torso SkinDent expected target_leg_id 3.0, got {}",
+                eng.nylon_snag.gpu_skin_dent_target_leg_id()
+            );
+
+            // [4] Cloth Pin (XPBD silk + native dynamic chain grab) & [5] Wind Gust (hair/outfit + silk!)
+            assert!(
+                eng.hair_sim.chain_count() > 0 || eng.vrm_spring.group_count() > 0,
+                "{label}: expected dynamic hair/outfit chains or VRM springs for [4]/[5]"
+            );
+            doc.cloth.enabled = true;
+            eng.silk_cloth
+                .resync_to_pose(&eng.pose, doc.cloth.garter_tension);
+            let hips_p = eng.pose.world_pos(rig.hips.unwrap());
+            let pin_probe = hips_p + glam::Vec3::new(0.14, -0.18, 0.12);
+            assert!(
+                eng.silk_cloth.can_pin_near_pose(&eng.pose, pin_probe),
+                "{label}: [4] SilkClothSolver failed to resolve pin near hips"
+            );
+            eng.hair_sim.push_wind_impulse(glam::Vec3::new(2.5, 0.2, 0.4));
+            eng.vrm_spring
+                .push_wind_impulse(glam::Vec3::new(2.5, 0.2, 0.4));
+            eng.silk_cloth
+                .push_wind_impulse(glam::Vec3::new(2.5, 0.2, 0.4));
+            for _ in 0..12 {
+                eng.step(&mut doc, 1.0 / 60.0);
+            }
+            assert_eq!(
+                eng.soft_tissue.telemetry.nan_count
+                    + eng.hair_sim.nan_count
+                    + eng.vrm_spring.nan_count
+                    + eng.silk_cloth.nan_count
+                    + eng.nylon_snag.nan_count,
+                0,
+                "{label}: NaN detected during 6-tool universal stress test"
+            );
         }
     }
 }

@@ -70,13 +70,24 @@ fn vs_main(v: VertexIn) -> VertexOut {
     var n = normalize(v.normal);
 
     // Phase 2 (H-04): Volume-preserving Mexican-hat skin indentation (`Contact.cginc` exact formula!)
-    // Strictly isolated by per-vertex bone-weight topological leg ownership (`abs(v.leg_id - target_leg_id) < 0.25`)
-    // so large-radius (`80 mm`, `18 mm`) dents NEVER deform the opposite thigh under ANY leg pose!
-    if (mat.mat_flags.x == 1u
+    // Strictly isolated by per-vertex bone-weight topological ownership:
+    // - `target_leg_id == 1.0 or 2.0`: single-leg isolation (`abs(v.leg_id - target_leg_id) < 0.25`)
+    //   so large-radius (`80 mm`, `18 mm`) dents NEVER deform the opposite thigh under ANY leg pose!
+    // - `target_leg_id == 3.0`: non-leg torso/belly/arm/cheek body surface (`v.leg_id < 0.5`)!
+    // Supports Skin (1), built-in Stockings (12), tight Fabric/Tights (0), Silk (5), and Face (11).
+    let dent_role_ok = mat.mat_flags.x == 1u
+        || mat.mat_flags.x == 12u
+        || mat.mat_flags.x == 0u
+        || mat.mat_flags.x == 5u
+        || mat.mat_flags.x == 11u;
+    let dent_region_ok = (scene.skin_dent_plane.w > 0.5
+        && scene.skin_dent_plane.w < 2.5
+        && abs(v.leg_id - scene.skin_dent_plane.w) < 0.25)
+        || (scene.skin_dent_plane.w > 2.5 && v.leg_id < 0.5);
+    if (dent_role_ok
         && scene.skin_dent_nrm_depth.w > 0.00005
         && scene.skin_dent_pos_rad.w > 0.001
-        && scene.skin_dent_plane.w > 0.5
-        && abs(v.leg_id - scene.skin_dent_plane.w) < 0.25) {
+        && dent_region_ok) {
         let dvec = wp - scene.skin_dent_pos_rad.xyz;
         let rad = max(scene.skin_dent_pos_rad.w, 0.006);
         let s = dot(dvec, dvec) / (rad * rad);
@@ -481,12 +492,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let exposure = scene.ambient_exposure.w;
     let amb = scene.ambient_exposure.xyz;
 
-    // Phase 2 (H-04): Concave indentation crease AO + capillary pressure flush (topologically leg-isolated!)
-    if (role == 1u
+    // Phase 2 (H-04): Concave indentation crease AO + capillary pressure flush (topologically isolated!)
+    let frag_dent_role_ok = role == 1u || role == 12u || role == 0u || role == 5u || role == 11u;
+    let frag_dent_region_ok = (scene.skin_dent_plane.w > 0.5
+        && scene.skin_dent_plane.w < 2.5
+        && abs(in.leg_id - scene.skin_dent_plane.w) < 0.25)
+        || (scene.skin_dent_plane.w > 2.5 && in.leg_id < 0.5);
+    if (frag_dent_role_ok
         && scene.skin_dent_nrm_depth.w > 0.0002
         && scene.skin_dent_pos_rad.w > 0.001
-        && scene.skin_dent_plane.w > 0.5
-        && abs(in.leg_id - scene.skin_dent_plane.w) < 0.25)
+        && frag_dent_region_ok)
     {
         let dd = in.world_pos - scene.skin_dent_pos_rad.xyz;
         let rad = max(scene.skin_dent_pos_rad.w, 0.006);

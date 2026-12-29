@@ -1053,51 +1053,15 @@ pub fn measure_actual_skin_dent_depth_mm(
 
 /// Collects left-leg and right-leg bone index sets from an actor's skeleton cleanly.
 pub fn collect_leg_bone_sets(actor: &ForgeActor) -> (HashSet<usize>, HashSet<usize>) {
-    let skel = &actor.skeleton;
-    let find_any = |names: &[&str]| -> Option<usize> {
-        for &n in names {
-            if let Some(i) = skel.find(n) {
-                return Some(i);
-            }
-        }
-        if let Some(vrm) = actor.vrm_meta.as_ref() {
-            for &n in names {
-                if let Some(&i) = vrm.humanoid_bones.get(n) {
-                    return Some(i);
-                }
-            }
-        }
-        None
-    };
-
-    let collect_subtree = |roots: &[Option<usize>]| -> HashSet<usize> {
-        let mut set = HashSet::new();
-        for r in roots.iter().flatten() {
-            set.insert(*r);
-        }
-        for (bi, b) in skel.bones.iter().enumerate() {
-            let mut cur = b.parent;
-            while let Some(p) = cur {
-                if set.contains(&p) {
-                    set.insert(bi);
-                    break;
-                }
-                cur = skel.bones[p].parent;
-            }
-        }
-        set
-    };
-
-    let l_set = collect_subtree(&[
-        find_any(&["L_Thigh", "leftUpperLeg"]),
-        find_any(&["L_Shin", "leftLowerLeg"]),
-        find_any(&["L_Foot", "leftFoot"]),
-    ]);
-    let r_set = collect_subtree(&[
-        find_any(&["R_Thigh", "rightUpperLeg"]),
-        find_any(&["R_Shin", "rightLowerLeg"]),
-        find_any(&["R_Foot", "rightFoot"]),
-    ]);
+    let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+    let l_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+        actor,
+        &[rig.l_thigh, rig.l_shin, rig.l_foot],
+    );
+    let r_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+        actor,
+        &[rig.r_thigh, rig.r_shin, rig.r_foot],
+    );
     (l_set, r_set)
 }
 

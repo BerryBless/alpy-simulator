@@ -1221,21 +1221,26 @@ impl<'a> ForgeTabViewer<'a> {
 
         match self.core.doc.viewport.active_tool {
             ViewportTool::Select => {
-                // Interactive ray-to-bone picking for Select [1]
+                // Interactive ray-to-bone picking for Select [1] across ANY rig (skinned first, unskinned fallback)
                 if inp.pointer.button_pressed(PointerButton::Primary) {
                     let mut best: Option<(usize, f32)> = None;
-                    for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
-                        if !b.is_skinned {
-                            continue;
+                    for pass_skinned_only in [true, false] {
+                        for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
+                            if pass_skinned_only && !b.is_skinned {
+                                continue;
+                            }
+                            let wp = self.core.sim.pose.world_pos(bi);
+                            let to_b = wp - ray_o;
+                            if to_b.dot(ray_d) <= 0.0 {
+                                continue;
+                            }
+                            let d = ray_d.cross(to_b).length();
+                            if d < 0.085 && best.is_none_or(|(_, bd)| d < bd) {
+                                best = Some((bi, d));
+                            }
                         }
-                        let wp = self.core.sim.pose.world_pos(bi);
-                        let to_b = wp - ray_o;
-                        if to_b.dot(ray_d) <= 0.0 {
-                            continue;
-                        }
-                        let d = ray_d.cross(to_b).length();
-                        if d < 0.075 && best.is_none_or(|(_, bd)| d < bd) {
-                            best = Some((bi, d));
+                        if best.is_some() {
+                            break;
                         }
                     }
                     if let Some((bi, _)) = best {
@@ -1260,7 +1265,8 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
             ViewportTool::SkinDent => {
-                // Raycast against actor deformed body vertices for interactive 180 Hz Mexican-hat skin indentation!
+                // Raycast against ALL actor deformed body/stocking/cloth vertices for universal 180 Hz
+                // Mexican-hat indentation + Shift+LMB automatic nylon snag on ANY character!
                 let mut best: Option<(glam::Vec3, f32)> = None;
                 for (sm, def) in self
                     .core
@@ -1280,64 +1286,159 @@ impl<'a> ForgeTabViewer<'a> {
                             continue;
                         }
                         let perp = ray_d.cross(to_v).length();
-                        if perp < 0.032 && best.is_none_or(|(_, bd)| along < bd) {
+                        if perp < 0.036 && best.is_none_or(|(_, bd)| along < bd) {
                             best = Some((vp, along));
                         }
                     }
                 }
                 if let Some((hit_p, _)) = best {
                     let pressed = inp.pointer.primary_pressed();
-                    // N01: Only record SkinDent on click or drag movement (never spam stationary hold),
-                    // and edge-trigger Shift+LMB NylonSnag strictly on `primary_pressed()`!
-                    if pressed || delta.length_squared() > 0.25 {
+                    if pressed && inp.modifiers.shift {
+                        if let Some(uv) = self.core.sim.nylon_snag.world_pos_to_leg_uv(hit_p) {
+                            let snag_cmd = ForgeCommand::TriggerNylonSnag {
+                                uv,
+                                severity: 0.85,
+                            };
+                            if !self.core.doc.cloth.nylon_enabled {
+                                let mut next_cloth = self.core.doc.cloth.clone();
+                                next_cloth.nylon_enabled = true;
+                                self.pending_cmd.push(ForgeCommand::Batch {
+                                    label: "나일론 스타킹 자동 활성화 및 올풀림".into(),
+                                    commands: vec![
+                                        ForgeCommand::SetClothState { cloth: next_cloth },
+                                        snag_cmd,
+                                    ],
+                                });
+                                self.core.status_banner =
+                                    "나일론 올풀림 적용 (스타킹 시뮬 자동 활성화)".into();
+                            } else {
+                                self.pending_cmd.push(snag_cmd);
+                                self.core.status_banner = format!(
+                                    "나일론 올풀림 적용: UV ({:.2}, {:.2})",
+                                    uv[0], uv[1]
+                                );
+                            }
+                        } else {
+                            self.core.status_banner =
+                                "다리 부위를 Shift+클릭하면 나일론 올풀림이 적용됩니다".into();
+                        }
+                    } else if pressed || delta.length_squared() > 0.25 {
+                        // N01: Only record SkinDent on click or drag movement (never spam stationary hold)
                         self.pending_cmd.push(ForgeCommand::ApplySkinDent {
                             world_pos: hit_p.to_array(),
                             depth_mm: 9.5,
                             radius_mm: 34.0,
                         });
+                        self.core.status_banner = format!(
+                            "피부 압입 적용: ({:.2}, {:.2}, {:.2})",
+                            hit_p.x, hit_p.y, hit_p.z
+                        );
                     }
-                    // M05 + N01: Map real clicked leg & circumferential angle to exact stocking UV
-                    // (`u ≈ 0.25` front left thigh, `u ≈ 0.75` front right thigh; never hardcoded back seam 0.5!)
-                    if pressed
-                        && self.core.doc.cloth.nylon_enabled
-                        && inp.modifiers.shift
-                        && let Some(uv) = self.core.sim.nylon_snag.world_pos_to_leg_uv(hit_p)
-                    {
-                        self.pending_cmd.push(ForgeCommand::TriggerNylonSnag {
-                            uv,
-                            severity: 0.85,
-                        });
-                    }
-                    self.core.status_banner = format!(
-                        "피부 압입 적용: ({:.2}, {:.2}, {:.2})",
-                        hit_p.x, hit_p.y, hit_p.z
-                    );
                 }
             }
             ViewportTool::ClothPin => {
-                // M11: True ray-to-cloth-surface picking on actual free silk vertices!
+                // Universal Cloth Pin [4]:
+                // 1) When XPBD silk cloth is enabled, pin & pull free silk vertices (undoable).
+                // 2) Otherwise, directly grab & pull the character's OWN native skirt/dress/cape/ribbon/hair
+                //    dynamic chains, or auto-enable XPBD silk cloth if dragging over the waist/skirt zone!
                 let pull = self.core.camera.right() * (delta.x * 0.008)
                     - self.core.camera.up() * (delta.y * 0.008);
-                if self.core.doc.cloth.enabled
-                    && pull.length_squared() > 1e-6
-                    && let Some(hit) = self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
-                {
-                    self.pending_cmd.push(ForgeCommand::PinClothVertex {
-                        world_pos: hit.to_array(),
-                        pull_delta: pull.to_array(),
-                    });
+                if pull.length_squared() > 1e-6 {
+                    if self.core.doc.cloth.enabled {
+                        if let Some(hit) = self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
+                        {
+                            self.pending_cmd.push(ForgeCommand::PinClothVertex {
+                                world_pos: hit.to_array(),
+                                pull_delta: pull.to_array(),
+                            });
+                            self.core.status_banner = "실크 의상 정점 고정·당기기".into();
+                        }
+                    } else if let Some(hit_name) = self
+                        .core
+                        .sim
+                        .hair_sim
+                        .try_grab_pull(&self.core.sim.actor, ray_o, ray_d, pull * 2.5)
+                        .or_else(|| {
+                            self.core.sim.vrm_spring.try_grab_pull(
+                                &self.core.sim.actor,
+                                ray_o,
+                                ray_d,
+                                pull * 2.5,
+                            )
+                        })
+                    {
+                        self.core.status_banner = format!("의상·체인 당기기: {hit_name}");
+                    } else if let Some(hit) =
+                        self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
+                    {
+                        let mut next_cloth = self.core.doc.cloth.clone();
+                        next_cloth.enabled = true;
+                        self.pending_cmd.push(ForgeCommand::Batch {
+                            label: "실크 의상 자동 활성화 및 정점 핀".into(),
+                            commands: vec![
+                                ForgeCommand::SetClothState { cloth: next_cloth },
+                                ForgeCommand::PinClothVertex {
+                                    world_pos: hit.to_array(),
+                                    pull_delta: pull.to_array(),
+                                },
+                            ],
+                        });
+                        self.core.status_banner =
+                            "실크 의상 핀 적용 (실크 시뮬 자동 활성화)".into();
+                    }
                 }
             }
             ViewportTool::HairWind => {
                 if delta.length_squared() > 0.25 {
                     let imp = self.core.camera.right() * (delta.x * 0.12)
                         - self.core.camera.up() * (delta.y * 0.08);
-                    self.pending_cmd.push(ForgeCommand::PushHairWind {
+                    let wind_cmd = ForgeCommand::PushHairWind {
                         impulse: imp.to_array(),
-                    });
+                    };
+                    if !self.core.doc.hair.enabled {
+                        let mut next_hair = self.core.doc.hair.clone();
+                        next_hair.enabled = true;
+                        self.pending_cmd.push(ForgeCommand::Batch {
+                            label: "헤어·의상 물리 자동 활성화 및 돌풍".into(),
+                            commands: vec![
+                                ForgeCommand::SetHairState { hair: next_hair },
+                                wind_cmd,
+                            ],
+                        });
+                    } else {
+                        self.pending_cmd.push(wind_cmd);
+                    }
+                    self.core.status_banner = "머리카락·의상 돌풍 적용 중".into();
                 }
             }
             ViewportTool::BonePose => {
+                // Auto-pick clicked bone when none is selected so [6] works seamlessly on ANY rig!
+                if inp.pointer.button_pressed(PointerButton::Primary)
+                    && self.core.selected_bone.is_none()
+                {
+                    let mut best: Option<(usize, f32)> = None;
+                    for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
+                        if !b.is_skinned {
+                            continue;
+                        }
+                        let wp = self.core.sim.pose.world_pos(bi);
+                        let to_b = wp - ray_o;
+                        if to_b.dot(ray_d) <= 0.0 {
+                            continue;
+                        }
+                        let d = ray_d.cross(to_b).length();
+                        if d < 0.085 && best.is_none_or(|(_, bd)| d < bd) {
+                            best = Some((bi, d));
+                        }
+                    }
+                    if let Some((bi, _)) = best {
+                        self.core.selected_bone = Some(bi);
+                        self.core.status_banner = format!(
+                            "포즈 편집 본 선택: {}",
+                            self.core.sim.actor.skeleton.bones[bi].name
+                        );
+                    }
+                }
                 if let Some(bi) = self.core.selected_bone
                     && delta.length_squared() > 0.25
                 {
@@ -1349,11 +1450,19 @@ impl<'a> ForgeTabViewer<'a> {
                         .get(&bname)
                         .copied()
                         .unwrap_or([0.0; 3]);
-                    let next = [
-                        (cur[0] + delta.y * 0.4).clamp(-180.0, 180.0),
-                        (cur[1] + delta.x * 0.4).clamp(-180.0, 180.0),
-                        cur[2],
-                    ];
+                    let next = if inp.modifiers.shift {
+                        [cur[0], cur[1], (cur[2] + delta.x * 0.4).clamp(-180.0, 180.0)]
+                    } else {
+                        [
+                            (cur[0] + delta.y * 0.4).clamp(-180.0, 180.0),
+                            (cur[1] + delta.x * 0.4).clamp(-180.0, 180.0),
+                            cur[2],
+                        ]
+                    };
+                    self.core.status_banner = format!(
+                        "본 회전: {} ({:.0}°, {:.0}°, {:.0}°)",
+                        bname, next[0], next[1], next[2]
+                    );
                     self.pending_cmd.push(ForgeCommand::SetBoneEulerOverride {
                         bone: bname,
                         euler_deg: next,

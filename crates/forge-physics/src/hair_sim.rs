@@ -221,29 +221,14 @@ impl HairChainSolver {
             return;
         }
 
-        let find_any = |names: &[&str]| -> Option<usize> {
-            for &n in names {
-                if let Some(i) = skel.find(n) {
-                    return Some(i);
-                }
-            }
-            if let Some(vrm) = actor.vrm_meta.as_ref() {
-                for &n in names {
-                    if let Some(&i) = vrm.humanoid_bones.get(n) {
-                        return Some(i);
-                    }
-                }
-            }
-            None
-        };
-
-        self.head_bone = find_any(&["M_Head", "head", "Head"]);
-        let neck = find_any(&["M_Neck", "neck", "Neck"]);
-        let chest = find_any(&["M_Spine4", "upperChest", "M_Spine3", "chest"]);
-        let l_clav = find_any(&["L_Clavicle", "leftShoulder"]);
-        let r_clav = find_any(&["R_Clavicle", "rightShoulder"]);
-        let l_arm = find_any(&["L_UpperArm", "leftUpperArm"]);
-        let r_arm = find_any(&["R_UpperArm", "rightUpperArm"]);
+        let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+        self.head_bone = rig.head;
+        let neck = rig.neck;
+        let chest = rig.chest;
+        let l_clav = rig.l_clavicle;
+        let r_clav = rig.r_clavicle;
+        let l_arm = rig.l_upper_arm;
+        let r_arm = rig.r_upper_arm;
 
         if let Some(h) = self.head_bone {
             self.body_specs.push(BodyCapsuleSpec {
@@ -298,6 +283,7 @@ impl HairChainSolver {
             });
         }
 
+        let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
         let is_hair_bone = |idx: usize| -> bool {
             if excluded_bones.contains(&idx) {
                 return false;
@@ -307,11 +293,58 @@ impl HairChainSolver {
                 return false;
             }
             let low = b.name.to_ascii_lowercase();
-            b.name.starts_with("Hair02_")
-                || low.contains("hair")
+            if has_alet_hair {
+                return b.name.starts_with("Hair02_")
+                    || low.contains("hair")
+                    || low.contains("bang")
+                    || low.contains("ponytail")
+                    || low.contains("twintail");
+            }
+            if low.starts_with("dyn_body")
+                || low.starts_with("ik_")
+                || low.starts_with("wp_")
+                || low.starts_with("cm_")
+                || low.starts_with("wep_")
+                || low.starts_with("slot_")
+                || low.contains("twist")
+                || low.contains("elbow")
+                || low.contains("detail")
+                || low.contains("weapon")
+                || low.contains("pipe")
+                || low.contains("stick")
+                || low.contains("vfx")
+                || low.contains("face")
+                || low.contains("eye")
+                || low.contains("brow")
+                || low.contains("lip")
+                || low.contains("tongue")
+                || low.contains("cheek")
+            {
+                return false;
+            }
+            low.contains("hair")
                 || low.contains("bang")
                 || low.contains("ponytail")
                 || low.contains("twintail")
+                || low.contains("braid")
+                || low.contains("ahoge")
+                || low.contains("fringe")
+                || low.contains("skirt")
+                || low.contains("dress")
+                || low.contains("ribbon")
+                || low.contains("cape")
+                || low.contains("cloak")
+                || low.contains("coat")
+                || low.contains("shawl")
+                || low.contains("scarf")
+                || low.contains("sleeve")
+                || low.contains("tie_base")
+                || low.contains("tail_base")
+                || low.contains("bowtail")
+                || low.contains("tassel")
+                || low.contains("pendant")
+                || low.contains("spring_base")
+                || low.contains("dyn_chain")
         };
 
         let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); skel.bones.len()];
@@ -474,6 +507,50 @@ impl HairChainSolver {
         if impulse.is_finite() {
             self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(6.0);
         }
+    }
+
+    /// Interactive Tool `[4]` direct grab-and-pull on native dynamic skirt/dress/cape/ribbon/hair chains!
+    pub fn try_grab_pull(
+        &mut self,
+        actor: &ForgeActor,
+        ray_o: Vec3,
+        ray_d: Vec3,
+        pull_world: Vec3,
+    ) -> Option<String> {
+        let dir = ray_d.try_normalize()?;
+        if !pull_world.is_finite() || pull_world.length_squared() < 1e-10 {
+            return None;
+        }
+        let mut best: Option<(usize, usize, f32)> = None;
+        for (ci, chain) in self.chains.iter().enumerate() {
+            for (ni, node) in chain.nodes.iter().enumerate().skip(1) {
+                let to_p = node.pos - ray_o;
+                if to_p.dot(dir) <= 0.0 {
+                    continue;
+                }
+                let d = dir.cross(to_p).length();
+                if d < 0.16 && best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((ci, ni, d));
+                }
+            }
+        }
+        let (ci, ni, _) = best?;
+        let step_pull = pull_world.clamp_length_max(0.06);
+        let chain = &mut self.chains[ci];
+        let n_len = chain.nodes.len();
+        for k in 1..n_len {
+            let dist = (k as i32 - ni as i32).unsigned_abs() as f32;
+            let w = (-0.55 * dist).exp();
+            chain.nodes[k].pos += step_pull * w;
+            chain.nodes[k].prev_pos = chain.nodes[k].pos - step_pull * (0.45 * w);
+        }
+        let bone_name = chain.nodes[ni]
+            .bone_idx
+            .or(chain.nodes.get(ni.saturating_sub(1)).and_then(|n| n.bone_idx))
+            .and_then(|bi| actor.skeleton.bones.get(bi))
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("chain_{ci}"));
+        Some(bone_name)
     }
 
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {

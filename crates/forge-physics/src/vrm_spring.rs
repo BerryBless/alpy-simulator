@@ -152,6 +152,49 @@ impl VrmSpringBoneSolver {
         }
     }
 
+    /// Interactive Tool `[4]` direct grab-and-pull on VRM1 `VRMC_springBone` cape/skirt/ribbon/hair chains!
+    pub fn try_grab_pull(
+        &mut self,
+        actor: &ForgeActor,
+        ray_o: Vec3,
+        ray_d: Vec3,
+        pull_world: Vec3,
+    ) -> Option<String> {
+        let dir = ray_d.try_normalize()?;
+        if !pull_world.is_finite() || pull_world.length_squared() < 1e-10 {
+            return None;
+        }
+        let mut best: Option<(usize, usize, f32)> = None;
+        for (gi, g) in self.groups.iter().enumerate() {
+            for (ji, j) in g.joints.iter().enumerate() {
+                let to_p = j.current_tail - ray_o;
+                if to_p.dot(dir) <= 0.0 {
+                    continue;
+                }
+                let d = dir.cross(to_p).length();
+                if d < 0.16 && best.is_none_or(|(_, _, bd)| d < bd) {
+                    best = Some((gi, ji, d));
+                }
+            }
+        }
+        let (gi, ji, _) = best?;
+        let step_pull = pull_world.clamp_length_max(0.06);
+        let g = &mut self.groups[gi];
+        for (k, j) in g.joints.iter_mut().enumerate() {
+            let dist = (k as i32 - ji as i32).unsigned_abs() as f32;
+            let w = (-0.55 * dist).exp();
+            j.current_tail += step_pull * w;
+            j.prev_tail = j.current_tail - step_pull * (0.45 * w);
+        }
+        let bname = actor
+            .skeleton
+            .bones
+            .get(g.joints[ji].bone_idx)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("vrm_spring_{gi}"));
+        Some(bname)
+    }
+
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {
         self.accum_ticks = 0;
         self.wind_impulse = Vec3::ZERO;

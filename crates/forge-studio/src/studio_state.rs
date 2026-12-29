@@ -461,6 +461,7 @@ impl StudioCore {
                         let v = glam::Vec3::from(impulse);
                         s.hair_sim.push_wind_impulse(v);
                         s.vrm_spring.push_wind_impulse(v);
+                        s.silk_cloth.push_wind_impulse(v);
                     }
                 }
             }

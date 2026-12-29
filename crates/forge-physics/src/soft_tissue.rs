@@ -1,5 +1,6 @@
-use crate::pose::PoseBuffer;
-use forge_assets::ForgeActor;
+use crate::pose::{DeformedSubMesh, PoseBuffer};
+use crate::rig_resolver::UniversalRigMap;
+use forge_assets::{ForgeActor, SurfaceRole};
 use forge_core::{ForgeRanges, SoftPhysicsPreset, SoftTissueState, SoftTissueTelemetry};
 use glam::{Vec3, Vec4};
 use std::collections::HashMap;
@@ -18,6 +19,10 @@ pub struct SoftNode {
     pub bone_name: String,
     pub bone_idx: usize,
     pub parent_idx: Option<usize>,
+    pub is_virtual: bool,
+    pub anchor_bone_idx: Option<usize>,
+    pub virtual_local_offset: Vec3,
+    pub virtual_disp: Vec3,
     pub region_idx: usize,
     pub base_freq_hz: f32,
     pub base_damping: f32,
@@ -109,6 +114,10 @@ impl SoftTissue240HzSolver {
                 bone_name: bname.to_string(),
                 bone_idx: bi,
                 parent_idx: skel.bones[bi].parent,
+                is_virtual: false,
+                anchor_bone_idx: None,
+                virtual_local_offset: Vec3::ZERO,
+                virtual_disp: Vec3::ZERO,
                 region_idx: reg,
                 base_freq_hz: freq,
                 base_damping: damp,
@@ -129,8 +138,308 @@ impl SoftTissue240HzSolver {
             );
         }
 
+        // Universal Tier 1 + Tier 2 soft-tissue binding for ALL non-Alet rigs (Silver Palace UE5,
+        // Endfield Bip001, VRM 1.0, Mixamo, Catalog GLB/FBX/Blend) without altering Alet's exact 20 nodes!
+        if self.nodes.is_empty() {
+            // Tier 1: Auto-discover real anatomical jiggle/soft bones on the skeleton
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if self.nodes.len() >= 16 || !b.is_skinned {
+                    continue;
+                }
+                let low = b.name.to_ascii_lowercase();
+                if low.ends_with("_end")
+                    || low.contains("nub")
+                    || low.starts_with("ik_")
+                    || low.starts_with("wp_")
+                    || low.starts_with("cm_")
+                    || low.contains("face")
+                    || low.contains("cheek")
+                {
+                    continue;
+                }
+                let reg_params: Option<(usize, f32, f32, [f32; 3], f32, f32, f32)> =
+                    if low.contains("breast")
+                        || low.contains("bust")
+                        || low.contains("xiong")
+                        || low.contains("boob")
+                        || low.contains("mune")
+                        || low.contains("oppai")
+                        || (low.starts_with("chest_")
+                            && (low.ends_with("_l") || low.ends_with("_r")))
+                    {
+                        Some((0, 4.5, 0.24, [0.014, 0.022, 0.016], 0.0045, 0.07, 0.105))
+                    } else if low.contains("butt")
+                        || low.contains("glute")
+                        || low.contains("shiri")
+                        || (low.contains("dyn_body_thigh") && low.contains("bck"))
+                    {
+                        Some((1, 5.8, 0.27, [0.011, 0.018, 0.014], 0.0030, 0.06, 0.130))
+                    } else if low.contains("belly")
+                        || low.contains("stomach")
+                        || low.contains("abdomen")
+                        || low.contains("dyn_body_spine")
+                    {
+                        Some((2, 6.0, 0.34, [0.007, 0.012, 0.011], 0.0018, 0.04, 0.110))
+                    } else if low.contains("dyn_body_thigh")
+                        || low.contains("thighfat")
+                        || low.contains("thigh_jiggle")
+                    {
+                        Some((3, 7.2, 0.34, [0.008, 0.014, 0.010], 0.0020, 0.04, 0.120))
+                    } else if low.contains("armfat")
+                        || low.contains("bicep")
+                        || low.contains("tricep")
+                    {
+                        Some((4, 8.2, 0.40, [0.007, 0.010, 0.007], 0.0010, 0.03, 0.080))
+                    } else {
+                        None
+                    };
+                if let Some((reg, freq, damp, max_d, sag, sq, rad)) = reg_params {
+                    let wp = pose.world_pos(bi);
+                    self.nodes.push(SoftNode {
+                        bone_name: b.name.clone(),
+                        bone_idx: bi,
+                        parent_idx: b.parent,
+                        is_virtual: false,
+                        anchor_bone_idx: None,
+                        virtual_local_offset: Vec3::ZERO,
+                        virtual_disp: Vec3::ZERO,
+                        region_idx: reg,
+                        base_freq_hz: freq,
+                        base_damping: damp,
+                        base_max_d: Vec3::from_array(max_d),
+                        base_grav_sag: sag,
+                        base_squash: sq,
+                        heatmap_radius: rad,
+                        neighbor_indices: Vec::new(),
+                        sim_pos: wp,
+                        sim_vel: Vec3::ZERO,
+                        last_target_pos: wp,
+                        current_disp_mm: 0.0,
+                        peak_disp_mm: 0.0,
+                    });
+                }
+            }
+
+            // Tier 2: Synthesize lightweight surface-anchored virtual soft nodes for any uncovered
+            // anatomical zone (0=breast, 1=butt, 2=belly, 3=thigh, 4=arm) so EVERY character
+            // (including VRM/Endfield/Mixamo/unskinned catalog models) responds to `[2] 찌르기`!
+            let rig = UniversalRigMap::resolve(actor);
+            let h = actor.height().clamp(0.8, 2.4);
+            let s = h / 1.62;
+            let cx = 0.5 * (actor.bounds_min.x + actor.bounds_max.x);
+            let cz = 0.5 * (actor.bounds_min.z + actor.bounds_max.z);
+            let y0 = actor.bounds_min.y + pose.root_y_offset;
+            let mut has_reg = [false; 5];
+            for n in &self.nodes {
+                has_reg[n.region_idx] = true;
+            }
+            let push_virtual = |nodes: &mut Vec<SoftNode>,
+                                name: &str,
+                                anchor: Option<usize>,
+                                world_pt: Vec3,
+                                reg: usize,
+                                freq: f32,
+                                damp: f32,
+                                max_d: [f32; 3],
+                                sag: f32,
+                                rad: f32| {
+                if nodes.len() >= 24 {
+                    return;
+                }
+                let local_off = match anchor {
+                    Some(ab) => pose.world_mats[ab].inverse().transform_point3(world_pt),
+                    None => world_pt - Vec3::Y * pose.root_y_offset,
+                };
+                nodes.push(SoftNode {
+                    bone_name: name.to_string(),
+                    bone_idx: anchor.unwrap_or(0),
+                    parent_idx: None,
+                    is_virtual: true,
+                    anchor_bone_idx: anchor,
+                    virtual_local_offset: local_off,
+                    virtual_disp: Vec3::ZERO,
+                    region_idx: reg,
+                    base_freq_hz: freq,
+                    base_damping: damp,
+                    base_max_d: Vec3::from_array(max_d),
+                    base_grav_sag: sag,
+                    base_squash: 0.0,
+                    heatmap_radius: rad,
+                    neighbor_indices: Vec::new(),
+                    sim_pos: world_pt,
+                    sim_vel: Vec3::ZERO,
+                    last_target_pos: world_pt,
+                    current_disp_mm: 0.0,
+                    peak_disp_mm: 0.0,
+                });
+            };
+
+            if !has_reg[0] {
+                let anchor = rig.chest.or(rig.spine);
+                let base = anchor
+                    .map(|b| pose.world_pos(b))
+                    .unwrap_or(Vec3::new(cx, y0 + 0.72 * h, cz));
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Breast_L",
+                    anchor,
+                    base + Vec3::new(0.085 * s, 0.03 * s, 0.115 * s),
+                    0,
+                    4.4,
+                    0.23,
+                    [0.015, 0.022, 0.018],
+                    0.004,
+                    0.105 * s,
+                );
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Breast_R",
+                    anchor,
+                    base + Vec3::new(-0.085 * s, 0.03 * s, 0.115 * s),
+                    0,
+                    4.4,
+                    0.23,
+                    [0.015, 0.022, 0.018],
+                    0.004,
+                    0.105 * s,
+                );
+            }
+            if !has_reg[1] {
+                let anchor = rig.hips;
+                let base = anchor
+                    .map(|b| pose.world_pos(b))
+                    .unwrap_or(Vec3::new(cx, y0 + 0.54 * h, cz));
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Butt_L",
+                    anchor,
+                    base + Vec3::new(0.090 * s, -0.04 * s, -0.115 * s),
+                    1,
+                    5.6,
+                    0.26,
+                    [0.012, 0.019, 0.015],
+                    0.003,
+                    0.130 * s,
+                );
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Butt_R",
+                    anchor,
+                    base + Vec3::new(-0.090 * s, -0.04 * s, -0.115 * s),
+                    1,
+                    5.6,
+                    0.26,
+                    [0.012, 0.019, 0.015],
+                    0.003,
+                    0.130 * s,
+                );
+            }
+            if !has_reg[2] {
+                let anchor = rig.spine.or(rig.hips);
+                let base = anchor
+                    .map(|b| pose.world_pos(b))
+                    .unwrap_or(Vec3::new(cx, y0 + 0.62 * h, cz));
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Belly",
+                    anchor,
+                    base + Vec3::new(0.0, 0.01 * s, 0.095 * s),
+                    2,
+                    6.0,
+                    0.34,
+                    [0.008, 0.013, 0.012],
+                    0.0018,
+                    0.110 * s,
+                );
+            }
+            if !has_reg[3] {
+                let l_base = rig
+                    .l_thigh
+                    .map(|b| {
+                        let pt = pose.world_pos(b);
+                        rig.l_shin
+                            .map(|k| pt.lerp(pose.world_pos(k), 0.35))
+                            .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
+                    })
+                    .unwrap_or(Vec3::new(cx + 0.095 * s, y0 + 0.42 * h, cz));
+                let r_base = rig
+                    .r_thigh
+                    .map(|b| {
+                        let pt = pose.world_pos(b);
+                        rig.r_shin
+                            .map(|k| pt.lerp(pose.world_pos(k), 0.35))
+                            .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
+                    })
+                    .unwrap_or(Vec3::new(cx - 0.095 * s, y0 + 0.42 * h, cz));
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Thigh_L",
+                    rig.l_thigh,
+                    l_base + Vec3::new(0.03 * s, 0.0, 0.045 * s),
+                    3,
+                    7.0,
+                    0.33,
+                    [0.009, 0.015, 0.012],
+                    0.002,
+                    0.120 * s,
+                );
+                push_virtual(
+                    &mut self.nodes,
+                    "Virtual_Thigh_R",
+                    rig.r_thigh,
+                    r_base + Vec3::new(-0.03 * s, 0.0, 0.045 * s),
+                    3,
+                    7.0,
+                    0.33,
+                    [0.009, 0.015, 0.012],
+                    0.002,
+                    0.120 * s,
+                );
+            }
+            if !has_reg[4] {
+                if let Some(la) = rig.l_upper_arm {
+                    push_virtual(
+                        &mut self.nodes,
+                        "Virtual_Arm_L",
+                        Some(la),
+                        pose.world_pos(la) + Vec3::new(0.06 * s, -0.04 * s, 0.0),
+                        4,
+                        8.2,
+                        0.38,
+                        [0.007, 0.010, 0.007],
+                        0.001,
+                        0.080 * s,
+                    );
+                }
+                if let Some(ra) = rig.r_upper_arm {
+                    push_virtual(
+                        &mut self.nodes,
+                        "Virtual_Arm_R",
+                        Some(ra),
+                        pose.world_pos(ra) + Vec3::new(-0.06 * s, -0.04 * s, 0.0),
+                        4,
+                        8.2,
+                        0.38,
+                        [0.007, 0.010, 0.007],
+                        0.001,
+                        0.080 * s,
+                    );
+                }
+            }
+
+            // Couple same-region nodes as wave neighbors
+            let n_len = self.nodes.len();
+            for i in 0..n_len {
+                for j in 0..n_len {
+                    if i != j && self.nodes[i].region_idx == self.nodes[j].region_idx {
+                        self.nodes[i].neighbor_indices.push(j);
+                    }
+                }
+            }
+        }
+
         // Topological bone index order guarantees parent writes BEFORE child (`L_Breast3_sub03` before `L_Breast_Nipple`)!
-        self.nodes.sort_by_key(|n| n.bone_idx);
+        self.nodes.sort_by_key(|n| (n.is_virtual, n.bone_idx));
 
         let idx_map: HashMap<String, usize> = self
             .nodes
@@ -162,6 +471,70 @@ impl SoftTissue240HzSolver {
         self.accum_ticks = 0;
     }
 
+    #[inline]
+    fn node_target_world(n: &SoftNode, pose: &PoseBuffer) -> Vec3 {
+        if !n.is_virtual {
+            pose.world_pos(n.bone_idx)
+        } else if let Some(ab) = n.anchor_bone_idx {
+            pose.world_mats[ab].transform_point3(n.virtual_local_offset)
+        } else {
+            n.virtual_local_offset + Vec3::Y * pose.root_y_offset
+        }
+    }
+
+    pub fn has_virtual_nodes(&self) -> bool {
+        self.nodes.iter().any(|n| n.is_virtual)
+    }
+
+    /// Smooth Gaussian radial vertex deformation for surface-anchored virtual soft-tissue nodes
+    /// (zero overhead on Alet / pure-bone rigs where `has_virtual_nodes() == false`).
+    pub fn apply_virtual_deform_to_submeshes(
+        &self,
+        actor: &ForgeActor,
+        deformed: &mut [DeformedSubMesh],
+    ) {
+        let active: Vec<(Vec3, Vec3, f32)> = self
+            .nodes
+            .iter()
+            .filter(|n| n.is_virtual && n.virtual_disp.length_squared() > 1e-10)
+            .map(|n| (n.last_target_pos, n.virtual_disp, n.heatmap_radius.max(0.05)))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        for (sm, def) in actor.submeshes.iter().zip(deformed.iter_mut()) {
+            let role = actor
+                .materials
+                .get(sm.material_index)
+                .map(|m| m.surface_role)
+                .unwrap_or(SurfaceRole::Fabric);
+            if matches!(
+                role,
+                SurfaceRole::Hair
+                    | SurfaceRole::Iris
+                    | SurfaceRole::EyeCorneaCatchlight
+                    | SurfaceRole::Detail
+            ) {
+                continue;
+            }
+            for vp in &mut def.positions {
+                let mut total_d = Vec3::ZERO;
+                for &(center, disp, rad) in &active {
+                    let cut = rad * 2.2;
+                    let d2 = vp.distance_squared(center);
+                    if d2 < cut * cut {
+                        let inv_2s2 = 1.0 / (2.0 * rad * rad * 0.65);
+                        let w = (-d2 * inv_2s2).exp();
+                        total_d += disp * w;
+                    }
+                }
+                if total_d.length_squared() > 1e-12 && total_d.is_finite() {
+                    *vp += total_d;
+                }
+            }
+        }
+    }
+
     pub fn resync_to_pose(&mut self, actor: &ForgeActor, pose: &mut PoseBuffer) {
         self.accum_ticks = 0;
         self.substep_window_peak = [0.0; 5];
@@ -171,10 +544,11 @@ impl SoftTissue240HzSolver {
         pose.recompute_world(actor);
 
         for n in &mut self.nodes {
-            let wp = pose.world_pos(n.bone_idx);
+            let wp = Self::node_target_world(n, pose);
             n.sim_pos = wp;
             n.last_target_pos = wp;
             n.sim_vel = Vec3::ZERO;
+            n.virtual_disp = Vec3::ZERO;
             n.current_disp_mm = 0.0;
         }
         self.telemetry.live_disp_mm = [0.0; 5];
@@ -217,7 +591,7 @@ impl SoftTissue240HzSolver {
             return None;
         }
         let mut best: Option<usize> = None;
-        let mut best_dist = 0.14f32;
+        let mut best_dist = 0.18f32;
         for (i, n) in self.nodes.iter().enumerate() {
             let to_p = n.sim_pos - ray_origin;
             if to_p.dot(dir) < 0.0 {
@@ -227,6 +601,21 @@ impl SoftTissue240HzSolver {
             if d < best_dist {
                 best_dist = d;
                 best = Some(i);
+            }
+        }
+        // Fallback: if dragging anywhere near the character torso/limbs (within 0.30 m), engage closest node!
+        if best.is_none() {
+            let mut fb_dist = 0.30f32;
+            for (i, n) in self.nodes.iter().enumerate() {
+                let to_p = n.sim_pos - ray_origin;
+                if to_p.dot(dir) < 0.0 {
+                    continue;
+                }
+                let d = dir.cross(to_p).length();
+                if d < fb_dist {
+                    fb_dist = d;
+                    best = Some(i);
+                }
             }
         }
         let hit_idx = best?;
@@ -270,7 +659,7 @@ impl SoftTissue240HzSolver {
         let targets: Vec<Vec3> = self
             .nodes
             .iter()
-            .map(|n| pose.world_pos(n.bone_idx))
+            .map(|n| Self::node_target_world(n, pose))
             .collect();
 
         let mut steps_executed = 0usize;
@@ -424,6 +813,11 @@ impl SoftTissue240HzSolver {
                 self.telemetry.peak_disp_mm[nd.region_idx].max(d_mm);
             self.telemetry.peak_vel_ms[nd.region_idx] =
                 self.telemetry.peak_vel_ms[nd.region_idx].max(vel_ms);
+
+            if nd.is_virtual {
+                nd.virtual_disp = d_world;
+                continue;
+            }
 
             // Convert world sim_pos into current parent bone local space
             let local_pos = match nd.parent_idx {
