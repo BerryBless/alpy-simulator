@@ -4,6 +4,7 @@ mod catalog;
 mod cycles_bridge;
 mod font;
 mod gizmo;
+mod nedo_bridge;
 mod studio_state;
 mod ui;
 

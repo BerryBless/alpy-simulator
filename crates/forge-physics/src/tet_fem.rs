@@ -1098,10 +1098,17 @@ impl TetFem240HzSolver {
                 }
             }
 
-            let excluded_bones = crate::rig_resolver::UniversalRigMap::collect_subtree(
+            let mut excluded_bones = crate::rig_resolver::UniversalRigMap::collect_subtree(
                 actor,
                 &[rig.head, rig.l_hand, rig.r_hand, rig.l_foot, rig.r_foot],
             );
+            // Exclude loose hanging skirt/dress/feather/ribbon bones from TetFEM surface binding so
+            // thigh/butt jiggle never distorts loose clothing seams!
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if crate::hair_sim::is_loose_cloth_bone_name(&b.name) {
+                    excluded_bones.insert(bi);
+                }
+            }
             let mut already_bound: std::collections::HashSet<(usize, usize)> = self
                 .skin_bindings
                 .iter()

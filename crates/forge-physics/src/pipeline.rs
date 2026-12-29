@@ -1130,6 +1130,10 @@ impl SimulationEngine {
         // (0 ns no-op on Alet where all 20 soft nodes are real bones).
         self.soft_tissue
             .apply_virtual_deform_to_submeshes(&self.actor, &mut self.deformed);
+        // Post-skinning non-penetration safety guard ensuring loose cloth vertices (skirts, dresses,
+        // feathers, ribbons) glide cleanly OUTSIDE measured thigh/shin skin surfaces (< 0.1 ms)!
+        self.hair_sim
+            .project_native_cloth_over_legs(&self.pose, &mut self.deformed);
         self.deformed_generation = self.deformed_generation.wrapping_add(1).max(1);
     }
 

@@ -544,7 +544,25 @@ impl SoftTissue240HzSolver {
             ) {
                 continue;
             }
-            for vp in &mut def.positions {
+            // Pre-identify loose cloth bones so virtual soft-tissue nodes NEVER yank loose skirts/feathers!
+            let loose_cloth_bone: Vec<bool> = actor
+                .skeleton
+                .bones
+                .iter()
+                .map(|b| crate::hair_sim::is_loose_cloth_bone_name(&b.name))
+                .collect();
+            for (vi, vp) in def.positions.iter_mut().enumerate() {
+                if sm.is_skinned {
+                    let j = sm.skin_joints[vi];
+                    let w = sm.skin_weights[vi];
+                    let cw: f32 = (0..4)
+                        .filter(|&k| loose_cloth_bone.get(j[k] as usize).copied().unwrap_or(false))
+                        .map(|k| w[k])
+                        .sum();
+                    if cw > 0.05 {
+                        continue;
+                    }
+                }
                 let mut total_d = Vec3::ZERO;
                 for &(center, disp, rad) in &active {
                     let cut = rad * 2.2;

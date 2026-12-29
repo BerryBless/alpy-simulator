@@ -19,7 +19,7 @@ pub use cosmetic_lod::{
     ActorNetPose, CosmeticCrowdTelemetry, CosmeticCrowdWorld, CosmeticLodConfig, CosmeticLodTier,
     CrowdActorSlot,
 };
-pub use hair_sim::HairChainSolver;
+pub use hair_sim::{HairChainSolver, is_loose_cloth_bone_name};
 pub use ik_motion::{BiomechTelemetry, MotionAndIKSolver};
 pub use nylon_snag::{DAMAGE_MASK_SIZE, NylonSnagSolver, SkinDentState, compute_rest_leg_uv};
 pub use pipeline::{SimulationEngine, TemporalJitterMetrics};

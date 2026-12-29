@@ -241,6 +241,7 @@ impl Drop for ForgeStudioApp {
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
             let _ = j.join();
         }
+        self.core.nedo_cloth.shutdown();
     }
 }
 
@@ -289,6 +290,11 @@ impl ForgeStudioApp {
             adapter_info.name,
             format!("{:?}", adapter_info.backend),
         );
+        // Auto-enable NVIDIA NeDO GPU cloth bridge when locally available (falls back cleanly to
+        // Pure Rust on non-CUDA / non-NeDO machines!)
+        if core.nedo_cloth.is_available() {
+            core.set_nedo_cloth_enabled(true);
+        }
 
         let mut renderer = ForgeRenderer::new(&wgpu_state.device, &wgpu_state.queue, 1024, 640);
         renderer.upload_actor(&wgpu_state.device, &wgpu_state.queue, &core.sim.actor);
@@ -766,6 +772,50 @@ fn draw_studio_top_bar(
                     .clicked()
                 {
                     pending_cmd.push(ForgeCommand::SetActiveTool { tool });
+                }
+            }
+
+            ui.separator();
+            {
+                use crate::nedo_bridge::NedoStatus;
+                let st = core.nedo_cloth.telemetry.status;
+                let (label, color) = match st {
+                    NedoStatus::Active => (
+                        format!("의상: NeDO GPU ({:.1}ms)", core.nedo_cloth.telemetry.last_step_ms),
+                        Color32::from_rgb(92, 232, 168),
+                    ),
+                    NedoStatus::Initializing => (
+                        "의상: NeDO 준비 중...".to_string(),
+                        Color32::from_rgb(245, 200, 96),
+                    ),
+                    NedoStatus::NoClothMesh => (
+                        "의상: NeDO 대기 (Rust)".to_string(),
+                        Color32::from_rgb(160, 182, 208),
+                    ),
+                    NedoStatus::Unavailable => (
+                        "의상: Rust 기본".to_string(),
+                        Color32::from_rgb(154, 174, 200),
+                    ),
+                    NedoStatus::Disabled => (
+                        "의상: Rust 기본".to_string(),
+                        Color32::from_rgb(180, 198, 220),
+                    ),
+                    NedoStatus::Error => (
+                        "의상: Rust 폴백".to_string(),
+                        Color32::from_rgb(245, 138, 128),
+                    ),
+                };
+                let tip = format!(
+                    "{}\n클릭하여 NVIDIA NeDO (CUDA 정점 천 시뮬) / Pure Rust 전환",
+                    core.nedo_cloth.telemetry.status_note
+                );
+                if ui
+                    .selectable_label(core.nedo_cloth.enabled, RichText::new(label).color(color))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    let next = !core.nedo_cloth.enabled;
+                    core.set_nedo_cloth_enabled(next);
                 }
             }
 
@@ -2360,6 +2410,47 @@ impl<'a> ForgeTabViewer<'a> {
                 self.core.sim.vrm_spring.joint_count(),
                 self.core.sim.vrm_spring.max_disp_mm
             ));
+
+            ui.separator();
+            ui.heading("NVIDIA NeDO GPU 정점 천 물리 (Apache-2.0)");
+            let avail = self.core.nedo_cloth.is_available();
+            let mut nedo_en = self.core.nedo_cloth.enabled;
+            ui.add_enabled_ui(avail, |ui| {
+                if ui
+                    .checkbox(
+                        &mut nedo_en,
+                        "NVIDIA NeDO GPU 실시간 천 시뮬 (미설치 시 Pure Rust 폴백)",
+                    )
+                    .changed()
+                {
+                    self.core.set_nedo_cloth_enabled(nedo_en);
+                }
+            });
+            ui.label(
+                RichText::new(&self.core.nedo_cloth.telemetry.status_note)
+                    .small()
+                    .color(Color32::from_rgb(138, 214, 186)),
+            );
+            if self.core.nedo_cloth.telemetry.cloth_tris > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "천 {}정점 ({}트라이 · 핀 {}개) · 바디 {}트라이 · 관통 {:.2}mm · 신장비 {:.2}x",
+                        self.core.nedo_cloth.telemetry.cloth_verts,
+                        self.core.nedo_cloth.telemetry.cloth_tris,
+                        self.core.nedo_cloth.telemetry.pinned_verts,
+                        self.core.nedo_cloth.telemetry.body_tris,
+                        self.core.nedo_cloth.telemetry.max_body_depth_mm,
+                        self.core.nedo_cloth.telemetry.max_edge_ratio
+                    ))
+                    .small()
+                    .color(Color32::from_rgb(164, 184, 210)),
+                );
+                if ui.button("NeDO 의상 상태 초기화").clicked() {
+                    self.core
+                        .nedo_cloth
+                        .reset_to_deformed(&self.core.sim.pose, &self.core.sim.deformed);
+                }
+            }
 
             ui.separator();
             ui.heading("실크 · 가터 (120 Hz XPBD)");

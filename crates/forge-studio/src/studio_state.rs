@@ -2,6 +2,7 @@ use crate::cycles_bridge::{
     PosedSceneSnapshot, build_contact_sheet_4x4, find_blender_executable, query_blender_version,
     render_snapshot_cycles, verify_external_mcp_host_roundtrip,
 };
+use crate::nedo_bridge::NedoClothBridge;
 use crate::ui::run_interactive_gui_e2e;
 use forge_assets::{
     BuiltinAssetPaths, ExternalMotionClip, ForgeActor, build_procedural_fallback_actor,
@@ -207,6 +208,7 @@ pub struct StudioCore {
     pub weapon_dirty_for_gpu: bool,
     pub recent_actors: Vec<String>,
     pub local_avatars_cache: Vec<(String, PathBuf)>,
+    pub nedo_cloth: NedoClothBridge,
 }
 
 impl StudioCore {
@@ -269,6 +271,7 @@ impl StudioCore {
             weapon_dirty_for_gpu: false,
             recent_actors: Vec::new(),
             local_avatars_cache: BuiltinAssetPaths::list_local_avatars(),
+            nedo_cloth: NedoClothBridge::new(),
         }
     }
 
@@ -474,8 +477,13 @@ impl StudioCore {
             if let Some(motion_opt) = preloaded_motion {
                 self.sim.set_external_motion(motion_opt);
             }
+            let pose_disc = fx.pose_discontinuity;
             if !self.sim.apply_effects(&self.doc, fx) {
                 self.status_banner = "경고: 일부 천 핀 좌표를 복원하지 못했습니다.".into();
+            }
+            if pose_disc && self.nedo_cloth.enabled {
+                self.nedo_cloth
+                    .reset_to_deformed(&self.sim.pose, &self.sim.deformed);
             }
         }
         Ok(())
@@ -565,8 +573,13 @@ impl StudioCore {
             if let Some(motion_opt) = preloaded_motion {
                 self.sim.set_external_motion(motion_opt);
             }
+            let pose_disc = fx.pose_discontinuity;
             if !self.sim.apply_effects(&self.doc, fx) {
                 self.status_banner = "경고: 실행 취소 중 천 핀 복원에 실패했습니다.".into();
+            }
+            if pose_disc && self.nedo_cloth.enabled {
+                self.nedo_cloth
+                    .reset_to_deformed(&self.sim.pose, &self.sim.deformed);
             }
         }
         Ok(true)
@@ -656,8 +669,13 @@ impl StudioCore {
             if let Some(motion_opt) = preloaded_motion {
                 self.sim.set_external_motion(motion_opt);
             }
+            let pose_disc = fx.pose_discontinuity;
             if !self.sim.apply_effects(&self.doc, fx) {
                 self.status_banner = "경고: 다시 실행 중 천 핀 복원에 실패했습니다.".into();
+            }
+            if pose_disc && self.nedo_cloth.enabled {
+                self.nedo_cloth
+                    .reset_to_deformed(&self.sim.pose, &self.sim.deformed);
             }
         }
         Ok(true)
@@ -668,6 +686,10 @@ impl StudioCore {
         self.sim = sim;
         self.selected_bone = None;
         self.actor_dirty_for_gpu = true;
+        if self.nedo_cloth.enabled {
+            self.nedo_cloth
+                .bind_actor(&self.sim.actor, &self.sim.pose, &self.sim.deformed);
+        }
         self.status_banner = format!(
             "캐릭터 로드 완료: {} ({}본, {}정점){}",
             self.sim.actor.name,
@@ -679,6 +701,19 @@ impl StudioCore {
                 " | 경고: 천 핀 복원 실패"
             }
         );
+    }
+
+    pub fn set_nedo_cloth_enabled(&mut self, enabled: bool) {
+        self.nedo_cloth.set_enabled(
+            enabled,
+            &self.sim.actor,
+            &self.sim.pose,
+            &self.sim.deformed,
+        );
+        self.sim.hair_sim.suppress_cloth_chains = self.nedo_cloth.is_actively_driving();
+        if !enabled {
+            self.sim.skin_all();
+        }
     }
 
     pub fn detected_body_channel_count(&self) -> usize {
@@ -698,7 +733,34 @@ impl StudioCore {
 
     pub fn step_frame(&mut self, dt: f32) {
         self.doc.camera = self.camera.state.clone();
+        let was_active = self.nedo_cloth.is_actively_driving();
+        self.sim.hair_sim.suppress_cloth_chains = was_active;
         self.sim.step(&mut self.doc, dt);
+        if self.nedo_cloth.enabled {
+            if !self.doc.timeline.paused && was_active {
+                let wind = glam::Vec3::from(self.doc.hair.wind_dir)
+                    .try_normalize()
+                    .unwrap_or(glam::Vec3::X)
+                    * self.doc.hair.wind_strength;
+                self.nedo_cloth
+                    .submit_step(&self.sim.pose, &self.sim.deformed, 5, wind);
+            }
+            if self
+                .nedo_cloth
+                .poll_and_apply(&self.sim.actor, &mut self.sim.deformed)
+            {
+                self.sim.deformed_generation =
+                    self.sim.deformed_generation.wrapping_add(1).max(1);
+            }
+            // Seamless warmup->active handoff: reset NeDO cleanly to the exact current skeleton pose
+            // with cloth chains suppressed so pinned waist/bodice seams never experience a 1-frame snap!
+            if !was_active && self.nedo_cloth.is_actively_driving() {
+                self.sim.hair_sim.suppress_cloth_chains = true;
+                self.sim.skin_all();
+                self.nedo_cloth
+                    .reset_to_deformed(&self.sim.pose, &self.sim.deformed);
+            }
+        }
     }
 }
 
