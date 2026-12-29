@@ -612,6 +612,15 @@ mod tests {
                 (1.2..=2.2).contains(&h),
                 "{id} upright height {h:.3}m out of expected humanoid range"
             );
+            if id == "silver_palace_alf" {
+                assert!(
+                    actor
+                        .materials
+                        .iter()
+                        .any(|m| m.surface_role == SurfaceRole::Stocking),
+                    "silver_palace_alf must classify its stocking slot as SurfaceRole::Stocking"
+                );
+            }
         }
     }
 

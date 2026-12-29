@@ -14,6 +14,7 @@ pub enum SurfaceRole {
     Detail = 6,
     EyeCorneaCatchlight = 7,
     Face = 11,
+    Stocking = 12,
 }
 
 impl SurfaceRole {
@@ -35,6 +36,14 @@ impl SurfaceRole {
             Self::Hair
         } else if lower.contains("face") || lower.contains("head") {
             Self::Face
+        } else if lower.contains("stocking")
+            || lower.contains("tights")
+            || lower.contains("pantyhose")
+            || lower.contains("body01_b02")
+            || lower.contains("alfdefault_c_body01_b02")
+            || lower.contains("alfdefault_u_body01_b02")
+        {
+            Self::Stocking
         } else if (lower.contains("body") && !lower.contains("alfdefault"))
             || lower.contains("skin")
             || lower.contains("toe")

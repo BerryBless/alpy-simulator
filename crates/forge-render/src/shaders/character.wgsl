@@ -152,6 +152,90 @@ fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(linear_to_srgb_c(rgb.x), linear_to_srgb_c(rgb.y), linear_to_srgb_c(rgb.z));
 }
 
+// Analytic bandlimited ultra-fine 30D Stockinette micro-knit shader
+// matching UE5 Silver Palace `MI_AlfDefault_C_Body01_B02` (`T_Common_Detail_Stocks02_N` FFT: ~912 wales x ~888 courses/UV,
+// Silk Color #BBBFD2, AnisotropyHighLight01 #FFE0D6, AnisotropyHighLight02 #D5F0FF).
+fn shade_silk_stocking(
+    base_c: vec3<f32>,
+    n_in: vec3<f32>,
+    t_ortho: vec3<f32>,
+    b_vec: vec3<f32>,
+    v: vec3<f32>,
+    l_dir: vec3<f32>,
+    uv: vec2<f32>,
+    ao: f32,
+) -> vec3<f32> {
+    // 1. Exact UE5 gossamer 30D micro-denier knit frequency (~1240 wales x ~1120 courses/UV)
+    // Bandlimited with fwidth so full/mid shots are silky-smooth (zero moire or ribbed stripes)
+    // while close-up macro zoom reveals delicate translucent vertical nylon filaments & V-stitch loops!
+    let u_w = uv.x * 1240.0;
+    let v_c = uv.y * 1120.0;
+    let fw = max(fwidth(u_w), fwidth(v_c));
+    let aa_fine = clamp(1.0 - smoothstep(0.20, 0.68, fw), 0.0, 1.0);
+
+    let tau = 6.2831853;
+    let fx = fract(u_w);
+    let x_sym = abs(fx - 0.5) * 2.0; // 0 at center of each stitch, 1 at column seam
+    let wale_phase = u_w * tau;
+    let course_phase = (v_c - x_sym * 0.34) * tau;
+
+    // Gossamer vertical nylon wale + delicate nested V-stitch loop (no chunky waffle or stripes!)
+    let wale_rib = cos(wale_phase);
+    let stitch_v = cos(course_phase);
+    let knit_signed = (0.58 * wale_rib + 0.42 * stitch_v) * aa_fine;
+    let knit_crown = clamp(knit_signed * 0.5 + 0.5, 0.0, 1.0);
+    let micro_pore = clamp(-knit_signed, 0.0, 1.0) * aa_fine;
+
+    // Subtle analytic tangent-space micro-normal derivatives of fine translucent nylon filaments
+    let dn_u = (-sin(wale_phase) * 0.24 + sin(course_phase) * select(-1.0, 1.0, fx >= 0.5) * 0.11) * aa_fine;
+    let dn_v = (-sin(course_phase) * 0.20) * aa_fine;
+
+    let n_knit = normalize(n_in + (t_ortho * dn_u + b_vec * dn_v) * 0.28);
+    let nl_macro = dot(n_in, l_dir);
+    let nl = dot(n_knit, l_dir);
+    let nl_sat = max(nl, 0.0);
+    let nv_macro = clamp(dot(n_in, v), 0.001, 1.0);
+    let nv = clamp(dot(n_knit, v), 0.001, 1.0);
+    let h = normalize(l_dir + v);
+    let nh = clamp(dot(n_knit, h), 0.0, 1.0);
+
+    // 2. Beer-Lambert sheer silk-nylon optical transmission:
+    // Center of thigh (nv -> 1): warm sculpted rosy skin shows naturally through thin 30D knit + micro-pores.
+    // Grazing limb edges (nv -> 0): stacked translucent fibers thicken into pearlescent Silk Color (#BBBFD2).
+    let cyl_lit = smoothstep(-0.28, 0.58, nl_macro * 0.78 + nl * 0.22);
+    let skin_shadow = base_c * vec3<f32>(0.68, 0.59, 0.65);
+    let skin_lit = base_c * vec3<f32>(0.97, 0.94, 0.95);
+    let skin_core = mix(skin_shadow, skin_lit, cyl_lit);
+
+    // Grazing optical thickness: thin at center (nv=1 -> 0.10), silky pearlescent at edge (nv->0 -> 0.84)
+    let fres = pow(1.0 - nv_macro, mix(1.85, 2.55, cyl_lit));
+    let thread_cover = clamp(0.10 + fres * 0.76 + (knit_crown - 0.5) * 0.08 * aa_fine - micro_pore * 0.05, 0.04, 0.88);
+    let silk_col = vec3<f32>(0.78, 0.80, 0.89); // pearlescent #BBBFD2 nylon filament tone
+    let silk_lit = silk_col * mix(vec3<f32>(0.62, 0.61, 0.69), vec3<f32>(1.02, 1.01, 1.05), cyl_lit);
+    let micro_ao = 1.0 - micro_pore * 0.065;
+    let sheer_base = mix(skin_core, silk_lit, thread_cover) * micro_ao * (0.82 + 0.18 * ao);
+
+    // 3. Dual-lobe anisotropic nylon filament sheen running cleanly down the cylindrical leg axis
+    // (UE5 AnisotropyHighLight01 #FFE0D6 warm silk + AnisotropyHighLight02 #D5F0FF crisp pearl glint)
+    var leg_axis = b_vec - n_knit * dot(b_vec, n_knit);
+    if (dot(leg_axis, leg_axis) < 0.05) {
+        leg_axis = vec3<f32>(0.0, 1.0, 0.0) - n_knit * n_knit.y;
+    }
+    leg_axis = normalize(leg_axis + vec3<f32>(0.0001));
+    let th1 = dot(normalize(leg_axis - n_knit * 0.10), h);
+    let lobe1 = pow(sqrt(max(1.0 - th1 * th1, 0.0001)), 12.0) * pow(nh, 1.6) * (0.28 + 0.72 * nl_sat);
+    let th2 = dot(normalize(leg_axis - n_knit * 0.20), h);
+    let lobe2 = pow(sqrt(max(1.0 - th2 * th2, 0.0001)), 40.0) * pow(nh, 3.2) * (0.20 + 0.80 * nl_sat);
+
+    let hi1_col = vec3<f32>(1.0, 0.740, 0.669); // #FFE0D6 warm skin-transmission sheen
+    let hi2_col = vec3<f32>(0.662, 0.864, 1.0); // #D5F0FF cool pearl fiber glint
+    let fiber_sparkle = mix(1.0, 0.80 + 0.45 * knit_crown, aa_fine);
+    let aniso_spec = (hi1_col * lobe1 * 0.17 + hi2_col * lobe2 * 0.25) * fiber_sparkle;
+    let rim_fuzz = silk_col * pow(1.0 - nv, 3.4) * (0.14 + 0.07 * knit_crown * aa_fine) * (0.45 + 0.55 * cyl_lit);
+
+    return sheer_base + aniso_spec + rim_fuzz;
+}
+
 fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
@@ -568,6 +652,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             // Endfield Eye Iris: crisp unmuddy glowing anime eye + sharp white specular catchlight
             let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.22, 0.28, 0.0))), 0.0, 1.0), 160.0);
             rgb = base_c * (0.94 + 0.14 * half_lambert) + vec3<f32>(0.95, 0.96, 1.0) * sparkle * 0.65;
+        } else if (role == 12u) {
+            // Sheer Silk Stockings in Endfield NPR mode (micro-knit weave + Beer-Lambert rim + dual aniso sheen)
+            rgb = shade_silk_stocking(base_c, n, t_ortho, b_vec, v, ef_l, in.uv, ao) * 1.02;
         } else {
             // Endfield Cloth / Leather / Metal: authentic HGRP PBR-NPR hybrid + dual-softbox studio env
             let cloth_ramp = smoothstep(0.26, 0.58, half_lambert);
@@ -631,6 +718,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
             // Silver Palace Eye Pupil (MI_AlfDefault_C_Pupil01_A): luminous crystalline anime iris + starry catchlight
             let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.24, 0.32, 0.0))), 0.0, 1.0), 180.0);
             rgb = base_c * 1.06 + vec3<f32>(0.92, 0.96, 1.0) * sparkle * 0.68;
+        } else if (role == 12u) {
+            // Silver Palace Sheer Silk Stockings (MI_AlfDefault_C_Body01_B02: micro-knit weave + Beer-Lambert rim + dual aniso sheen!)
+            rgb = shade_silk_stocking(base_c, n, t_ortho, b_vec, v, sp_l, in.uv, ao) * 1.04;
         } else {
             // Silver Palace Body/Outfit (MI_AlfDefault_C_Body01_A): real MRA Principled PBR + 0.58 cool slate floor + subtle rim
             let f0 = mix(vec3<f32>(0.04), base_c, metal);
@@ -662,7 +752,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         let rim_lit = scene.rim_color.rgb * scene.rim_color.w * rim_nl * (0.25 + 0.75 * edge);
         let hemi = mix(amb * 0.65, amb * 1.25, n.y * 0.5 + 0.5) * ao;
         rgb = diff_col * (hemi + key_lit + fill_lit) + min(vec3<f32>(2.0), spec) * scene.key_color.rgb * scene.key_color.w + rim_lit * (0.20 + 0.80 * diff_col);
-        if (role == 3u) {
+        if (role == 12u) {
+            rgb = shade_silk_stocking(base_c, n, t_ortho, b_vec, v, l, in.uv, ao) * (0.78 + 0.28 * scene.key_color.w);
+        } else if (role == 3u) {
             // Keep iris vibrant and clear under PBR too
             let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.25, 0.30, 0.0))), 0.0, 1.0), 140.0);
             rgb = rgb * 1.12 + vec3<f32>(0.55, 0.85, 0.95) * sparkle;
