@@ -205,6 +205,8 @@ pub struct StudioCore {
     pub actor_dirty_for_gpu: bool,
     pub loaded_weapon: Option<ForgeActor>,
     pub weapon_dirty_for_gpu: bool,
+    pub recent_actors: Vec<String>,
+    pub local_avatars_cache: Vec<(String, PathBuf)>,
 }
 
 impl StudioCore {
@@ -265,7 +267,36 @@ impl StudioCore {
             actor_dirty_for_gpu: true,
             loaded_weapon: None,
             weapon_dirty_for_gpu: false,
+            recent_actors: Vec::new(),
+            local_avatars_cache: BuiltinAssetPaths::list_local_avatars(),
         }
+    }
+
+    pub fn refresh_local_avatars(&mut self) {
+        self.local_avatars_cache = BuiltinAssetPaths::list_local_avatars();
+    }
+
+    fn record_recent_actor(&mut self, actor_id: &str) {
+        let trimmed = actor_id.trim();
+        if trimmed.is_empty()
+            || matches!(
+                trimmed,
+                "alet_default"
+                    | "alet"
+                    | "endfield_laevat"
+                    | "laevat"
+                    | "silver_palace_alf"
+                    | "alf"
+                    | "beacon_vrm"
+                    | "beacon"
+                    | "fallback_mannequin"
+            )
+        {
+            return;
+        }
+        self.recent_actors.retain(|s| s != trimmed);
+        self.recent_actors.insert(0, trimmed.to_string());
+        self.recent_actors.truncate(8);
     }
 
     /// Strictly transactional command execution (H03 + H-05 + M-01 + M02 + M12):
@@ -417,6 +448,8 @@ impl StudioCore {
             self.weapon_dirty_for_gpu = true;
         }
         if let Some(mut s) = prepared_sim.take() {
+            let loaded_id = self.doc.actor_id.clone();
+            self.record_recent_actor(&loaded_id);
             s.last_pin_sync_ok = s.sync_interactive_state_from_doc(&self.doc);
             for imp in &fx.impulses {
                 match *imp {

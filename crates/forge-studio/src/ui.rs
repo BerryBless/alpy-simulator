@@ -1,3 +1,7 @@
+use crate::catalog::{
+    CatalogConfig, CatalogIndex, CatalogSourceEntry, ModelFormat,
+    convert_blend_to_cached_glb_cancellable, find_cached_blend_glb,
+};
 use crate::cycles_bridge::{
     PosedSceneSnapshot, find_blender_executable, query_blender_version_cancellable,
     render_snapshot_cycles_cancellable, verify_external_mcp_host_roundtrip_cancellable,
@@ -31,6 +35,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DockTab {
     Outliner,
+    Catalog,
     Viewport,
     InspectorSoft,
     InspectorHairCloth,
@@ -47,6 +52,7 @@ impl DockTab {
     fn title(self) -> &'static str {
         match self {
             DockTab::Outliner => "씬 아웃라이너",
+            DockTab::Catalog => "3D 카탈로그",
             DockTab::Viewport => "3D 뷰포트",
             DockTab::InspectorSoft => "연조직 (240 Hz)",
             DockTab::InspectorHairCloth => "헤어 · 의상",
@@ -61,8 +67,74 @@ impl DockTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CatalogFormatFilter {
+    All,
+    GlbVrm,
+    FbxObj,
+    Blend,
+}
+
+struct CatalogUiState {
+    index: CatalogIndex,
+    search: String,
+    source_filter: Option<String>,
+    format_filter: CatalogFormatFilter,
+    thumb_cache: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
+}
+
+impl CatalogUiState {
+    fn load_default() -> Self {
+        let cfg = CatalogConfig::load_default();
+        Self {
+            index: CatalogIndex::load_from_config(cfg),
+            search: String::new(),
+            source_filter: None,
+            format_filter: CatalogFormatFilter::All,
+            thumb_cache: std::collections::HashMap::new(),
+        }
+    }
+
+    fn reload(&mut self, cfg: CatalogConfig) {
+        self.index = CatalogIndex::load_from_config(cfg);
+        if let Some(ref sf) = self.source_filter
+            && !self.index.source_labels.contains(sf)
+        {
+            self.source_filter = None;
+        }
+        self.thumb_cache.clear();
+    }
+
+    fn thumb_for(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
+        if let Some(entry) = self.thumb_cache.get(path) {
+            return entry.as_ref().map(|h| h.id());
+        }
+        if self.thumb_cache.len() >= 64 {
+            self.thumb_cache.clear();
+        }
+        let handle = image::open(path).ok().map(|img| {
+            let thumb = img.thumbnail(88, 88).to_rgba8();
+            let (w, h) = thumb.dimensions();
+            let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], thumb.as_raw());
+            ctx.load_texture(
+                format!("cat_thumb_{}", path.display()),
+                color,
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let id = handle.as_ref().map(|h| h.id());
+        self.thumb_cache.insert(path.clone(), handle);
+        id
+    }
+}
+
+enum BgJobOutcome {
+    Message(String),
+    LoadConvertedActor { actor_path: String, message: String },
+}
+
 struct BgJobHandle {
-    rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    rx: std::sync::mpsc::Receiver<Result<BgJobOutcome, String>>,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -99,6 +171,7 @@ pub struct ForgeStudioApp {
         std::thread::JoinHandle<()>,
     )>,
     blender_label: String,
+    catalog: CatalogUiState,
 }
 
 impl Drop for ForgeStudioApp {
@@ -138,8 +211,11 @@ fn build_default_dock_state() -> DockState<DockTab> {
             DockTab::InspectorExt,
         ],
     );
-    let [viewport_idx, _left] =
-        surface.split_left(center_left, 0.24, vec![DockTab::Outliner]);
+    let [viewport_idx, _left] = surface.split_left(
+        center_left,
+        0.24,
+        vec![DockTab::Outliner, DockTab::Catalog],
+    );
     let [_, _bottom] = surface.split_below(
         viewport_idx,
         0.74,
@@ -232,6 +308,7 @@ impl ForgeStudioApp {
             blender_probe_join: Some(probe_join),
             ext_mcp_jobs: Vec::new(),
             blender_label: "탐지 중...".to_string(),
+            catalog: CatalogUiState::load_default(),
         }
     }
 
@@ -464,7 +541,7 @@ fn apply_global_shortcuts(
                 paused: !core.doc.timeline.paused,
             });
         } else if core.doc.optics.enabled {
-            // M-10: In Optical Bench mode, NEVER route `F` or `Q/W/E/R/T/Z` to hidden character camera/tools!
+            // M-10: In Optical Bench mode, NEVER route `F` or `1`–`6` to hidden character camera/tools!
             // Pressing `F` cleanly resets the optical bench view instead.
             if phys_pressed(Key::F) {
                 let mut op = core.doc.optics.clone();
@@ -481,28 +558,30 @@ fn apply_global_shortcuts(
             pending_cmd.push(ForgeCommand::SetCamera {
                 camera: focused.state,
             });
-        } else if !inp.pointer.button_down(PointerButton::Secondary) {
-            if phys_pressed(Key::Q) {
+        } else if !inp.modifiers.ctrl && !inp.modifiers.alt {
+            // Physical number keys `1`–`6` switch viewport tools cleanly with ZERO conflict
+            // against Unity camera fly (`RMB + WASD / QE`)!
+            if phys_pressed(Key::Num1) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::Select,
                 });
-            } else if phys_pressed(Key::W) {
+            } else if phys_pressed(Key::Num2) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::Poke,
                 });
-            } else if phys_pressed(Key::E) {
+            } else if phys_pressed(Key::Num3) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::SkinDent,
                 });
-            } else if phys_pressed(Key::R) {
+            } else if phys_pressed(Key::Num4) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::ClothPin,
                 });
-            } else if phys_pressed(Key::T) {
+            } else if phys_pressed(Key::Num5) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::HairWind,
                 });
-            } else if phys_pressed(Key::Z) {
+            } else if phys_pressed(Key::Num6) {
                 pending_cmd.push(ForgeCommand::SetActiveTool {
                     tool: ViewportTool::BonePose,
                 });
@@ -633,12 +712,12 @@ fn draw_studio_top_bar(
 
             ui.separator();
             for (tool, label) in [
-                (ViewportTool::Select, "선택[Q]"),
-                (ViewportTool::Poke, "찌르기[W]"),
-                (ViewportTool::SkinDent, "압입[E]"),
-                (ViewportTool::ClothPin, "핀[R]"),
-                (ViewportTool::HairWind, "바람[T]"),
-                (ViewportTool::BonePose, "포즈[Z]"),
+                (ViewportTool::Select, "선택[1]"),
+                (ViewportTool::Poke, "찌르기[2]"),
+                (ViewportTool::SkinDent, "압입[3]"),
+                (ViewportTool::ClothPin, "핀[4]"),
+                (ViewportTool::HairWind, "바람[5]"),
+                (ViewportTool::BonePose, "포즈[6]"),
             ] {
                 if ui
                     .selectable_label(core.doc.viewport.active_tool == tool, label)
@@ -697,6 +776,7 @@ struct ForgeTabViewer<'a> {
     physical_keys_down: &'a HashSet<Key>,
     bg_job: &'a mut Option<BgJobHandle>,
     blender_label: &'a str,
+    catalog: &'a mut CatalogUiState,
     fps: f32,
     dt: f32,
     last_viewport_rect: Option<egui::Rect>,
@@ -733,6 +813,7 @@ impl<'a> TabViewer for ForgeTabViewer<'a> {
         match tab {
             DockTab::Viewport => self.ui_viewport(ui),
             DockTab::Outliner => self.ui_outliner(ui),
+            DockTab::Catalog => self.ui_catalog(ui),
             DockTab::InspectorSoft => self.ui_inspector_soft(ui),
             DockTab::InspectorHairCloth => self.ui_inspector_hair_cloth(ui),
             DockTab::InspectorBody => self.ui_inspector_body(ui),
@@ -955,7 +1036,7 @@ impl<'a> ForgeTabViewer<'a> {
 
         match self.core.doc.viewport.active_tool {
             ViewportTool::Select => {
-                // Interactive ray-to-bone picking for Select [Q]
+                // Interactive ray-to-bone picking for Select [1]
                 if inp.pointer.button_pressed(PointerButton::Primary) {
                     let mut best: Option<(usize, f32)> = None;
                     for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
@@ -1098,13 +1179,13 @@ impl<'a> ForgeTabViewer<'a> {
     }
 
     fn ui_outliner(&mut self, ui: &mut egui::Ui) {
-        ui.heading("캐릭터 프리셋");
+        ui.heading("캐릭터 프리셋 (4인)");
         ui.horizontal_wrapped(|ui| {
             for (id, label) in [
-                ("alet_default", "Alet (기본)"),
-                ("cinder_vrm", "Cinder VRM1"),
-                ("beacon_vrm", "Beacon VRM1"),
-                ("byeolha_vrm", "Byeolha VRM1"),
+                ("alet_default", "알레트"),
+                ("endfield_laevat", "엔필 레바테인"),
+                ("silver_palace_alf", "실팰 알프"),
+                ("beacon_vrm", "비컨"),
             ] {
                 if ui
                     .selectable_label(self.core.doc.actor_id == id, label)
@@ -1116,6 +1197,92 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
         });
+        ui.add_space(4.0);
+        if ui
+            .button(
+                RichText::new("+ 캐릭터 파일 불러오기 (FBX / VRM / GLB / OBJ)")
+                    .strong()
+                    .color(Color32::from_rgb(130, 210, 255)),
+            )
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                .pick_file()
+        {
+            self.pending_cmd.push(ForgeCommand::LoadActor {
+                actor_id: path.to_string_lossy().to_string(),
+            });
+        }
+        ui.label(
+            RichText::new("팁: 창에 3D 파일(.fbx/.vrm/.glb/.obj)이나 모션(.bvh/.anim)을 드래그 앤 드롭해도 바로 열립니다.")
+                .small()
+                .color(Color32::from_rgb(152, 168, 192)),
+        );
+
+        let extra_avatars: Vec<(String, PathBuf)> = self
+            .core
+            .local_avatars_cache
+            .iter()
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case("endfield_laevat.glb")
+                    && !name.eq_ignore_ascii_case("silver_palace_alf.glb")
+                    && !name.eq_ignore_ascii_case("BEACON_VRM1.vrm")
+            })
+            .cloned()
+            .collect();
+        egui::CollapsingHeader::new(format!("추가 로컬 아바타 ({}개)", extra_avatars.len()))
+            .id_salt("outliner_local_avatars")
+            .default_open(!extra_avatars.is_empty())
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.small_button("목록 새로고침").clicked() {
+                        self.core.refresh_local_avatars();
+                    }
+                    ui.label(
+                        RichText::new("Assets/Avatars 폴더 자동 탐색")
+                            .small()
+                            .color(Color32::from_rgb(142, 156, 178)),
+                    );
+                });
+                if extra_avatars.is_empty() {
+                    ui.label(
+                        RichText::new("Assets/Avatars 폴더에 .vrm/.glb/.fbx/.obj 파일을 넣으면 여기에 바로 표시됩니다.")
+                            .small()
+                            .color(Color32::from_rgb(142, 156, 178)),
+                    );
+                } else {
+                    for (name, path) in &extra_avatars {
+                        let path_str = path.to_string_lossy().to_string();
+                        let active = self.core.doc.actor_id == path_str;
+                        if ui.selectable_label(active, name).clicked() {
+                            self.pending_cmd.push(ForgeCommand::LoadActor {
+                                actor_id: path_str,
+                            });
+                        }
+                    }
+                }
+            });
+
+        if !self.core.recent_actors.is_empty() {
+            let recent = self.core.recent_actors.clone();
+            egui::CollapsingHeader::new(format!("최근 불러온 캐릭터 ({}개)", recent.len()))
+                .id_salt("outliner_recent_actors")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for item in &recent {
+                        let short = std::path::Path::new(item)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(item);
+                        let active = self.core.doc.actor_id == *item;
+                        if ui.selectable_label(active, short).on_hover_text(item).clicked() {
+                            self.pending_cmd.push(ForgeCommand::LoadActor {
+                                actor_id: item.clone(),
+                            });
+                        }
+                    }
+                });
+        }
         ui.separator();
 
         ui.label(format!(
@@ -1146,6 +1313,321 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
         });
+    }
+
+    fn ui_catalog(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.heading(format!("3D 카탈로그 ({}개)", self.catalog.index.items.len()));
+            if ui.small_button("+ 폴더 연결").clicked()
+                && let Some(dir) = rfd::FileDialog::new().pick_folder()
+            {
+                let dir_str = dir.to_string_lossy().to_string();
+                let label = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("로컬 카탈로그")
+                    .to_string();
+                let mut cfg = self.catalog.index.config.clone();
+                if !cfg
+                    .sources
+                    .iter()
+                    .any(|s| s.root_path.eq_ignore_ascii_case(&dir_str))
+                {
+                    cfg.sources.push(CatalogSourceEntry {
+                        label,
+                        root_path: dir_str,
+                    });
+                    let local_p = CatalogConfig::local_config_path();
+                    if let Err(e) = cfg.save_atomic(&local_p) {
+                        self.core.status_banner = format!("카탈로그 설정 저장 실패: {e}");
+                    } else {
+                        self.core.status_banner = "로컬 카탈로그 폴더 연결 완료".into();
+                    }
+                    self.catalog.reload(cfg);
+                }
+            }
+            if ui.small_button("새로고침").clicked() {
+                let cfg = self.catalog.index.config.clone();
+                self.catalog.reload(cfg);
+                self.core.status_banner = self.catalog.index.last_status.clone();
+            }
+        });
+
+        // Connected source chips with disconnect buttons
+        if !self.catalog.index.config.sources.is_empty() {
+            let mut remove_idx: Option<usize> = None;
+            ui.horizontal_wrapped(|ui| {
+                for (idx, src) in self.catalog.index.config.sources.iter().enumerate() {
+                    ui.label(
+                        RichText::new(format!("폴더: {}", src.label))
+                            .small()
+                            .color(Color32::from_rgb(138, 210, 255)),
+                    )
+                    .on_hover_text(&src.root_path);
+                    if ui
+                        .small_button("해제")
+                        .on_hover_text("이 카탈로그 폴더 연결을 해제합니다")
+                        .clicked()
+                    {
+                        remove_idx = Some(idx);
+                    }
+                }
+            });
+            if let Some(ri) = remove_idx {
+                let mut cfg = self.catalog.index.config.clone();
+                cfg.sources.remove(ri);
+                let local_p = CatalogConfig::local_config_path();
+                let _ = cfg.save_atomic(&local_p);
+                self.catalog.reload(cfg);
+                self.core.status_banner = "카탈로그 연결 해제 완료".into();
+            }
+        }
+
+        ui.label(
+            RichText::new(&self.catalog.index.last_status)
+                .small()
+                .color(Color32::from_rgb(154, 170, 194)),
+        );
+        ui.separator();
+
+        if self.catalog.index.items.is_empty() {
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("연결된 카탈로그가 비어 있습니다.")
+                    .strong()
+                    .color(Color32::from_rgb(220, 230, 245)),
+            );
+            ui.label(
+                RichText::new(
+                    "위의 '+ 폴더 연결' 버튼을 눌러 로컬 3D 모델 폴더나 unified_catalog.json이 있는 카탈로그 루트를 연결하면 .glb / .vrm / .fbx / .obj / .blend 모델을 여기서 자유롭게 검색하고 1클릭으로 불러올 수 있습니다.",
+                )
+                .small()
+                .color(Color32::from_rgb(160, 174, 196)),
+            );
+            return;
+        }
+
+        // Search & filters
+        ui.horizontal(|ui| {
+            ui.label("검색:");
+            ui.text_edit_singleline(&mut self.catalog.search);
+            if !self.catalog.search.is_empty() && ui.small_button("지우기").clicked() {
+                self.catalog.search.clear();
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            for (ff, lbl) in [
+                (CatalogFormatFilter::All, "전체 포맷"),
+                (CatalogFormatFilter::GlbVrm, "GLB/VRM"),
+                (CatalogFormatFilter::FbxObj, "FBX/OBJ"),
+                (CatalogFormatFilter::Blend, "BLEND(자동변환)"),
+            ] {
+                if ui
+                    .selectable_label(self.catalog.format_filter == ff, lbl)
+                    .clicked()
+                {
+                    self.catalog.format_filter = ff;
+                }
+            }
+        });
+
+        if self.catalog.index.source_labels.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(self.catalog.source_filter.is_none(), "전체 출처")
+                    .clicked()
+                {
+                    self.catalog.source_filter = None;
+                }
+                for sl in &self.catalog.index.source_labels {
+                    let active = self.catalog.source_filter.as_deref() == Some(sl.as_str());
+                    if ui.selectable_label(active, sl).clicked() {
+                        self.catalog.source_filter = Some(sl.clone());
+                    }
+                }
+            });
+        }
+        ui.separator();
+
+        let query_terms: Vec<String> = self
+            .catalog
+            .search
+            .split_whitespace()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        let filtered_indices: Vec<usize> = self
+            .catalog
+            .index
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| {
+                if let Some(ref sf) = self.catalog.source_filter
+                    && &it.source_label != sf
+                {
+                    return false;
+                }
+                let fmt_ok = match self.catalog.format_filter {
+                    CatalogFormatFilter::All => true,
+                    CatalogFormatFilter::GlbVrm => {
+                        matches!(
+                            it.format,
+                            ModelFormat::Glb | ModelFormat::Gltf | ModelFormat::Vrm
+                        )
+                    }
+                    CatalogFormatFilter::FbxObj => {
+                        matches!(it.format, ModelFormat::Fbx | ModelFormat::Obj)
+                    }
+                    CatalogFormatFilter::Blend => it.format == ModelFormat::Blend,
+                };
+                if !fmt_ok {
+                    return false;
+                }
+                query_terms.iter().all(|q| it.search_blob.contains(q))
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        ui.label(
+            RichText::new(format!("표시 중: {}개 모델", filtered_indices.len()))
+                .small()
+                .color(Color32::from_rgb(156, 178, 206)),
+        );
+
+        let busy = self.bg_job.is_some();
+        let ctx_clone = ui.ctx().clone();
+        let mut clicked_load: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("catalog_items_scroll")
+            .show_rows(ui, 58.0, filtered_indices.len(), |ui, row_range| {
+                for row in row_range {
+                    let idx = filtered_indices[row];
+                    let thumb_path = self.catalog.index.items[idx].thumb_path.clone();
+                    let thumb_id = thumb_path
+                        .as_ref()
+                        .and_then(|p| self.catalog.thumb_for(&ctx_clone, p));
+                    let it = &self.catalog.index.items[idx];
+                    let path_str = it.model_path.to_string_lossy().to_string();
+                    let is_active = self.core.doc.actor_id == path_str;
+                    let cached_blend = it.format == ModelFormat::Blend
+                        && find_cached_blend_glb(&it.model_path).is_some();
+
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            if let Some(tid) = thumb_id {
+                                ui.image(egui::load::SizedTexture::new(tid, egui::vec2(44.0, 44.0)));
+                            }
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    let badge_col = match it.format {
+                                        ModelFormat::Vrm => Color32::from_rgb(120, 224, 168),
+                                        ModelFormat::Glb | ModelFormat::Gltf => {
+                                            Color32::from_rgb(108, 196, 255)
+                                        }
+                                        ModelFormat::Fbx | ModelFormat::Obj => {
+                                            Color32::from_rgb(245, 196, 108)
+                                        }
+                                        ModelFormat::Blend => Color32::from_rgb(245, 146, 86),
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("[{}]", it.format.badge()))
+                                            .small()
+                                            .strong()
+                                            .color(badge_col),
+                                    );
+                                    let hover_tip = if it.summary.is_empty() {
+                                        format!("[{}] {}", it.id, path_str)
+                                    } else {
+                                        format!("[{}] {}\n{}", it.id, it.summary, path_str)
+                                    };
+                                    ui.label(RichText::new(&it.name).strong())
+                                        .on_hover_text(hover_tip);
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} · {}",
+                                            it.source_label,
+                                            if it.category.is_empty() {
+                                                "3D 모델"
+                                            } else {
+                                                it.category.as_str()
+                                            }
+                                        ))
+                                        .small()
+                                        .color(Color32::from_rgb(148, 164, 188)),
+                                    );
+                                    let btn_lbl = if is_active {
+                                        "적용됨"
+                                    } else if it.format == ModelFormat::Blend && !cached_blend {
+                                        "변환·불러오기"
+                                    } else {
+                                        "불러오기"
+                                    };
+                                    let can_click =
+                                        !(it.format == ModelFormat::Blend && !cached_blend && busy);
+                                    if ui
+                                        .add_enabled(can_click, egui::Button::new(btn_lbl).small())
+                                        .on_hover_text(&path_str)
+                                        .clicked()
+                                    {
+                                        clicked_load = Some(idx);
+                                    }
+                                });
+                            });
+                        });
+                    });
+                }
+            });
+
+        if let Some(idx) = clicked_load {
+            let it = &self.catalog.index.items[idx];
+            if it.format == ModelFormat::Blend {
+                if let Some(cached) = find_cached_blend_glb(&it.model_path) {
+                    self.pending_cmd.push(ForgeCommand::LoadActor {
+                        actor_id: cached.to_string_lossy().to_string(),
+                    });
+                    self.core.status_banner =
+                        format!("카탈로그 캐시 모델 즉시 불러오기: {}", it.name);
+                } else {
+                    let blend_path = it.model_path.clone();
+                    let item_name = it.name.clone();
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let cancel =
+                        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let cancel_worker = std::sync::Arc::clone(&cancel);
+                    self.core.status_banner = format!(
+                        "Blender로 '{item_name}' (.blend -> .glb) 백그라운드 변환 중..."
+                    );
+                    let join = std::thread::spawn(move || {
+                        let res = convert_blend_to_cached_glb_cancellable(
+                            &blend_path,
+                            Some(&cancel_worker),
+                        )
+                        .map(|glb| BgJobOutcome::LoadConvertedActor {
+                            actor_path: glb.to_string_lossy().to_string(),
+                            message: format!(
+                                "카탈로그 '{item_name}' 변환 및 불러오기 완료 (캐시 저장됨)"
+                            ),
+                        });
+                        let _ = tx.send(res);
+                    });
+                    *self.bg_job = Some(BgJobHandle {
+                        rx,
+                        cancel,
+                        join: Some(join),
+                    });
+                }
+            } else {
+                self.pending_cmd.push(ForgeCommand::LoadActor {
+                    actor_id: it.model_path.to_string_lossy().to_string(),
+                });
+                self.core.status_banner = format!("카탈로그 모델 불러오는 중: {}", it.name);
+            }
+        }
     }
 
     fn ui_inspector_soft(&mut self, ui: &mut egui::Ui) {
@@ -1741,10 +2223,10 @@ impl<'a> ForgeTabViewer<'a> {
                         Some(&cancel_worker),
                     )
                     .map(|r| {
-                        format!(
+                        BgJobOutcome::Message(format!(
                             "Cycles 렌더 완료 ({} {}x{}, 정점 {}, 명암범위 {})",
                             r.blender_version, r.width, r.height, r.exported_vertices, r.luma_span
-                        )
+                        ))
                     })
                     .map_err(|e| e.to_string());
                     let _ = tx.send(res);
@@ -1793,7 +2275,11 @@ impl<'a> ForgeTabViewer<'a> {
                 self.core.status_banner = "외부 MCP 호스트 왕복 검증 중...".into();
                 let join = std::thread::spawn(move || {
                     let res = verify_external_mcp_host_roundtrip_cancellable(Some(&cancel_worker))
-                        .map(|v| format!("외부 MCP 왕복 검증 성공 (GLB 로드 정점 {v}개)"));
+                        .map(|v| {
+                            BgJobOutcome::Message(format!(
+                                "외부 MCP 왕복 검증 성공 (GLB 로드 정점 {v}개)"
+                            ))
+                        });
                     let _ = tx.send(res);
                 });
                 *self.bg_job = Some(BgJobHandle {
@@ -1934,15 +2420,30 @@ impl eframe::App for ForgeStudioApp {
                 let _ = j.join();
             }
         }
-        let finished_msg = self.bg_job.as_ref().and_then(|job| match job.rx.try_recv() {
-            Ok(Ok(msg)) => Some(Some(msg)),
-            Ok(Err(err)) => Some(Some(format!("백그라운드 작업 오류: {err}"))),
+        let finished_outcome = self.bg_job.as_ref().and_then(|job| match job.rx.try_recv() {
+            Ok(Ok(outcome)) => Some(Some(outcome)),
+            Ok(Err(err)) => Some(Some(BgJobOutcome::Message(format!(
+                "백그라운드 작업 오류: {err}"
+            )))),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
         });
-        if let Some(maybe_msg) = finished_msg {
-            if let Some(msg) = maybe_msg {
-                self.core.status_banner = msg;
+        if let Some(maybe_outcome) = finished_outcome {
+            if let Some(outcome) = maybe_outcome {
+                match outcome {
+                    BgJobOutcome::Message(msg) => {
+                        self.core.status_banner = msg;
+                    }
+                    BgJobOutcome::LoadConvertedActor {
+                        actor_path,
+                        message,
+                    } => {
+                        self.pending_cmd.push(ForgeCommand::LoadActor {
+                            actor_id: actor_path,
+                        });
+                        self.core.status_banner = message;
+                    }
+                }
             }
             if let Some(mut job) = self.bg_job.take() {
                 job.cancel_and_join();
@@ -1951,6 +2452,99 @@ impl eframe::App for ForgeStudioApp {
 
         self.poll_live_mcp_bridge(wgpu_state);
         self.handle_global_shortcuts(&ctx);
+
+        // Drag & Drop support for 3D character models (.fbx/.vrm/.glb/.gltf/.obj) and external motions (.bvh/.anim)
+        let (hovered_count, dropped_paths): (usize, Vec<PathBuf>) = ctx.input(|i| {
+            let hov = i.raw.hovered_files.len();
+            let drops = i
+                .raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            (hov, drops)
+        });
+        for path in dropped_paths {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            match ext.as_str() {
+                "fbx" | "vrm" | "glb" | "gltf" | "obj" => {
+                    self.pending_cmd.push(ForgeCommand::LoadActor {
+                        actor_id: path.to_string_lossy().to_string(),
+                    });
+                    self.core.status_banner = format!(
+                        "드래그 앤 드롭으로 캐릭터 불러오는 중: {}",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("3D 모델")
+                    );
+                    break;
+                }
+                "blend" => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Blender 모델")
+                        .to_string();
+                    if let Some(cached) = find_cached_blend_glb(&path) {
+                        self.pending_cmd.push(ForgeCommand::LoadActor {
+                            actor_id: cached.to_string_lossy().to_string(),
+                        });
+                        self.core.status_banner =
+                            format!("드래그 앤 드롭 캐시 모델 즉시 불러오기: {fname}");
+                    } else if self.bg_job.is_none() {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let cancel =
+                            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        let cancel_worker = std::sync::Arc::clone(&cancel);
+                        self.core.status_banner =
+                            format!("Blender로 '{fname}' (.blend -> .glb) 백그라운드 변환 중...");
+                        let join = std::thread::spawn(move || {
+                            let res = convert_blend_to_cached_glb_cancellable(
+                                &path,
+                                Some(&cancel_worker),
+                            )
+                            .map(|glb| BgJobOutcome::LoadConvertedActor {
+                                actor_path: glb.to_string_lossy().to_string(),
+                                message: format!("'{fname}' 변환 및 불러오기 완료 (캐시 저장됨)"),
+                            });
+                            let _ = tx.send(res);
+                        });
+                        self.bg_job = Some(BgJobHandle {
+                            rx,
+                            cancel,
+                            join: Some(join),
+                        });
+                    } else {
+                        self.core.status_banner =
+                            "다른 백그라운드 작업이 진행 중입니다. 완료 후 다시 놓아 주세요."
+                                .into();
+                    }
+                    break;
+                }
+                "bvh" | "anim" => {
+                    self.pending_cmd.push(ForgeCommand::LoadExternalMotion {
+                        path: Some(path.to_string_lossy().to_string()),
+                    });
+                    self.core.status_banner = format!(
+                        "드래그 앤 드롭으로 모션 불러오는 중: {}",
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("모션 클립")
+                    );
+                    break;
+                }
+                _ => {
+                    self.core.status_banner = format!(
+                        "지원하지 않는 파일 형식(.{ext})입니다 — FBX/VRM/GLB/GLTF/OBJ 또는 BVH/ANIM을 놓아 주세요."
+                    );
+                }
+            }
+        }
+
         self.draw_top_bar(ui);
         self.process_pending_commands(&wgpu_state.device, &wgpu_state.queue);
 
@@ -1971,6 +2565,7 @@ impl eframe::App for ForgeStudioApp {
                 physical_keys_down: &self.physical_keys_down,
                 bg_job: &mut self.bg_job,
                 blender_label: &self.blender_label,
+                catalog: &mut self.catalog,
                 fps: self.fps_smooth,
                 dt,
                 last_viewport_rect: None,
@@ -1980,6 +2575,22 @@ impl eframe::App for ForgeStudioApp {
             DockArea::new(&mut self.dock_state)
                 .style(dock_style)
                 .show_inside(ui, &mut viewer);
+        }
+
+        if hovered_count > 0 {
+            let screen = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::NULL.with("forge_file_drop_overlay"),
+            ));
+            painter.rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 20, 34, 175));
+            painter.text(
+                screen.center(),
+                egui::Align2::CENTER_CENTER,
+                "3D 캐릭터(.fbx / .vrm / .glb / .obj / .blend) 또는 모션(.bvh / .anim) 파일을 놓으면 바로 불러옵니다",
+                egui::FontId::proportional(20.0),
+                Color32::from_rgb(138, 214, 255),
+            );
         }
 
         self.process_pending_commands(&wgpu_state.device, &wgpu_state.queue);
@@ -2031,6 +2642,13 @@ pub fn run_interactive_gui_e2e(
     let mut camera_drag_start: Option<CameraState> = None;
     let mut physical_keys_down: HashSet<Key> = HashSet::new();
     let mut bg_job: Option<BgJobHandle> = None;
+    let mut catalog = CatalogUiState {
+        index: CatalogIndex::load_from_config(CatalogConfig::default()),
+        search: String::new(),
+        source_filter: None,
+        format_filter: CatalogFormatFilter::All,
+        thumb_cache: std::collections::HashMap::new(),
+    };
     let blender_label = "Blender 5.3.1 (E2E)".to_string();
     let e2e_session_path = std::env::temp_dir().join("forge_gui_e2e_session.forge.json");
     let screen_rect = egui::Rect::from_min_size(
@@ -2083,6 +2701,7 @@ pub fn run_interactive_gui_e2e(
                 physical_keys_down: &physical_keys_down,
                 bg_job: &mut bg_job,
                 blender_label: &blender_label,
+                catalog: &mut catalog,
                 fps: measured_fps,
                 dt: 1.0 / 60.0,
                 last_viewport_rect: None,
@@ -2238,7 +2857,8 @@ pub fn run_interactive_gui_e2e(
     }
     actions_verified += 1;
 
-    // Action 4: Physical `[W]` switches active tool to `ViewportTool::Poke`
+    // Action 4: Verify `[W]` NEVER hijacks tools (zero conflict with Unity WASD camera fly!)
+    // and physical `[2]` switches active tool cleanly to `ViewportTool::Poke`
     let _ = run_gui_frame(
         vec![egui::Event::Key {
             key: Key::W,
@@ -2251,9 +2871,27 @@ pub fn run_interactive_gui_e2e(
         core,
         renderer,
     );
+    if core.doc.viewport.active_tool != ViewportTool::Select {
+        return Err(format!(
+            "GUI E2E [W] key conflicted with tool shortcut and switched to {:?}",
+            core.doc.viewport.active_tool
+        ));
+    }
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::Num2,
+            physical_key: Some(Key::Num2),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
     if core.doc.viewport.active_tool != ViewportTool::Poke {
         return Err(format!(
-            "GUI E2E [W] key did not select Poke tool: {:?}",
+            "GUI E2E [2] key did not select Poke tool: {:?}",
             core.doc.viewport.active_tool
         ));
     }

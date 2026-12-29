@@ -20,9 +20,9 @@ Unity 런타임, Three.js, HTML 의존성 없이 동작하며 워크스페이스
 - **2 m부터 2 um까지 Lifted-Origin 광학 현미경 (`optics.rs`, `optics.wgsl`)**: 5종 절차적 미세광학 표본(`Skin`, `Cloth`, `Carpet`, `Hair`, `Iris`), 7단계 줌(`2000 mm`부터 `0.002 mm`까지), 컴파일러 fast-math 접힘을 차단하는 런타임 배리어 및 하드웨어 FMA 이중단정밀도 연산, 4종 A/B 비교 분할.
 
 ### 2. 5구역 네이티브 도킹 IDE 및 셰이딩
-- 좌측 씬 아웃라이너(455본 검색/선택) | 중앙 3D 뷰포트(6종 셰이딩: PBR, Endfield Cel-NPR, Silver Palace Hybrid, FEM 히트맵, Studio Clay, 밀도 적응형 와이어프레임) + 타임라인·파형·AI 작업 로그 | 우측 7개 인스펙터 탭.
+- 좌측 씬 아웃라이너(기본 4인 프리셋 · 로컬 아바타 자동 탐색 · 최근 목록 · 455본 검색/선택) & **3D 카탈로그 브라우저**(기본 빈 카탈로그 `catalog_sources.json`, 사용자 로컬 폴더 및 `unified_catalog.json` 연결은 `.gitignore` 대상 `catalog_sources.local.json`에 분리 저장, `.glb`/`.vrm`/`.fbx`/`.obj` 즉시 로드 및 `.blend` 백그라운드 Blender 자동 변환·캐시) | 중앙 3D 뷰포트(6종 셰이딩: PBR, Endfield Cel-NPR, Silver Palace Hybrid, FEM 히트맵, Studio Clay, 밀도 적응형 와이어프레임 + 파일 드래그 앤 드롭) + 타임라인·파형·AI 작업 로그 | 우측 7개 인스펙터 탭.
 - **조작 프리셋**: Unity 스타일(`RMB` 프리룩 + `WASD`/`QE` 비행, `Alt+LMB` 오빗, `MMB` 팬, 휠 줌) 및 Blender 스타일 전환 지원.
-- **물리 키 단축키 (한/영 IME 독립)**: `Ctrl+Z` 실행취소, `Ctrl+Shift+Z`/`Ctrl+Y` 다시실행, `Space` 재생/일시정지, `F` 포커스, `Q`/`W`/`E`/`R`/`T`/`Z` 인터랙티브 물리 도구 전환.
+- **물리 키 단축키 (한/영 IME 독립, `WASD`/`QE` 비충돌)**: `Ctrl+Z` 실행취소, `Ctrl+Shift+Z`/`Ctrl+Y` 다시실행, `Space` 재생/일시정지, `F` 포커스, 숫자키 `1`–`6` 인터랙티브 물리 도구 전환(`1` 선택, `2` 찌르기, `3` 피부압입, `4` 의상핀, `5` 헤어바람, `6` 본포즈).
 
 ### 3. Blender 5.3 Cycles 브리지 및 양방향 AI-Native MCP
 - **Blender 5.3 Cycles 브리지 (`cycles_bridge.rs`)**: 오른손 Y-up → Z-up 변환, 비유한값 사전 차단, 정적 Python 드라이버 + JSON 파라미터 분리, 샌드박스 경로 검증, RAII 임시 디렉터리 자동 정리, 취소 가능한 GUI 백그라운드 렌더.
@@ -75,15 +75,19 @@ cargo test --workspace --release --locked
 
 ---
 
-## 커스텀 에셋 배치 안내
+## 커스텀 에셋 및 로컬 카탈로그 연결 안내
 
-저작권 및 라이선스 준수를 위해 서드파티 바이너리 캐릭터·모션·무기 에셋(`Assets/`)은 본 MIT 공개 저장소에 포함하지 않습니다.  
-`Assets/` 폴더가 없어도 내장 절차적 폴백 마네킹으로 즉시 실행되며, 보유 중인 로컬 에셋을 아래 구조로 배치하면 자동으로 인식합니다.
+저작권 및 라이선스 준수를 위해 서드파티 바이너리 캐릭터·모션·무기 에셋(`Assets/`) 및 개인 카탈로그 경로(`catalog_sources.local.json`)는 본 MIT 공개 저장소에 포함하지 않습니다.  
+저장소는 빈 카탈로그(`catalog_sources.json`: `sources: []`)로 배포되며, `Assets/` 폴더가 없어도 내장 절차적 폴백 마네킹으로 즉시 실행됩니다.
+
+- **파일 열기 / 드래그 앤 드롭**: 상단 바 `파일 열기`, 좌측 아웃라이너 `+ 캐릭터 파일 불러오기`, 또는 앱 창에 `.fbx` / `.vrm` / `.glb` / `.gltf` / `.obj` / `.blend`(자동 변환) · 모션(`.bvh` / `.anim`) 파일을 직접 끌어다 놓아 즉시 불러올 수 있습니다.
+- **3D 카탈로그 탭**: 좌측 `3D 카탈로그` 탭에서 `+ 폴더 연결` 버튼으로 본인 PC의 로컬 3D 폴더(또는 `unified_catalog.json` 포함 카탈로그 루트)를 연결하면 `catalog_sources.local.json`(Git 미추적)에 저장되어 모델 검색·필터·1클릭 불러오기를 사용할 수 있습니다.
+- **로컬 `Assets/` 구조**:
 
 ```text
 Assets/
 ├── Alet/       # 기본 FBX 캐릭터 및 텍스처
-├── Avatars/    # VRM 1.0 / glTF 2.0 (.vrm, .glb) 아바타
+├── Avatars/    # VRM 1.0 / glTF 2.0 (.vrm, .glb) 아바타 및 로컬 프리셋
 ├── Clips/      # 외부 모션 클립 (.bvh, Unity .anim)
 └── Weapons/    # 무기 프롭 (.fbx) 및 Base/Normal/Mask PBR 텍스처
 ```

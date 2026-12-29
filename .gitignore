@@ -12,6 +12,7 @@
 /Sessions/
 /Logs/
 trusted_mcp_hosts.json
+catalog_sources.local.json
 .mcp_bridge_token
 
 # OS and editor artifacts

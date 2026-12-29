@@ -122,13 +122,13 @@
 
 ## 4. 렌더링·IDE UI·조작 및 단축키 (`forge-render`, `forge-studio/src/ui.rs`)
 
-- **5구역 도킹 레이아웃**: 좌측 씬 아웃라이너(4종 캐릭터 프리셋 `alet_default`, `cinder_vrm`, `beacon_vrm`, `byeolha_vrm` + 455본 검색/선택) | 중앙 3D 뷰포트(상단) + 타임라인·실시간 5부위 파형·AI 작업 로그(하단) | 우측 7개 인스펙터 탭(연조직, 헤어·의상, 체형 14ch, 모션·무기, VTuber 표정, 2m–2um 현미경, 확장·MCP).
+- **5구역 도킹 레이아웃**: 좌측 씬 아웃라이너(4종 기본 프리셋 `alet_default`, `endfield_laevat`, `silver_palace_alf`, `beacon_vrm` + 파일 열기·드래그 앤 드롭·로컬 아바타 폴더·최근 목록 + 455본 검색/선택) 및 `3D 카탈로그` 브라우저 탭(빈 템플릿 `catalog_sources.json`, 사용자 로컬 경로는 `.gitignore` 대상 `catalog_sources.local.json` 분리 저장, `.glb`/`.vrm`/`.fbx`/`.obj` 즉시 로드 및 `.blend` 백그라운드 Blender 자동 변환·캐시) | 중앙 3D 뷰포트(상단) + 타임라인·실시간 5부위 파형·AI 작업 로그(하단) | 우측 7개 인스펙터 탭(연조직, 헤어·의상, 체형 14ch, 모션·무기, VTuber 표정, 2m–2um 현미경, 확장·MCP).
 - **6종 셰이딩 모드**: `StandardPbr`, `EndfieldNpr`, `SilverPalace`, `FemHeatmap`(0–32 mm 및 >32 mm 색상 범례), `SolidClay`, `Wireframe`(삼각망+골격+노드+CoM+지지 다각형).
 - **4종 조명 프리셋**: `Studio3Point`, `RimDramatic`, `SoftDaylight`, `LabNeutral`.
 - **조작 및 단축키 (물리 키 기준, 한/영 IME 독립)**:
   - 카메라: `Unity` 프리셋(`RMB` 프리룩 + `WASD`/`QE` 비행, `Alt+LMB` 오빗, `MMB` 팬, 휠 줌) / `Blender` 프리셋 전환 지원.
   - `Ctrl+Z` 실행취소, `Ctrl+Shift+Z` / `Ctrl+Y` 다시실행, `Space` 재생/일시정지, `F` 피사체 포커스(광학 모드에서는 광학 뷰 리셋으로 격리).
-  - 도구 전환(광학 모드에서는 차단): `Q` 선택, `W` 연조직 찌르기(Poke), `E` 피부 압입(SkinDent), `R` 의상 핀 당기기(ClothPin), `T` 헤어 돌풍(HairWind), `Z` 본 포즈 편집(BonePose).
+  - 도구 전환(광학 모드에서는 차단, `WASD`/`QE` 비행 키와 완전 비충돌): `1` 선택, `2` 연조직 찌르기(Poke), `3` 피부 압입(SkinDent), `4` 의상 핀 당기기(ClothPin), `5` 헤어 돌풍(HairWind), `6` 본 포즈 편집(BonePose).
 
 ---
 
@@ -162,9 +162,9 @@
 
 ---
 
-## 6. 자동 검증 게이트 및 산출물 (`proof_report.json`, 49개 릴리스 테스트)
+## 6. 자동 검증 게이트 및 산출물 (`proof_report.json`, 52개 릴리스 테스트)
 
-- **단위 테스트 (49/49 통과, 경고 0건)**: `forge-assets` 5, `forge-core` 7, `forge-mcp` 6(직접 자식·손자 트리 및 조기 종료 부모 고아 손자 프로세스 취소·잔존 0건·I/O 스레드 회수 포함), `forge-physics` 23(10종 솔버 + 3D TetFEM 3건 + 60f 연속 프레임 지터 1건 + 실크+스타킹 동시 착용 `Jogging 270f(1.55x=5.27 mm)`·`60f(1.0x=3.40 mm)`·`IdleBreath 30f` 전신 131,316삼각형 0교차 및 Near/Mid LOD 스키닝·동시 착용·Mid 홀수 슬롯 기상·풀 재사용 회귀 1건 + 체형 변경(`Preset 2->0`) 및 외부 모션(`Fire_Pistol`/`Slide`) 풀 재사용·`Weak<ForgeActor>` ABA 차단·`DeepSquat`/`JumpLand` 12프레임 전수 0교차·비리깅 시계 초기화 1건 + 멀티 액터 코스메틱 LOD 6건), `forge-render` 3(실제 Vulkan GPU 하드웨어 광학 정밀도 + 16f 연속 프레임 렌더 플리커 + 빈 화면/정지/전역 밝기 진동/어두운 배경 및 밝은 이동 물체 내부 1% 단발성 섬광 반례 8종 기각), `forge-studio` 5(미사용 정점 압축·`ForgeColorAlpha` 양분기 `COLOR_0.a` 절단 경계 Blender 실렌더 검증 + 8액션 5구역 GUI E2E 포함).
+- **단위 테스트 (52/52 통과, 경고 0건)**: `forge-assets` 6(엔필 레바테인·실팰 알프 로컬 프리셋 포함), `forge-core` 7, `forge-mcp` 6(직접 자식·손자 트리 및 조기 종료 부모 고아 손자 프로세스 취소·잔존 0건·I/O 스레드 회수 포함), `forge-physics` 23(10종 솔버 + 3D TetFEM 3건 + 60f 연속 프레임 지터 1건 + 실크+스타킹 동시 착용 `Jogging 270f(1.55x=5.27 mm)`·`60f(1.0x=3.40 mm)`·`IdleBreath 30f` 전신 131,316삼각형 0교차 및 Near/Mid LOD 스키닝·동시 착용·Mid 홀수 슬롯 기상·풀 재사용 회귀 1건 + 체형 변경(`Preset 2->0`) 및 외부 모션(`Fire_Pistol`/`Slide`) 풀 재사용·`Weak<ForgeActor>` ABA 차단·`DeepSquat`/`JumpLand` 12프레임 전수 0교차·비리깅 시계 초기화 1건 + 멀티 액터 코스메틱 LOD 6건), `forge-render` 3(실제 Vulkan GPU 하드웨어 광학 정밀도 + 16f 연속 프레임 렌더 플리커 + 빈 화면/정지/전역 밝기 진동/어두운 배경 및 밝은 이동 물체 내부 1% 단발성 섬광 반례 8종 기각), `forge-studio` 7(미사용 정점 압축·`ForgeColorAlpha` 양분기 `COLOR_0.a` 절단 경계 Blender 실렌더 검증 + 8액션 5구역 GUI E2E 및 `[W]` 비충돌/`[2]` 도구 전환 검증 + 빈 카탈로그·매니페스트·폴더 스캔 2건 포함).
 - **증빙 보고서 완결성**: `Phase3Metrics`와 `Phase5Metrics`(TetFEM 결합 스킨 정점 수·최대 변위·최소 후면 여유·3G 충격파·지속 10G 압착 원시 지표, 60f 연속 지터, 16f GPU 플리커 전체 원시 지표 11항목 — 중앙값·최소 중심화 이동·전역 밝기 진동·단발성 반전 화소 비율·최소 명암폭·최소 활성 화소 비율·활성 움직임 쌍·최대 단일 프레임 점프·4프레임 스트로브, 8액션 5구역 GUI E2E 명암폭 `>= 64`)를 모두 영속해 `overall_pass` **84개 최상위 게이트**와 플리커 내부 판정식 전수를 `proof_report.json` 단독으로 독립 재계산 가능(단, 11·12번 증빙 샷은 각각 실크 단독/나일론 단독이며 동시 착용 0교차는 `forge-physics` 회귀 테스트에서 검증). `average_fps`(실측 `21.65 FPS`, `proof_report.json` 원시값 `21.645454`)의 `fps_scope`는 정점 업로드·GPU 드로우 제출만 포함(물리 연산·PNG 인코딩 제외)함을 명시.
 - **증빙 산출물 (`Captures/`)**:
   - Phase 1: `proof_01_layout_pbr.png` – `proof_08_side_squat_flatfoot.png` (8장)

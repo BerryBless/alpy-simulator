@@ -29,7 +29,7 @@ pub fn project_world_to_rect(vp: Mat4, rect: Rect, world: Vec3) -> Option<Pos2> 
 }
 
 /// Renders calibrated 2D/3D overlays directly on top of the live `wgpu` viewport:
-/// - Interactive 3D Axis Gizmo on selected bone (`[Z]` BonePose tool)
+/// - Interactive 3D Axis Gizmo on selected bone (`[6]` BonePose tool)
 /// - Calibrated 6-stop FEM Heatmap Colorbar Legend (`ShadingMode::FemHeatmap`)
 /// - Compact Pro Viewport HUD (FPS, Actor stats, Peak mm, Active Tool & Nav Preset)
 #[allow(clippy::too_many_arguments)]
@@ -204,12 +204,12 @@ pub fn draw_viewport_overlays(
         NavPreset::Blender => "Blender 조작 (MMB / Shift+MMB)",
     };
     let tool_str = match doc.viewport.active_tool {
-        ViewportTool::Select => "선택 [Q]",
-        ViewportTool::Poke => "찌르기 [W]",
-        ViewportTool::SkinDent => "피부압박 [E]",
-        ViewportTool::ClothPin => "의상핀 [R]",
-        ViewportTool::HairWind => "바람 [T]",
-        ViewportTool::BonePose => "본포즈 [Z]",
+        ViewportTool::Select => "선택 [1]",
+        ViewportTool::Poke => "찌르기 [2]",
+        ViewportTool::SkinDent => "피부압박 [3]",
+        ViewportTool::ClothPin => "의상핀 [4]",
+        ViewportTool::HairWind => "바람 [5]",
+        ViewportTool::BonePose => "본포즈 [6]",
     };
     let line1 = format!(
         "{}  |  뼈 {}  정점 {}  |  {:.0} FPS  |  실시간 {:.1}mm (피크 {:.1}mm)",

@@ -1,0 +1,1000 @@
+//! Local 3D Asset Catalog Browser & On-Demand Blender `.blend` -> `.glb` Cached Converter.
+//!
+//! Public MIT Repository Cleanliness Guarantee:
+//! - The tracked template `catalog_sources.json` ships completely empty (`sources: []`).
+//! - User-configured local catalog roots are stored ONLY in the gitignored
+//!   `catalog_sources.local.json` file (and converted `.blend` caches under `Sessions/CatalogCache/`).
+//! - Supports both rich unified index manifests (`_unified/unified_catalog.json` or
+//!   `unified_catalog.json`) and plain recursive folder scanning (`.glb`, `.gltf`, `.vrm`,
+//!   `.fbx`, `.obj`, `.blend`).
+
+use crate::cycles_bridge::find_blender_executable;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+pub const TRACKED_EMPTY_CATALOG_FILE: &str = "catalog_sources.json";
+pub const LOCAL_CATALOG_CONFIG_FILE: &str = "catalog_sources.local.json";
+const BLEND_CONVERT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_GENERIC_SCAN_FILES: usize = 2_000;
+const MAX_GENERIC_SCAN_DEPTH: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogSourceEntry {
+    pub label: String,
+    pub root_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CatalogConfig {
+    #[serde(default = "default_catalog_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub sources: Vec<CatalogSourceEntry>,
+}
+
+fn default_catalog_version() -> u32 {
+    1
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            sources: Vec::new(),
+        }
+    }
+}
+
+impl CatalogConfig {
+    /// Resolves the workspace directory containing `catalog_sources.local.json` / `catalog_sources.json`.
+    pub fn config_base_dir() -> PathBuf {
+        if let Ok(cwd) = std::env::current_dir() {
+            if cwd.join(LOCAL_CATALOG_CONFIG_FILE).is_file()
+                || cwd.join(TRACKED_EMPTY_CATALOG_FILE).is_file()
+            {
+                return cwd;
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            for anc in exe.ancestors().skip(1).take(4) {
+                if anc.join(LOCAL_CATALOG_CONFIG_FILE).is_file()
+                    || anc.join(TRACKED_EMPTY_CATALOG_FILE).is_file()
+                {
+                    return anc.to_path_buf();
+                }
+            }
+        }
+        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    }
+
+    pub fn local_config_path() -> PathBuf {
+        Self::config_base_dir().join(LOCAL_CATALOG_CONFIG_FILE)
+    }
+
+    /// Loads `catalog_sources.local.json` if present; otherwise falls back to `catalog_sources.json`
+    /// (which is empty in public GitHub clones).
+    pub fn load_default() -> Self {
+        let base = Self::config_base_dir();
+        let local_p = base.join(LOCAL_CATALOG_CONFIG_FILE);
+        if local_p.is_file()
+            && let Ok(cfg) = Self::load_from(&local_p)
+        {
+            return cfg;
+        }
+        let tracked_p = base.join(TRACKED_EMPTY_CATALOG_FILE);
+        if tracked_p.is_file()
+            && let Ok(cfg) = Self::load_from(&tracked_p)
+        {
+            return cfg;
+        }
+        Self::default()
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path).map_err(|e| format!("read catalog config: {e}"))?;
+        serde_json::from_str::<Self>(&raw).map_err(|e| format!("parse catalog config: {e}"))
+    }
+
+    /// Atomically persists user catalog sources to `path` (always `catalog_sources.local.json` in GUI).
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| format!("create config dir: {e}"))?;
+        let pretty =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize catalog config: {e}"))?;
+        let mut tmp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|e| format!("temp config file: {e}"))?;
+        tmp.write_all(pretty.as_bytes())
+            .map_err(|e| format!("write temp config: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("sync temp config: {e}"))?;
+        tmp.persist(path)
+            .map_err(|e| format!("persist catalog config: {}", e.error))?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFormat {
+    Glb,
+    Gltf,
+    Vrm,
+    Fbx,
+    Obj,
+    Blend,
+}
+
+impl ModelFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        match ext.as_str() {
+            "glb" => Some(Self::Glb),
+            "gltf" => Some(Self::Gltf),
+            "vrm" => Some(Self::Vrm),
+            "fbx" => Some(Self::Fbx),
+            "obj" => Some(Self::Obj),
+            "blend" => Some(Self::Blend),
+            _ => None,
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Glb => "GLB",
+            Self::Gltf => "GLTF",
+            Self::Vrm => "VRM",
+            Self::Fbx => "FBX",
+            Self::Obj => "OBJ",
+            Self::Blend => "BLEND",
+        }
+    }
+
+    /// Priority rank when an item has multiple 3D formats (lower = preferred direct native load).
+    fn priority_rank(self) -> u8 {
+        match self {
+            Self::Vrm => 0,
+            Self::Glb => 1,
+            Self::Gltf => 2,
+            Self::Fbx => 3,
+            Self::Obj => 4,
+            Self::Blend => 5,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogItem {
+    pub id: String,
+    pub name: String,
+    pub source_label: String,
+    pub category: String,
+    pub summary: String,
+    pub model_path: PathBuf,
+    pub format: ModelFormat,
+    pub thumb_path: Option<PathBuf>,
+    pub search_blob: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogIndex {
+    pub config: CatalogConfig,
+    pub items: Vec<CatalogItem>,
+    pub source_labels: Vec<String>,
+    pub last_status: String,
+}
+
+impl CatalogIndex {
+    pub fn load_from_config(config: CatalogConfig) -> Self {
+        let mut items = Vec::new();
+        let mut seen_paths: HashSet<String> = HashSet::new();
+        let mut connected_roots = 0usize;
+        let mut missing_roots = Vec::new();
+
+        for src in &config.sources {
+            let root = PathBuf::from(src.root_path.trim());
+            if !root.is_dir() {
+                missing_roots.push(src.root_path.clone());
+                continue;
+            }
+            connected_roots += 1;
+
+            let unified_a = root.join("_unified").join("unified_catalog.json");
+            let unified_b = root.join("unified_catalog.json");
+            let manifest_path = if unified_a.is_file() {
+                Some(unified_a)
+            } else if unified_b.is_file() {
+                Some(unified_b)
+            } else {
+                None
+            };
+
+            if let Some(mpath) = manifest_path {
+                parse_unified_manifest(&root, &mpath, &src.label, &mut seen_paths, &mut items);
+            } else {
+                scan_generic_folder(&root, &src.label, &mut seen_paths, &mut items);
+            }
+        }
+
+        items.sort_by(|a, b| {
+            a.source_label
+                .to_ascii_lowercase()
+                .cmp(&b.source_label.to_ascii_lowercase())
+                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        });
+
+        let mut label_set = BTreeSet::new();
+        for it in &items {
+            label_set.insert(it.source_label.clone());
+        }
+        let source_labels: Vec<String> = label_set.into_iter().collect();
+
+        let last_status = if config.sources.is_empty() {
+            "연결된 카탈로그 없음 (빈 카탈로그 — '+ 폴더 연결'로 로컬 3D 폴더 추가 가능)".to_string()
+        } else if !missing_roots.is_empty() {
+            format!(
+                "{}개 소스에서 {}개 3D 모델 로드 (미발견 경로 {}개)",
+                connected_roots,
+                items.len(),
+                missing_roots.len()
+            )
+        } else {
+            format!(
+                "{}개 카탈로그에서 {}개 3D 모델 인덱스 완료",
+                connected_roots,
+                items.len()
+            )
+        };
+
+        Self {
+            config,
+            items,
+            source_labels,
+            last_status,
+        }
+    }
+}
+
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn resolve_manifest_path(root: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("data:")
+    {
+        return None;
+    }
+    let cleaned = if let Some(rest) = trimmed.strip_prefix("file:///") {
+        percent_decode_utf8(rest)
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        percent_decode_utf8(rest)
+    } else {
+        trimmed.to_string()
+    };
+    let p = PathBuf::from(&cleaned);
+    let full = if p.is_absolute() { p } else { root.join(p) };
+    Some(full)
+}
+
+fn parse_unified_manifest(
+    root: &Path,
+    manifest_path: &Path,
+    fallback_label: &str,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CatalogItem>,
+) {
+    let Ok(raw) = std::fs::read_to_string(manifest_path) else {
+        return;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return;
+    };
+    let Some(arr) = val
+        .get("items")
+        .and_then(|v| v.as_array())
+        .or_else(|| val.as_array())
+    else {
+        return;
+    };
+
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+
+        // Gather all candidate 3D paths from files_3d, external_path, extra_links[].href, open_href
+        let mut raw_cands: Vec<&str> = Vec::new();
+        if let Some(files) = obj.get("files_3d").and_then(|v| v.as_array()) {
+            for f in files {
+                if let Some(s) = f.as_str() {
+                    raw_cands.push(s);
+                }
+            }
+        }
+        if let Some(s) = obj.get("external_path").and_then(|v| v.as_str()) {
+            raw_cands.push(s);
+        }
+        if let Some(links) = obj.get("extra_links").and_then(|v| v.as_array()) {
+            for lk in links {
+                if let Some(s) = lk.get("href").and_then(|v| v.as_str()) {
+                    raw_cands.push(s);
+                }
+            }
+        }
+        if let Some(s) = obj.get("open_href").and_then(|v| v.as_str()) {
+            raw_cands.push(s);
+        }
+
+        let mut best: Option<(PathBuf, ModelFormat)> = None;
+        for c in raw_cands {
+            let Some(full) = resolve_manifest_path(root, c) else {
+                continue;
+            };
+            let Some(fmt) = ModelFormat::from_path(&full) else {
+                continue;
+            };
+            if !full.is_file() {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, bf)| fmt.priority_rank() < bf.priority_rank())
+            {
+                best = Some((full, fmt));
+            }
+        }
+
+        let Some((model_path, format)) = best else {
+            continue;
+        };
+
+        let dedup_key = model_path.to_string_lossy().to_ascii_lowercase();
+        if !seen_paths.insert(dedup_key) {
+            continue;
+        }
+
+        let id = obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .unwrap_or_else(|| format!("cat_{idx}"));
+        let name = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                model_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Model")
+                    .to_string()
+            });
+        let source_label = obj
+            .get("source_label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_label)
+            .to_string();
+        let category = obj
+            .get("category")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let summary = obj
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        let thumb_path = obj
+            .get("img")
+            .and_then(|v| v.as_str())
+            .or_else(|| obj.get("img_face").and_then(|v| v.as_str()))
+            .and_then(|s| resolve_manifest_path(root, s))
+            .filter(|p| p.is_file());
+
+        let mut tags_joined = String::new();
+        if let Some(tags) = obj.get("tags").and_then(|v| v.as_array()) {
+            for t in tags {
+                if let Some(ts) = t.as_str() {
+                    tags_joined.push(' ');
+                    tags_joined.push_str(ts);
+                }
+            }
+        }
+        let search_blob = format!(
+            "{} {} {} {} {}",
+            name,
+            source_label,
+            category,
+            tags_joined,
+            model_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+        )
+        .to_ascii_lowercase();
+
+        out.push(CatalogItem {
+            id,
+            name,
+            source_label,
+            category,
+            summary,
+            model_path,
+            format,
+            thumb_path,
+            search_blob,
+        });
+    }
+}
+
+fn scan_generic_folder(
+    root: &Path,
+    label: &str,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CatalogItem>,
+) {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= MAX_GENERIC_SCAN_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if visited >= MAX_GENERIC_SCAN_FILES {
+                break;
+            }
+            let p = ent.path();
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if depth < MAX_GENERIC_SCAN_DEPTH {
+                    let dname = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    if !matches!(
+                        dname.as_str(),
+                        ".git" | "target" | "node_modules" | "_archive" | ".venv" | "__pycache__"
+                    ) {
+                        stack.push((p, depth + 1));
+                    }
+                }
+                continue;
+            }
+            let Some(format) = ModelFormat::from_path(&p) else {
+                continue;
+            };
+            let dedup_key = p.to_string_lossy().to_ascii_lowercase();
+            if !seen_paths.insert(dedup_key) {
+                continue;
+            }
+            visited += 1;
+
+            let name = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Model")
+                .to_string();
+            let category = p
+                .parent()
+                .and_then(|pp| pp.strip_prefix(root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "로컬 폴더".to_string());
+            let search_blob = format!(
+                "{} {} {} {}",
+                name,
+                label,
+                category,
+                p.file_name().and_then(|s| s.to_str()).unwrap_or("")
+            )
+            .to_ascii_lowercase();
+
+            out.push(CatalogItem {
+                id: format!("folder_{visited}"),
+                name,
+                source_label: label.to_string(),
+                category,
+                summary: p.to_string_lossy().to_string(),
+                model_path: p,
+                format,
+                thumb_path: None,
+                search_blob,
+            });
+        }
+    }
+}
+
+struct BlendChildGuard(Child);
+
+impl Drop for BlendChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Deterministic FNV-1a 64-bit cache key for a `.blend` file's path + size + mtime.
+fn blend_cache_key(blend_path: &Path) -> Result<String, String> {
+    let meta =
+        std::fs::metadata(blend_path).map_err(|e| format!("cannot stat blend file: {e}"))?;
+    let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let key_str = format!(
+        "{}|{}|{}",
+        blend_path.to_string_lossy().to_ascii_lowercase(),
+        size,
+        mtime
+    );
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key_str.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let stem: String = blend_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("blend")
+        .chars()
+        .take(36)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    Ok(format!("{stem}_{h:016x}.glb"))
+}
+
+const STATIC_BLEND_TO_GLB_DRIVER: &str = r#"
+import bpy, json, os, sys
+
+argv = sys.argv
+params_path = argv[argv.index("--") + 1]
+with open(params_path, "r", encoding="utf-8") as f:
+    params = json.load(f)
+
+out_glb = params["out_glb"]
+
+# Keep visible character meshes and their parent armatures; drop cameras, lights, hidden LODs/props
+keep = set()
+for o in bpy.data.objects:
+    if o.type in ("MESH", "ARMATURE") and o.visible_get() and not o.hide_render:
+        lname = o.name.lower()
+        if "hairshadow" in lname or "eyeshadow" in lname:
+            continue
+        keep.add(o)
+
+# Fallback if everything was hidden in viewport: keep all non-shadowProxy MESH/ARMATURE
+if not any(o.type == "MESH" for o in keep):
+    for o in bpy.data.objects:
+        if o.type in ("MESH", "ARMATURE") and "shadowproxy" not in o.name.lower():
+            keep.add(o)
+
+for o in list(keep):
+    p = o.parent
+    while p:
+        keep.add(p)
+        p = p.parent
+
+for o in list(bpy.data.objects):
+    if o not in keep:
+        bpy.data.objects.remove(o, do_unlink=True)
+
+# Strip SOLIDIFY outline modifiers & Outline_* material slots (studio NPR handles outlines live)
+for o in bpy.data.objects:
+    if o.type == "MESH":
+        for mod in list(o.modifiers):
+            if mod.type == "SOLIDIFY" or "outline" in mod.name.lower():
+                o.modifiers.remove(mod)
+        for idx in range(len(o.material_slots) - 1, -1, -1):
+            m = o.material_slots[idx].material
+            if m and m.name.lower().startswith("outline_"):
+                o.active_material_index = idx
+                bpy.context.view_layer.objects.active = o
+                bpy.ops.object.material_slot_remove()
+
+def find_images(mat):
+    imgs = []
+    if mat.use_nodes and mat.node_tree:
+        for n in mat.node_tree.nodes:
+            if n.type == "TEX_IMAGE" and n.image:
+                imgs.append(n.image)
+            elif n.type == "GROUP" and n.node_tree:
+                for gn in n.node_tree.nodes:
+                    if gn.type == "TEX_IMAGE" and gn.image:
+                        imgs.append(gn.image)
+    return imgs
+
+def pick_tex(imgs, suffixes):
+    for suf in suffixes:
+        for im in imgs:
+            n = im.name.lower()
+            stem = os.path.splitext(n)[0]
+            if stem.endswith(suf) or (suf in n):
+                return im
+    return None
+
+used_mats = set()
+for o in bpy.data.objects:
+    if o.type == "MESH":
+        for ms in o.material_slots:
+            if ms.material:
+                used_mats.add(ms.material)
+
+for mat in used_mats:
+    # If material already has a clean Principled BSDF connected to Material Output with Base Color linked, keep it!
+    already_pbr = False
+    if mat.use_nodes and mat.node_tree:
+        out_n = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if out_n and out_n.inputs["Surface"].is_linked:
+            src = out_n.inputs["Surface"].links[0].from_node
+            if src.type == "BSDF_PRINCIPLED" and src.inputs["Base Color"].is_linked:
+                already_pbr = True
+    if already_pbr:
+        continue
+
+    imgs = find_images(mat)
+    lname = mat.name.lower()
+    albedo_img = pick_tex(imgs, ["_d", "_albedo", "_basecolor", "_diff", "_bc", "_col"])
+    if albedo_img is None and imgs:
+        for im in imgs:
+            imn = im.name.lower()
+            if not any(k in imn for k in ("_n", "_sdf", "_ao", "_lut", "_mra", "_p.", "_e.", "_st", "_rd", "_rs", "_m.")):
+                albedo_img = im
+                break
+    normal_img = pick_tex(imgs, ["_n", "_normal", "_nrm"])
+
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+    nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+
+    if any(k in lname for k in ("skin", "face")):
+        bsdf.inputs["Roughness"].default_value = 0.48
+        bsdf.inputs["Metallic"].default_value = 0.0
+    elif "hair" in lname:
+        bsdf.inputs["Roughness"].default_value = 0.42
+        bsdf.inputs["Metallic"].default_value = 0.0
+    elif any(k in lname for k in ("iris", "pupil", "eye")):
+        bsdf.inputs["Roughness"].default_value = 0.16
+        bsdf.inputs["Metallic"].default_value = 0.0
+    else:
+        bsdf.inputs["Roughness"].default_value = 0.52
+        bsdf.inputs["Metallic"].default_value = 0.08
+
+    tex_albedo = None
+    if albedo_img is not None:
+        try:
+            albedo_img.colorspace_settings.name = "sRGB"
+        except Exception:
+            pass
+        tex_albedo = nt.nodes.new("ShaderNodeTexImage")
+        tex_albedo.image = albedo_img
+        nt.links.new(tex_albedo.outputs["Color"], bsdf.inputs["Base Color"])
+
+    if normal_img is not None:
+        try:
+            normal_img.colorspace_settings.name = "Non-Color"
+        except Exception:
+            pass
+        tex_n = nt.nodes.new("ShaderNodeTexImage")
+        tex_n.image = normal_img
+        nmap = nt.nodes.new("ShaderNodeNormalMap")
+        nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
+        nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+
+    if any(k in lname for k in ("cornea", "glass")):
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+        bsdf.inputs["Base Color"].default_value = (0.95, 0.98, 1.0, 1.0)
+        bsdf.inputs["Alpha"].default_value = 0.14
+        bsdf.inputs["Roughness"].default_value = 0.06
+        for l in list(bsdf.inputs["Base Color"].links):
+            nt.links.remove(l)
+    elif any(k in lname for k in ("lashshadow", "irisring")):
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+        if tex_albedo is not None:
+            nt.links.new(tex_albedo.outputs["Alpha"], bsdf.inputs["Alpha"])
+        else:
+            bsdf.inputs["Alpha"].default_value = 0.0
+    else:
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "DITHERED"
+        bsdf.inputs["Alpha"].default_value = 1.0
+
+os.makedirs(os.path.dirname(out_glb), exist_ok=True)
+bpy.ops.export_scene.gltf(
+    filepath=out_glb,
+    export_format="GLB",
+    export_yup=True,
+    export_skins=True,
+    export_all_influences=False,
+    export_morph=True,
+    export_normals=True,
+    export_tangents=True,
+    export_materials="EXPORT",
+    export_image_format="AUTO",
+    export_cameras=False,
+    export_lights=False,
+)
+"#;
+
+/// Returns an existing cached `.glb` for `blend_path` immediately if up-to-date, or `None` if conversion is needed.
+pub fn find_cached_blend_glb(blend_path: &Path) -> Option<PathBuf> {
+    let fname = blend_cache_key(blend_path).ok()?;
+    let cache_path = CatalogConfig::config_base_dir()
+        .join("Sessions")
+        .join("CatalogCache")
+        .join(fname);
+    if cache_path.is_file()
+        && std::fs::metadata(&cache_path)
+            .map(|m| m.len() > 256)
+            .unwrap_or(false)
+    {
+        Some(cache_path)
+    } else {
+        None
+    }
+}
+
+/// Converts a `.blend` file to a cached Y-up glTF 2.0 `.glb` under `Sessions/CatalogCache/` using
+/// a static Python driver + JSON parameter file (zero script interpolation) and RAII `BlendChildGuard`.
+pub fn convert_blend_to_cached_glb_cancellable(
+    blend_path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, String> {
+    if !blend_path.is_file() {
+        return Err(format!("blend file not found: {}", blend_path.display()));
+    }
+    if let Some(cached) = find_cached_blend_glb(blend_path) {
+        return Ok(cached);
+    }
+    let blender = find_blender_executable()
+        .ok_or_else(|| "Blender 5.x 실행 파일을 찾지 못해 .blend 변환을 수행할 수 없습니다.".to_string())?;
+
+    let cache_dir = CatalogConfig::config_base_dir()
+        .join("Sessions")
+        .join("CatalogCache");
+    std::fs::create_dir_all(&cache_dir).map_err(|e| format!("create CatalogCache dir: {e}"))?;
+    let fname = blend_cache_key(blend_path)?;
+    let final_glb = cache_dir.join(&fname);
+
+    let td = tempfile::tempdir().map_err(|e| format!("create temp dir for blend convert: {e}"))?;
+    let script_path = td.path().join("convert_blend_to_glb.py");
+    let params_path = td.path().join("params.json");
+    let tmp_glb = td.path().join(&fname);
+
+    std::fs::write(&script_path, STATIC_BLEND_TO_GLB_DRIVER)
+        .map_err(|e| format!("write converter script: {e}"))?;
+    let params_json = json!({
+        "out_glb": tmp_glb.to_string_lossy(),
+    });
+    std::fs::write(
+        &params_path,
+        serde_json::to_string_pretty(&params_json).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write converter params: {e}"))?;
+
+    let mut guard = BlendChildGuard(
+        Command::new(&blender)
+            .arg("-b")
+            .arg(blend_path)
+            .arg("--python-exit-code")
+            .arg("1")
+            .arg("--python")
+            .arg(&script_path)
+            .arg("--")
+            .arg(&params_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed to spawn Blender converter: {e}"))?,
+    );
+
+    let deadline = Instant::now() + BLEND_CONVERT_TIMEOUT;
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err("Blender .blend 변환이 취소되었습니다.".into());
+        }
+        match guard.0.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    let mut err_txt = String::new();
+                    if let Some(mut se) = guard.0.stderr.take() {
+                        use std::io::Read;
+                        let _ = se.read_to_string(&mut err_txt);
+                    }
+                    let tail: String = err_txt
+                        .lines()
+                        .rev()
+                        .take(5)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    return Err(format!("Blender 변환 실패({status}): {tail}"));
+                }
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err("Blender .blend 변환 시간 초과 (120초)".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("Blender 프로세스 대기 오류: {e}")),
+        }
+    }
+
+    if !tmp_glb.is_file() {
+        return Err("Blender 변환 완료 후 .glb 출력 파일이 생성되지 않았습니다.".into());
+    }
+    // Atomically move/copy into CatalogCache
+    let mut staged = tempfile::NamedTempFile::new_in(&cache_dir)
+        .map_err(|e| format!("stage cached glb: {e}"))?;
+    {
+        let mut src_f =
+            std::fs::File::open(&tmp_glb).map_err(|e| format!("open converted glb: {e}"))?;
+        std::io::copy(&mut src_f, &mut staged).map_err(|e| format!("copy converted glb: {e}"))?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(|e| format!("sync cached glb: {e}"))?;
+    }
+    staged
+        .persist(&final_glb)
+        .map_err(|e| format!("persist cached glb: {}", e.error))?;
+    Ok(final_glb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_catalog_default_and_config_roundtrip() {
+        let empty = CatalogIndex::load_from_config(CatalogConfig::default());
+        assert!(empty.items.is_empty());
+        assert!(empty.source_labels.is_empty());
+
+        let td = tempfile::tempdir().expect("tempdir");
+        let cfg_path = td.path().join("catalog_sources.local.json");
+        let cfg = CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "Sample".into(),
+                root_path: td.path().to_string_lossy().to_string(),
+            }],
+        };
+        cfg.save_atomic(&cfg_path).expect("save catalog config");
+        let loaded = CatalogConfig::load_from(&cfg_path).expect("load catalog config");
+        assert_eq!(loaded, cfg);
+    }
+
+    #[test]
+    fn parses_unified_manifest_and_generic_folder_with_utf8_file_urls() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        let sub = root.join("char_ko").join("여캐");
+        std::fs::create_dir_all(&sub).unwrap();
+        let glb_p = sub.join("hero.glb");
+        let blend_p = sub.join("hero.blend");
+        let thumb_p = root.join("thumb.png");
+        std::fs::write(&glb_p, b"glTF_dummy").unwrap();
+        std::fs::write(&blend_p, b"BLENDER_dummy").unwrap();
+        std::fs::write(&thumb_p, b"PNG_dummy").unwrap();
+
+        let unified_dir = root.join("_unified");
+        std::fs::create_dir_all(&unified_dir).unwrap();
+        let file_url = format!(
+            "file:///{}/char_ko/%EC%97%AC%EC%BA%90/hero.glb",
+            root.to_string_lossy().replace('\\', "/")
+        );
+        let manifest = json!({
+            "items": [
+                {
+                    "id": "hero_1",
+                    "name": "테스트 캐릭터",
+                    "source_label": "테스트 소스",
+                    "category": "캐릭터",
+                    "img": "thumb.png",
+                    "files_3d": [blend_p.to_string_lossy(), file_url],
+                    "tags": ["hero", "glb"]
+                }
+            ]
+        });
+        std::fs::write(
+            unified_dir.join("unified_catalog.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "ManifestRoot".into(),
+                root_path: root.to_string_lossy().to_string(),
+            }],
+        };
+        let index = CatalogIndex::load_from_config(cfg);
+        assert_eq!(index.items.len(), 1);
+        assert_eq!(index.items[0].format, ModelFormat::Glb, "must prefer direct GLB over BLEND");
+        assert_eq!(index.items[0].source_label, "테스트 소스");
+        assert!(index.items[0].thumb_path.is_some());
+
+        // Generic folder scan test (no unified_catalog.json)
+        let td2 = tempfile::tempdir().expect("tempdir2");
+        let f_obj = td2.path().join("prop.obj");
+        std::fs::write(&f_obj, b"v 0 0 0\n").unwrap();
+        let idx2 = CatalogIndex::load_from_config(CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "PlainDir".into(),
+                root_path: td2.path().to_string_lossy().to_string(),
+            }],
+        });
+        assert_eq!(idx2.items.len(), 1);
+        assert_eq!(idx2.items[0].format, ModelFormat::Obj);
+    }
+}

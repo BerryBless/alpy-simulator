@@ -55,20 +55,57 @@ impl BuiltinAssetPaths {
     pub fn alet_slots_json() -> PathBuf {
         Self::assets_root().join("Alet").join("slots.json")
     }
+    pub fn avatars_dir() -> PathBuf {
+        Self::assets_root().join("Avatars")
+    }
+    pub fn endfield_laevat_glb() -> PathBuf {
+        Self::avatars_dir().join("endfield_laevat.glb")
+    }
+    pub fn silver_palace_alf_glb() -> PathBuf {
+        Self::avatars_dir().join("silver_palace_alf.glb")
+    }
     pub fn cinder_vrm() -> PathBuf {
-        Self::assets_root().join("Avatars").join("laevat_cinder_v1.vrm")
+        Self::avatars_dir().join("laevat_cinder_v1.vrm")
     }
     pub fn beacon_vrm() -> PathBuf {
-        Self::assets_root().join("Avatars").join("BEACON_VRM1.vrm")
+        Self::avatars_dir().join("BEACON_VRM1.vrm")
     }
     pub fn byeolha_vrm() -> PathBuf {
-        Self::assets_root().join("Avatars").join("Byeolha_v1_VRM1.vrm")
+        Self::avatars_dir().join("Byeolha_v1_VRM1.vrm")
     }
     pub fn clips_dir() -> PathBuf {
         Self::assets_root().join("Clips")
     }
     pub fn weapons_dir() -> PathBuf {
         Self::assets_root().join("Weapons")
+    }
+
+    /// Lists all local 3D avatar files under `Assets/Avatars/` (`.vrm`, `.glb`, `.gltf`, `.fbx`, `.obj`)
+    /// so users can 1-click load additional characters simply by dropping files into `Assets/Avatars`.
+    pub fn list_local_avatars() -> Vec<(String, PathBuf)> {
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(Self::avatars_dir()) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ok_ext = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("vrm")
+                        || e.eq_ignore_ascii_case("glb")
+                        || e.eq_ignore_ascii_case("gltf")
+                        || e.eq_ignore_ascii_case("fbx")
+                        || e.eq_ignore_ascii_case("obj")
+                });
+                if ok_ext
+                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                {
+                    out.push((name.to_string(), p));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        out
     }
 
     pub fn list_builtin_clips() -> Vec<PathBuf> {
@@ -248,6 +285,12 @@ pub fn load_actor_by_id_or_path(actor_id: &str) -> Result<ForgeActor, AssetError
             let slots = BuiltinAssetPaths::alet_slots_json();
             load_fbx_actor(&fbx, Some(&tex), Some(&slots))
         }
+        "endfield_laevat" | "laevat" => {
+            load_gltf_or_vrm_actor(&BuiltinAssetPaths::endfield_laevat_glb())
+        }
+        "silver_palace_alf" | "alf" => {
+            load_gltf_or_vrm_actor(&BuiltinAssetPaths::silver_palace_alf_glb())
+        }
         "cinder_vrm" | "cinder" => load_gltf_or_vrm_actor(&BuiltinAssetPaths::cinder_vrm()),
         "beacon_vrm" | "beacon" => load_gltf_or_vrm_actor(&BuiltinAssetPaths::beacon_vrm()),
         "byeolha_vrm" | "byeolha" => load_gltf_or_vrm_actor(&BuiltinAssetPaths::byeolha_vrm()),
@@ -260,7 +303,23 @@ pub fn load_actor_by_id_or_path(actor_id: &str) -> Result<ForgeActor, AssetError
                 .unwrap_or("")
                 .to_ascii_lowercase();
             match ext.as_str() {
-                "fbx" => load_fbx_actor(&p, None, None),
+                "fbx" => {
+                    let parent = p.parent();
+                    let tex_dir = parent.and_then(|d| {
+                        let sub = d.join("textures");
+                        if sub.is_dir() {
+                            Some(sub)
+                        } else if d.is_dir() {
+                            Some(d.to_path_buf())
+                        } else {
+                            None
+                        }
+                    });
+                    let slots_json = parent
+                        .map(|d| d.join("slots.json"))
+                        .filter(|s| s.is_file());
+                    load_fbx_actor(&p, tex_dir.as_deref(), slots_json.as_deref())
+                }
                 "glb" | "gltf" | "vrm" => load_gltf_or_vrm_actor(&p),
                 "obj" => load_obj_actor(&p),
                 _ => Err(AssetError::UnsupportedFormat(other.to_string())),
@@ -529,6 +588,31 @@ mod tests {
         assert_eq!(total_beacon_binds, 360, "expected all 360 Beacon morph bindings");
         let byeolha = load_actor_by_id_or_path("byeolha_vrm").expect("load Byeolha VRM1");
         assert!(byeolha.vrm_meta.is_some());
+    }
+
+    #[test]
+    fn loads_endfield_laevat_and_silver_palace_alf_presets() {
+        for (id, min_verts, min_bones, min_tex) in [
+            ("endfield_laevat", 50_000usize, 100usize, 5usize),
+            ("silver_palace_alf", 50_000usize, 100usize, 5usize),
+        ] {
+            let actor = load_actor_by_id_or_path(id).unwrap_or_else(|e| panic!("load {id}: {e}"));
+            let v = actor.total_vertex_count();
+            let b = actor.skeleton.unique_skinned_count();
+            let t = actor
+                .materials
+                .iter()
+                .filter(|m| m.albedo_tex.is_some())
+                .count();
+            let h = actor.bounds_max.y - actor.bounds_min.y;
+            assert!(v >= min_verts, "{id} verts {v} < {min_verts}");
+            assert!(b >= min_bones, "{id} bones {b} < {min_bones}");
+            assert!(t >= min_tex, "{id} albedo textures {t} < {min_tex}");
+            assert!(
+                (1.2..=2.2).contains(&h),
+                "{id} upright height {h:.3}m out of expected humanoid range"
+            );
+        }
     }
 
     #[test]

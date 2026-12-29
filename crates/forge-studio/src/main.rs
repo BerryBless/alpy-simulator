@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod catalog;
 mod cycles_bridge;
 mod font;
 mod gizmo;

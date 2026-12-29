@@ -28,11 +28,11 @@ impl SurfaceRole {
             || lower.contains("mouth")
         {
             Self::Detail
-        } else if lower.contains("eye") || lower.contains("iris") {
+        } else if lower.contains("eye") || lower.contains("iris") || lower.contains("pupil") {
             Self::Iris
         } else if lower.contains("hair") {
             Self::Hair
-        } else if lower.contains("body")
+        } else if (lower.contains("body") && !lower.contains("alfdefault"))
             || lower.contains("head")
             || lower.contains("skin")
             || lower.contains("face")
