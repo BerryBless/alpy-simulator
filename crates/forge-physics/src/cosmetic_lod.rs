@@ -11,17 +11,18 @@ use std::time::Instant;
 /// spanning single-hero studio -> nearby 10-20 characters -> MO (8-32) -> MMO (100-500+).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum CosmeticLodTier {
-    /// Tier 0: Player hero. Full 240Hz SoftTissue + 120Hz Hair/VRM + LBS Skinning
-    /// + 120Hz Silk XPBD + 121k-tri Skin Projection + 180Hz Nylon/SkinDent.
+    /// Tier 0: Player hero. Full 240Hz SoftTissue + TetFEM + 120Hz Hair/VRM + LBS Skinning
+    /// + 120Hz Silk XPBD + 180Hz Nylon/SkinDent + unified 131k-tri Skin Projection + biomech sole scans.
     Hero = 0,
-    /// Tier 1: Nearby characters (default up to 10 within 0-18m).
-    /// Full 240Hz SoftTissue + 120Hz Hair/VRM + 120Hz Silk XPBD with anatomical capsule
-    /// collision every frame (and optional staggered triangle skin projection every N frames).
-    /// Skips 180Hz Nylon/SkinDent and biomech sole scans.
+    /// Tier 1: Nearby characters (default up to 10; hysteresis enter `<= 16.5 m`, exit `> 19.5 m`).
+    /// Full 240Hz SoftTissue + TetFEM + 120Hz Hair/VRM + live LBS+TetFEM vertex skinning every frame
+    /// + active Silk XPBD and Nylon/SkinDent stepping with unified 131k-tri skin projection every
+    /// `near_skin_project_interval` frames (default `1`, Principle 3 compliant); skips biomech sole scans.
     Near = 1,
-    /// Tier 2: Mid-range characters (default up to 10 within 18-35m).
-    /// Staggered 30Hz half-rate Motion + SoftTissue + Hair/VRM SpringBone.
-    /// Skips Silk XPBD, NylonSnag, and CPU vertex skinning (GPU bone palette remains updated).
+    /// Tier 2: Mid-range characters (default up to 10; hysteresis enter `<= 33.0 m`, exit `> 37.0 m`).
+    /// Staggered 30Hz half-rate Motion + SoftTissue/TetFEM + Hair/VRM SpringBone + live LBS+TetFEM
+    /// vertex skinning + active Silk XPBD and Nylon/SkinDent stepping and unified 131k-tri skin projection
+    /// on active frames (and immediately on wake/teleport resync); skips biomech sole scans.
     Mid = 2,
     /// Tier 3: Far, out-of-frustum, or beyond-budget characters.
     /// Zero cosmetic physics stepping AND zero resident `SimulationEngine` allocation
@@ -62,9 +63,9 @@ pub struct CosmeticLodConfig {
     pub budget_overload_frames: u32,
     /// EMA smoothing factor (0..1) for measured cosmetic physics step time.
     pub ema_alpha: f64,
-    /// Stagger interval (in frames) for 121k-tri skin projection on Tier 1 (Near) actors.
-    /// `0` (default) uses fast anatomical TaperedCapsule XPBD collision only (recommended for 60 FPS MO/MMO).
-    /// `N >= 1` additionally runs full CPU skinning + triangle projection every `N` frames.
+    /// Stagger interval (in frames) for full 131k-tri skin projection on Tier 1 (Near) actors.
+    /// `1` (default, Principle 3 compliant) projects every active frame for 0-intersection accuracy.
+    /// `0` disables triangle projection (explicit opt-out only).
     pub near_skin_project_interval: u64,
     /// Maximum recycled `SimulationEngine` instances kept warm per archetype in the pool.
     pub max_pooled_engines_per_archetype: usize,
@@ -87,7 +88,7 @@ impl Default for CosmeticLodConfig {
             budget_cooldown_frames: 15,
             budget_overload_frames: 3,
             ema_alpha: 0.25,
-            near_skin_project_interval: 0,
+            near_skin_project_interval: 1,
             max_pooled_engines_per_archetype: 4,
         }
     }
@@ -180,6 +181,15 @@ pub struct CrowdActorSlot {
     pending_wake_resync: bool,
 }
 
+/// High 2: Archetype pool bucket guarded by a `Weak<ForgeActor>` reference.
+/// Holding `Weak<ForgeActor>` guarantees Rust's allocator CANNOT free or reuse the `ArcInner`
+/// heap address while this bucket exists (eliminating ABA pointer-reuse across different models!),
+/// and lets `prune_dead_pools()` drop stale engines as soon as the last strong `Arc` disappears.
+struct PooledArchetypeBucket {
+    owner: std::sync::Weak<ForgeActor>,
+    engines: Vec<SimulationEngine>,
+}
+
 /// Multi-character cosmetic physics runtime with:
 /// - 4-tier LOD (`Hero / Near / Mid / Culled`) + distance hysteresis + frustum & Donnybrook combat-focus priority,
 /// - Lazy engine materialization + archetype solver pooling (keeps 120-500+ MMO actors bounded to <=21 resident engines!),
@@ -191,7 +201,7 @@ pub struct CosmeticCrowdWorld {
     pub frame_index: u64,
     pub actors: Vec<CrowdActorSlot>,
     id_to_index: HashMap<u64, usize>,
-    engine_pool: HashMap<usize, Vec<SimulationEngine>>,
+    engine_pool: HashMap<usize, PooledArchetypeBucket>,
     effective_max_near: usize,
     effective_max_mid: usize,
     cooldown_remaining: u32,
@@ -265,10 +275,14 @@ impl CosmeticCrowdWorld {
         };
 
         if let Some(&idx) = self.id_to_index.get(&actor_id) {
-            let old = std::mem::replace(&mut self.actors[idx], slot);
-            if let Some(old_eng) = old.engine {
-                self.release_engine(old.archetype_key, old_eng);
+            let mut old = std::mem::replace(&mut self.actors[idx], slot);
+            if let Some(old_eng) = old.engine.take()
+                && Arc::strong_count(&old.template) > 1
+            {
+                self.release_engine(old.archetype_key, &old.template, old_eng);
             }
+            drop(old);
+            self.prune_dead_pools();
             idx
         } else {
             let idx = self.actors.len();
@@ -290,15 +304,20 @@ impl CosmeticCrowdWorld {
         self.spawn_actor_shared(actor_id, Arc::new(actor), doc, initial_pose)
     }
 
-    /// Removes an actor by `actor_id`, recycling its `SimulationEngine` into the archetype pool.
+    /// Removes an actor by `actor_id`, recycling its `SimulationEngine` into the archetype pool
+    /// ONLY if another live strong reference to the same `Arc<ForgeActor>` archetype still exists.
     pub fn remove_actor(&mut self, actor_id: u64) -> bool {
         let Some(idx) = self.id_to_index.remove(&actor_id) else {
             return false;
         };
-        let removed = self.actors.swap_remove(idx);
-        if let Some(eng) = removed.engine {
-            self.release_engine(removed.archetype_key, eng);
+        let mut removed = self.actors.swap_remove(idx);
+        if let Some(eng) = removed.engine.take()
+            && Arc::strong_count(&removed.template) > 1
+        {
+            self.release_engine(removed.archetype_key, &removed.template, eng);
         }
+        drop(removed);
+        self.prune_dead_pools();
         if let Some(swapped) = self.actors.get(idx) {
             self.id_to_index.insert(swapped.actor_id, idx);
         }
@@ -327,7 +346,24 @@ impl CosmeticCrowdWorld {
     }
 
     pub fn pooled_engine_count(&self) -> usize {
-        self.engine_pool.values().map(Vec::len).sum()
+        self.engine_pool
+            .values()
+            .filter(|b| b.owner.strong_count() > 0)
+            .map(|b| b.engines.len())
+            .sum()
+    }
+
+    pub fn pool_reuse_count(&self) -> u64 {
+        self.pool_reuse_count
+    }
+
+    pub fn frame_index(&self) -> u64 {
+        self.frame_index
+    }
+
+    fn prune_dead_pools(&mut self) {
+        self.engine_pool
+            .retain(|_, bucket| bucket.owner.strong_count() > 0 && !bucket.engines.is_empty());
     }
 
     fn acquire_engine(
@@ -336,23 +372,59 @@ impl CosmeticCrowdWorld {
         template: &Arc<ForgeActor>,
         doc: &ForgeDocument,
     ) -> SimulationEngine {
-        if let Some(pool) = self.engine_pool.get_mut(&archetype_key)
-            && let Some(eng) = pool.pop()
-        {
-            self.pool_reuse_count = self.pool_reuse_count.saturating_add(1);
-            return eng;
+        self.prune_dead_pools();
+        let mut drop_stale_bucket = false;
+        if let Some(bucket) = self.engine_pool.get_mut(&archetype_key) {
+            let same_archetype = bucket
+                .owner
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, template));
+            if same_archetype {
+                if let Some(mut eng) = bucket.engines.pop() {
+                    self.pool_reuse_count = self.pool_reuse_count.saturating_add(1);
+                    eng.reset_for_pool_reuse(doc);
+                    return eng;
+                }
+            } else {
+                drop_stale_bucket = true;
+            }
+        }
+        if drop_stale_bucket {
+            self.engine_pool.remove(&archetype_key);
         }
         SimulationEngine::new((**template).clone(), doc)
     }
 
-    fn release_engine(&mut self, archetype_key: usize, engine: SimulationEngine) {
+    fn release_engine(
+        &mut self,
+        archetype_key: usize,
+        template: &Arc<ForgeActor>,
+        mut engine: SimulationEngine,
+    ) {
+        // H2-02: Immediately clear any previous actor's external motion clip before pooling.
+        engine.set_external_motion(None);
+        self.prune_dead_pools();
         let max_keep = self.config.max_pooled_engines_per_archetype;
         if max_keep == 0 {
             return;
         }
-        let pool = self.engine_pool.entry(archetype_key).or_default();
-        if pool.len() < max_keep {
-            pool.push(engine);
+        let bucket = self
+            .engine_pool
+            .entry(archetype_key)
+            .or_insert_with(|| PooledArchetypeBucket {
+                owner: Arc::downgrade(template),
+                engines: Vec::new(),
+            });
+        if !bucket
+            .owner
+            .upgrade()
+            .is_some_and(|live| Arc::ptr_eq(&live, template))
+        {
+            bucket.owner = Arc::downgrade(template);
+            bucket.engines.clear();
+        }
+        if bucket.engines.len() < max_keep {
+            bucket.engines.push(engine);
         }
     }
 
@@ -473,7 +545,7 @@ impl CosmeticCrowdWorld {
 
         // Phase 1: Demote to Culled FIRST so recycled engines return to the pool immediately
         // and can be reused zero-allocation by newly promoted actors in Phase 2!
-        let mut released: Vec<(usize, SimulationEngine)> = Vec::new();
+        let mut released: Vec<(usize, Arc<ForgeActor>, SimulationEngine)> = Vec::new();
         for (idx, &new_tier) in desired.iter().enumerate() {
             let slot = &mut self.actors[idx];
             if new_tier == CosmeticLodTier::Culled {
@@ -482,12 +554,12 @@ impl CosmeticCrowdWorld {
                     slot.tier = CosmeticLodTier::Culled;
                 }
                 if let Some(eng) = slot.engine.take() {
-                    released.push((slot.archetype_key, eng));
+                    released.push((slot.archetype_key, Arc::clone(&slot.template), eng));
                 }
             }
         }
-        for (key, eng) in released {
-            self.release_engine(key, eng);
+        for (key, tmpl, eng) in released {
+            self.release_engine(key, &tmpl, eng);
         }
 
         // Phase 2: Promote active actors and lazily materialize / reuse pooled engines.
@@ -569,6 +641,7 @@ impl CosmeticCrowdWorld {
                     .soft_tissue
                     .telemetry
                     .nan_count
+                    .saturating_add(engine.tet_fem.telemetry.nan_count)
                     .saturating_add(engine.phase2_nan_count());
                 (tp_cnt, wake_cnt, slot_nans)
             })
@@ -945,7 +1018,7 @@ mod tests {
 
         world.update_camera_and_poses([0.0, 0.0, 0.0], &poses);
         for _ in 0..10 {
-            let t = world.step(1.0 / 60.0);
+            let t = world.step_with_budget_sample(1.0 / 60.0, 2.0);
             assert_eq!(t.total_actors, 120);
             assert_eq!(t.hero_count, 1);
             assert_eq!(t.near_count, 10);

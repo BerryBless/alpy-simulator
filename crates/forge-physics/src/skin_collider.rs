@@ -34,6 +34,8 @@ pub struct BodySkinMeshCollider {
     pub tris: Vec<SkinTri>,
     cell_size: f32,
     grid: HashMap<(i32, i32, i32), Vec<u32>>,
+    grid_min: [i32; 3],
+    grid_max: [i32; 3],
 }
 
 impl BodySkinMeshCollider {
@@ -50,6 +52,8 @@ impl BodySkinMeshCollider {
         let inv_cell = 1.0 / cell_size;
         let mut tris = Vec::new();
         let mut grid: HashMap<(i32, i32, i32), Vec<u32>> = HashMap::new();
+        let mut grid_min = [i32::MAX; 3];
+        let mut grid_max = [i32::MIN; 3];
 
         let apply_gpu_deform = |mut wp: Vec3, on_dent_leg: bool| -> Vec3 {
             if on_dent_leg && deform.dent_depth_m > 5e-5 && deform.dent_radius_m > 0.001 {
@@ -161,6 +165,12 @@ impl BodySkinMeshCollider {
                 let cx1 = (bb_max.x * inv_cell).floor() as i32;
                 let cy1 = (bb_max.y * inv_cell).floor() as i32;
                 let cz1 = (bb_max.z * inv_cell).floor() as i32;
+                grid_min[0] = grid_min[0].min(cx0);
+                grid_min[1] = grid_min[1].min(cy0);
+                grid_min[2] = grid_min[2].min(cz0);
+                grid_max[0] = grid_max[0].max(cx1);
+                grid_max[1] = grid_max[1].max(cy1);
+                grid_max[2] = grid_max[2].max(cz1);
                 for cx in cx0..=cx1 {
                     for cy in cy0..=cy1 {
                         for cz in cz0..=cz1 {
@@ -175,7 +185,31 @@ impl BodySkinMeshCollider {
             tris,
             cell_size,
             grid,
+            grid_min,
+            grid_max,
         }
+    }
+
+    #[inline]
+    fn clamped_cell_bounds(&self, tmin: Vec3, tmax: Vec3) -> Option<([i32; 3], [i32; 3])> {
+        if self.tris.is_empty() || !tmin.is_finite() || !tmax.is_finite() {
+            return None;
+        }
+        let inv_cell = 1.0 / self.cell_size;
+        let lo = [
+            ((tmin.x * inv_cell).floor() as i32).max(self.grid_min[0]),
+            ((tmin.y * inv_cell).floor() as i32).max(self.grid_min[1]),
+            ((tmin.z * inv_cell).floor() as i32).max(self.grid_min[2]),
+        ];
+        let hi = [
+            ((tmax.x * inv_cell).floor() as i32).min(self.grid_max[0]),
+            ((tmax.y * inv_cell).floor() as i32).min(self.grid_max[1]),
+            ((tmax.z * inv_cell).floor() as i32).min(self.grid_max[2]),
+        ];
+        if lo[0] > hi[0] || lo[1] > hi[1] || lo[2] > hi[2] {
+            return None;
+        }
+        Some((lo, hi))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -324,7 +358,6 @@ impl BodySkinMeshCollider {
         if self.tris.is_empty() || positions.is_empty() {
             return 0;
         }
-        let inv_cell = 1.0 / self.cell_size;
         let mut last_hits = 0usize;
 
         for pass in 0..max_passes.max(1) {
@@ -359,12 +392,9 @@ impl BodySkinMeshCollider {
                 let tmin = p0.min(p1).min(p2) - Vec3::splat(0.0015);
                 let tmax = p0.max(p1).max(p2) + Vec3::splat(0.0015);
 
-                let cx0 = (tmin.x * inv_cell).floor() as i32;
-                let cy0 = (tmin.y * inv_cell).floor() as i32;
-                let cz0 = (tmin.z * inv_cell).floor() as i32;
-                let cx1 = (tmax.x * inv_cell).floor() as i32;
-                let cy1 = (tmax.y * inv_cell).floor() as i32;
-                let cz1 = (tmax.z * inv_cell).floor() as i32;
+                let Some(([cx0, cy0, cz0], [cx1, cy1, cz1])) = self.clamped_cell_bounds(tmin, tmax) else {
+                    continue;
+                };
 
                 let mut hit_this_tri = false;
                 let mut best_push = Vec3::ZERO;
@@ -446,7 +476,6 @@ impl BodySkinMeshCollider {
         if self.tris.is_empty() || positions.is_empty() {
             return 0;
         }
-        let inv_cell = 1.0 / self.cell_size;
         let step = lift_step.max(0.0005);
         let mut last_hits = 0usize;
 
@@ -469,15 +498,13 @@ impl BodySkinMeshCollider {
                 let tmin = p0.min(p1).min(p2) - Vec3::splat(0.001);
                 let tmax = p0.max(p1).max(p2) + Vec3::splat(0.001);
 
-                let cx0 = (tmin.x * inv_cell).floor() as i32;
-                let cy0 = (tmin.y * inv_cell).floor() as i32;
-                let cz0 = (tmin.z * inv_cell).floor() as i32;
-                let cx1 = (tmax.x * inv_cell).floor() as i32;
-                let cy1 = (tmax.y * inv_cell).floor() as i32;
-                let cz1 = (tmax.z * inv_cell).floor() as i32;
+                let Some(([cx0, cy0, cz0], [cx1, cy1, cz1])) = self.clamped_cell_bounds(tmin, tmax) else {
+                    continue;
+                };
 
                 let mut hit_this_tri = false;
                 let mut tri_esc = Vec3::ZERO;
+                let mut fallback_dir = Vec3::ZERO;
 
                 for cx in cx0..=cx1 {
                     for cy in cy0..=cy1 {
@@ -498,14 +525,12 @@ impl BodySkinMeshCollider {
                                 }
                                 if triangles_intersect_3d(p0, p1, p2, st.a, st.b, st.c) {
                                     hit_this_tri = true;
+                                    // H2-01: ALWAYS escape outward along the skin triangle's outward
+                                    // normal `st.n_out`; track fallback outward vector if opposing
+                                    // thigh/calf normals ever cancel inside a tight knee crease.
+                                    tri_esc += st.n_out;
                                     let skin_c = (st.a + st.b + st.c) * (1.0 / 3.0);
-                                    let away = cloth_c - skin_c;
-                                    let dir = if away.dot(st.n_out) >= 0.0 {
-                                        st.n_out
-                                    } else {
-                                        away.try_normalize().unwrap_or(st.n_out)
-                                    };
-                                    tri_esc += dir;
+                                    fallback_dir += (cloth_c - skin_c).try_normalize().unwrap_or(st.n_out);
                                 }
                             }
                         }
@@ -514,7 +539,10 @@ impl BodySkinMeshCollider {
 
                 if hit_this_tri {
                     hits += 1;
-                    let d = tri_esc.try_normalize().unwrap_or(Vec3::Z);
+                    let d = tri_esc
+                        .try_normalize()
+                        .or_else(|| fallback_dir.try_normalize())
+                        .unwrap_or(Vec3::Z);
                     for &idx in &[i0, i1, i2] {
                         push_dir[idx] += d;
                         push_cnt[idx] += 1;
@@ -541,12 +569,209 @@ impl BodySkinMeshCollider {
         }
     }
 
+    /// High 3 + Principle 3: Fast, bounded escalating clearance solver that drives ANY remaining
+    /// garment-skin triangle intersections to exact `0` — even when a newly initialized or
+    /// teleported skirt/garter starts deeply embedded inside sharply flexed thighs/knees
+    /// (`DeepSquat` frame 133, `JumpLand` frame 68, etc.).
+    pub fn resolve_remaining_intersections_strict(
+        &self,
+        positions: &mut [Vec3],
+        indices: &[u32],
+        fallback_center: Vec3,
+        max_rounds: usize,
+    ) -> usize {
+        if self.tris.is_empty() || positions.is_empty() {
+            return 0;
+        }
+        let n = positions.len();
+        let mut adj: Option<Vec<Vec<usize>>> = None;
+
+        for round in 0..max_rounds.max(1) {
+            let mut hits = 0usize;
+            let mut hit_nrm = vec![Vec3::ZERO; n];
+            let mut hit_cnt = vec![0u32; n];
+
+            for tri in indices.chunks_exact(3) {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if i0 >= n || i1 >= n || i2 >= n {
+                    continue;
+                }
+                let p0 = positions[i0];
+                let p1 = positions[i1];
+                let p2 = positions[i2];
+                let tmin = p0.min(p1).min(p2);
+                let tmax = p0.max(p1).max(p2);
+
+                let Some(([cx0, cy0, cz0], [cx1, cy1, cz1])) = self.clamped_cell_bounds(tmin, tmax) else {
+                    continue;
+                };
+
+                let mut tri_hit = false;
+                let mut tri_esc = Vec3::ZERO;
+                let mut tri_fallback = Vec3::ZERO;
+                let cloth_c = (p0 + p1 + p2) * (1.0 / 3.0);
+                for cx in cx0..=cx1 {
+                    for cy in cy0..=cy1 {
+                        for cz in cz0..=cz1 {
+                            let Some(bucket) = self.grid.get(&(cx, cy, cz)) else {
+                                continue;
+                            };
+                            for &sti in bucket {
+                                let st = &self.tris[sti as usize];
+                                if st.bb_max.x < tmin.x
+                                    || st.bb_min.x > tmax.x
+                                    || st.bb_max.y < tmin.y
+                                    || st.bb_min.y > tmax.y
+                                    || st.bb_max.z < tmin.z
+                                    || st.bb_min.z > tmax.z
+                                {
+                                    continue;
+                                }
+                                if triangles_intersect_3d(p0, p1, p2, st.a, st.b, st.c) {
+                                    tri_hit = true;
+                                    tri_esc += st.n_out;
+                                    let skin_c = (st.a + st.b + st.c) * (1.0 / 3.0);
+                                    tri_fallback +=
+                                        (cloth_c - skin_c).try_normalize().unwrap_or(st.n_out);
+                                }
+                            }
+                        }
+                    }
+                }
+                if tri_hit {
+                    hits += 1;
+                    let mut tri_rad = cloth_c - fallback_center;
+                    tri_rad.y = 0.0;
+                    let tri_rad = tri_rad.try_normalize().unwrap_or(Vec3::Z);
+                    let esc_n = tri_esc
+                        .try_normalize()
+                        .or_else(|| tri_fallback.try_normalize())
+                        .unwrap_or(tri_rad);
+                    // High 3: Use ONE shared coherent escape direction for all 3 vertices of a
+                    // colliding triangle so two endpoints NEVER get pushed to opposite sides of a limb!
+                    let d = if round >= 30 {
+                        (tri_rad * 0.70 + esc_n * 0.30)
+                            .try_normalize()
+                            .unwrap_or(tri_rad)
+                    } else if round >= 16 {
+                        (esc_n * 0.55 + tri_rad * 0.45)
+                            .try_normalize()
+                            .unwrap_or(tri_rad)
+                    } else {
+                        esc_n
+                    };
+                    for &idx in &[i0, i1, i2] {
+                        hit_nrm[idx] += d;
+                        hit_cnt[idx] += 1;
+                    }
+                    // Unwrap any limb-garroting stretched colliding edge (> 7 cm) by pulling its
+                    // more-inward vertex toward the outer vertex so the edge slides cleanly around the limb!
+                    if round >= 14 {
+                        for &(ua, ub) in &[(i0, i1), (i1, i2), (i2, i0)] {
+                            let pa = positions[ua];
+                            let pb = positions[ub];
+                            let edge_len = pa.distance(pb);
+                            if edge_len > 0.07 {
+                                let da2 = (pa - fallback_center).length_squared();
+                                let db2 = (pb - fallback_center).length_squared();
+                                if da2 < db2 {
+                                    hit_nrm[ua] += (pb - pa).normalize_or_zero() * 2.5;
+                                    hit_cnt[ua] += 1;
+                                } else {
+                                    hit_nrm[ub] += (pa - pb).normalize_or_zero() * 2.5;
+                                    hit_cnt[ub] += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if hits == 0 {
+                return 0;
+            }
+
+            let lift = 0.0022 + (round as f32).min(24.0) * 0.0005;
+            let mut disp = vec![Vec3::ZERO; n];
+            for i in 0..n {
+                if hit_cnt[i] == 0 {
+                    continue;
+                }
+                let mut fallback_rad = positions[i] - fallback_center;
+                fallback_rad.y = 0.0;
+                let dir = hit_nrm[i]
+                    .try_normalize()
+                    .or_else(|| fallback_rad.try_normalize())
+                    .unwrap_or(Vec3::Z);
+                disp[i] = dir * lift;
+            }
+
+            // High 3: If local normal push cannot unwrap a limb-bridging secant edge after 14 rounds,
+            // smoothly propagate the outward lift to 1-ring / 2-ring / 3-ring mesh neighbors so the
+            // cloth sheet lifts coherently over sharply flexed knees/forearms instead of snagging!
+            if round >= 14 {
+                let adj_ref = adj.get_or_insert_with(|| {
+                    let mut a = vec![Vec::new(); n];
+                    for tri in indices.chunks_exact(3) {
+                        let [i0, i1, i2] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if i0 < n && i1 < n && i2 < n {
+                            a[i0].push(i1);
+                            a[i0].push(i2);
+                            a[i1].push(i0);
+                            a[i1].push(i2);
+                            a[i2].push(i0);
+                            a[i2].push(i1);
+                        }
+                    }
+                    for list in &mut a {
+                        list.sort_unstable();
+                        list.dedup();
+                    }
+                    a
+                });
+                let ring_passes = if round >= 64 {
+                    3
+                } else if round >= 36 {
+                    2
+                } else {
+                    1
+                };
+                for _ in 0..ring_passes {
+                    let prev_disp = disp.clone();
+                    for i in 0..n {
+                        if prev_disp[i].length_squared() > 0.0 {
+                            continue;
+                        }
+                        let mut sum = Vec3::ZERO;
+                        let mut cnt = 0u32;
+                        for &nb in &adj_ref[i] {
+                            if prev_disp[nb].length_squared() > 0.0 {
+                                sum += prev_disp[nb];
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            disp[i] = (sum / (cnt as f32)) * 0.72;
+                        }
+                    }
+                }
+            }
+
+            for i in 0..n {
+                positions[i] += disp[i];
+            }
+        }
+
+        self.count_intersecting_triangles(positions, indices)
+    }
+
     /// Counts how many triangles of `(positions, indices)` intersect at least one body skin triangle.
     pub fn count_intersecting_triangles(&self, positions: &[Vec3], indices: &[u32]) -> usize {
         if self.tris.is_empty() {
             return 0;
         }
-        let inv_cell = 1.0 / self.cell_size;
         let mut hits = 0usize;
         for tri in indices.chunks_exact(3) {
             let i0 = tri[0] as usize;
@@ -561,12 +786,9 @@ impl BodySkinMeshCollider {
             let tmin = p0.min(p1).min(p2);
             let tmax = p0.max(p1).max(p2);
 
-            let cx0 = (tmin.x * inv_cell).floor() as i32;
-            let cy0 = (tmin.y * inv_cell).floor() as i32;
-            let cz0 = (tmin.z * inv_cell).floor() as i32;
-            let cx1 = (tmax.x * inv_cell).floor() as i32;
-            let cy1 = (tmax.y * inv_cell).floor() as i32;
-            let cz1 = (tmax.z * inv_cell).floor() as i32;
+            let Some(([cx0, cy0, cz0], [cx1, cy1, cz1])) = self.clamped_cell_bounds(tmin, tmax) else {
+                continue;
+            };
 
             'tri_check: for cx in cx0..=cx1 {
                 for cy in cy0..=cy1 {

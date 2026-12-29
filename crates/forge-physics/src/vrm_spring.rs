@@ -170,6 +170,14 @@ impl VrmSpringBoneSolver {
         }
     }
 
+    /// H2-02: Resets substep/telemetry counters and spring state for clean archetype pool reuse.
+    pub fn reset_for_pool_reuse(&mut self, pose: &PoseBuffer) {
+        self.total_substeps = 0;
+        self.max_disp_mm = 0.0;
+        self.nan_count = 0;
+        self.resync_to_pose(pose);
+    }
+
     pub fn step_and_writeback(
         &mut self,
         actor: &ForgeActor,

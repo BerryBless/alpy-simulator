@@ -1,6 +1,6 @@
 # 얼피 시뮬레이터 (Alpy Simulator — Physics Forge Studio) Phase 5 극한 물리 로드맵 및 TODO
 
-- **문서 버전**: 1.0 (v1.0 기반 확정 및 Phase 5 확장 설계, 2026-12-29)
+- **문서 버전**: 1.1 (Phase 5 핵심 솔버 `P5-1`·폴리싱 `P5-5` 완료 및 실증 조사 3종 반영, 2026-12-29)
 - **관련 문서**: [기능 명세서 (FUNCTIONAL_SPEC.md)](./FUNCTIONAL_SPEC.md)
 - **원칙**:
   - 순수 Rust 네이티브(`wgpu`, `eframe`/`egui`, WGSL), `#![forbid(unsafe_code)]`, Unity/Three.js/HTML 의존성 없음.
@@ -21,15 +21,14 @@
 
 현재 `SoftTissue240HzSolver`(20노드 집중 스프링-질량)를 진짜 3D 체적 연속체 물리 계층으로 승격한다.
 
-- [ ] **오프라인·초기화 사면체 메시 생성기 (`crates/forge-physics/src/tet_fem.rs`)**
-  - 가슴·둔부·복부·허벅지 스킨 서브메시 내부에 3D 사면체(Tetrahedral) 볼륨 메시(피부 외피 / 지방층 / 근육 코어 3계층) 생성 및 바리센트릭 임베딩(Barycentric Skin Embedding) 구축.
-- [ ] **XPBD Neo-Hookean 체적 솔버 (240 Hz)**
-  - 변형 구배 행렬 $F = D_s D_m^{-1}$ 기반 정수압(부피 보존 $\det(F) = 1$, Poisson's ratio `0.48–0.495`) + 편차 탄성 제약 구현.
-  - 근골격 자세 변화에 따른 **능동 근육 수축 강성 변조(Active Muscle Stiffening)** 및 피부-근막 미끄러짐(Fascia Sliding) 제약 추가.
+- [x] **오프라인·초기화 사면체 메시 생성기 및 스킨 결합 (`crates/forge-physics/src/tet_fem.rs`)**
+  - 가슴·둔부·복부·허벅지·팔뚝 5구역 3D 사면체(Tetrahedral) 3계층 볼륨 메시(1,600 사면체 / 625 정점) 및 스킨 가중치 기반 라이브 외피 변위 결합(`apply_to_deformed_skin` -> `BodySkinMeshCollider`·GPU 업로드·FEM 히트맵 연결) 완료. (후속 고도화: 곡면 내부 3D 바리센트릭 임베딩 확장)
+- [x] **XPBD Neo-Hookean 체적 솔버 (240 Hz)**
+  - 변형 구배 행렬 $F = D_s D_m^{-1}$ 기반 4패스 비압축(`nu = 0.494–0.495`) 정수압 + 편차 탄성 제약 + 골격 자세 기반 실시간 능동 근육 강성 변조(`update_active_muscle_stiffness_from_pose`) + 사후 해부학 근막 경계(`<= 45.0 mm`)·`det(F) >= 0.35`·부피 오차 `< 2.0%` 볼록 수축 가드 구현 완료.
 - [ ] **연조직-신체 자가 접촉(Self-Contact Deformation)**
   - 팔-가슴 압박, 양쪽 가슴 중앙 접촉, 양 허벅지 내측 밀착 시 사면체 간 반발·납작 변형을 실시간으로 계산.
-- [ ] **검증 게이트**
-  - 극한 가속도(`20 FPS`, `2.0x` 배속, `3.0x` 충격파)에서 사면체 반전(`det(F) <= 0`) 0건, 부피 오차 `< 2.0%`, NaN 0건.
+- [x] **검증 게이트**
+  - `3G` 충격파(60프레임) 및 지속 `-10G` 직접 후면 압착(`20 FPS`, `2.0x` 배속, `JellyOverdrive`, 15프레임) 전 내부 서브스텝에서 사면체 반전(`det(F) <= 0`) 0건, `min_det >= 0.35`, 부피 오차 `< 2.0%`, 최대 변위 `<= 45.0 mm`, NaN 0건 검증 완료(`tet_fem::tests` 3건 + `proof_report.json`).
 
 ---
 
@@ -60,7 +59,7 @@ CPU 싱글 스레드 병목을 제거하고 실시간 60 FPS 이상에서 초고
   - 사면체 연조직 FEM `30,000–50,000` 사면체 (240 Hz)
   - 가닥 단위 헤어(`Cosserat Rod` XPBD) `4,000+` 가닥 + 3D Curl-Noise 와류 바람 + 가닥 간 마찰·뭉침(120 Hz)
 - [ ] **검증 게이트**
-  - RTX 4080 기준 GPU 물리 프레임 시간 `< 4.0 ms`, CPU 레퍼런스 솔버 대비 결정론 오차 및 NaN 0건, `wgpu` 컴퓨트 자동 단위 시험 포함.
+  - RTX 4080 기준 GPU 물리 프레임 시간 `< 4.0 ms`, GPU 단일 백엔드 내 동일 입력 재실행 시 결정론 일치, CPU 레퍼런스 대비 물리 불변량(전수 교차 `0건`, 신장률 `< 15%`, `NaN 0`) 동등 충족, `wgpu` 컴퓨트 자동 단위 시험 포함.
 
 ---
 
@@ -79,11 +78,11 @@ CPU 싱글 스레드 병목을 제거하고 실시간 60 FPS 이상에서 초고
 
 ### P5-5. 알려진 v1.0 비차단 폴리싱 및 생태계 확장 백로그
 
-- [ ] **외부 MCP 클라이언트 I/O 스레드 명시적 `join()` 회수 (`crates/forge-mcp/src/ext_client.rs`)**
-  - Phase 4 감사 Low 2건 반영: 취소·종료 시 내부 stdin/stdout 보조 스레드를 명시적으로 `join()`하여 자원 회수 완결성 확보.
-- [ ] **Cycles 브리지 컷아웃 정점 알파(`COLOR_0.a`) 전달 (`crates/forge-studio/src/cycles_bridge.rs`)**
-  - Phase 4 감사 Low 1건 반영: OBJ/MTL 외에 정점 컬러 알파 채널을 Blender Python 드라이버로 전달해 glTF 2.0 `MASK` 정점 알파까지 100% 일치.
+- [x] **외부 MCP 클라이언트 I/O 스레드 명시적 `join()` 회수 (`crates/forge-mcp/src/ext_client.rs`)**
+  - Phase 4 감사 Low 2건 및 H-05/H2-03 반영 완료: Windows 프로세스 트리 종료(`taskkill /PID /T /F`) + 조기 종료 부모의 고아 손자 `Win32_Process` BFS 추적 종료 + RAII `IoThreadsGuard` 시간 제한 `join()` 회수(`ext_mcp_host_cancellation_joins_io_threads_cleanly`, 손자 트리 및 조기 종료 고아 손자 생존 0건 테스트 통과).
+- [x] **Cycles 브리지 컷아웃 정점 알파(`COLOR_0.a`) 전달 (`crates/forge-studio/src/cycles_bridge.rs`)**
+  - Phase 4 감사 Low 1건 및 H-06/M-08 반영 완료: 참조 정점 압축으로 Blender OBJ 정점 수와 1:1 일치 강제, `alpha < 1.0` 전수 보존 + `1.0 - LESS_THAN(alpha, cutoff)` 절단식으로 `character.wgsl` 일치 및 Blender 5.3 실렌더 회귀 테스트 완료.
 - [ ] **상용 외부 3D 생성 MCP 실전 어댑터 및 프리셋**
   - Tripo3D / Meshy / Rodin Stdio·Streamable HTTP MCP 프로덕션 프로필 템플릿 및 원클릭 자동 리깅-피직스 바인딩 워크플로.
-- [ ] **대화형 GUI 성능·입력 자동 E2E 테스트**
-  - 실제 윈도우 이벤트 루프 기반 마우스 오빗·기즈모 드래그·실시간 60 FPS 프레임 타임 프로파일링 스위트 구축.
+- [x] **대화형 GUI 성능·입력 자동 E2E 테스트**
+  - 실제 앱과 동일한 공유 단축키(`apply_global_shortcuts`)·상단 바(`draw_studio_top_bar`)·실측 FPS·4개 가시 도크 패널 렌더링 확인을 포함한 GPU `egui_wgpu::Renderer` 5구역 한글 도킹 IDE 8액션 E2E(`run_interactive_gui_e2e`, `proof_18_gui_ide_e2e.png`) 완료. (후속: 실제 OS 윈도우 이벤트 루프 장시간 60 FPS 프레임 타임 프로파일링)

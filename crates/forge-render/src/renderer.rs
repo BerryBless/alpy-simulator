@@ -1234,9 +1234,39 @@ impl ForgeRenderer {
         let (key_dir, key_col, fill_dir, fill_col, rim_dir, rim_col, amb, bg_clear) =
             lighting_params(doc.viewport.lighting_preset, doc.viewport.shading_mode);
 
+        let tet_active = doc.soft_tissue.enabled
+            && doc.soft_tissue.preset != forge_core::SoftPhysicsPreset::Off;
         let mut packed_disp = [[0.0f32; 4]; 6];
         for i in 0..24 {
-            packed_disp[i / 4][i % 4] = sim.soft_tissue.gpu_node_disp_mm[i];
+            // M2-04: Match `TetFem240HzSolver::apply_to_deformed_skin` gating 1:1 so disabled,
+            // Off preset, intensity == 0, or max_disp_scale == 0 NEVER inject phantom heatmap values!
+            let tet_bonus = if tet_active {
+                sim.soft_tissue
+                    .nodes
+                    .get(i)
+                    .map(|n| {
+                        let reg = &doc.soft_tissue.regions
+                            [n.region_idx.min(doc.soft_tissue.regions.len().saturating_sub(1))];
+                        let inten = reg.intensity.clamp(
+                            forge_core::ForgeRanges::MIN_INTENSITY,
+                            forge_core::ForgeRanges::MAX_INTENSITY,
+                        );
+                        let disp_scale = reg.max_disp_scale.clamp(
+                            forge_core::ForgeRanges::MIN_MAX_DISP,
+                            forge_core::ForgeRanges::MAX_MAX_DISP,
+                        );
+                        if inten <= 1e-4 || disp_scale <= 1e-4 {
+                            0.0
+                        } else {
+                            (sim.tet_fem.zone_dermal_disp_mm(n.region_idx) * 0.30 * inten.min(1.5))
+                                .min(18.0)
+                        }
+                    })
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            packed_disp[i / 4][i % 4] = sim.soft_tissue.gpu_node_disp_mm[i] + tet_bonus;
         }
         let mut node_pos = [[0.0f32; 4]; 24];
         for i in 0..24 {

@@ -2,6 +2,7 @@ use crate::cycles_bridge::{
     PosedSceneSnapshot, build_contact_sheet_4x4, find_blender_executable, query_blender_version,
     render_snapshot_cycles, verify_external_mcp_host_roundtrip,
 };
+use crate::ui::run_interactive_gui_e2e;
 use forge_assets::{
     BuiltinAssetPaths, ExternalMotionClip, ForgeActor, build_procedural_fallback_actor,
     load_actor_by_id_or_path, load_weapon_prop,
@@ -9,15 +10,15 @@ use forge_assets::{
 use forge_core::{
     ActionSource, BODY_CHANNEL_NAMES, CameraState, ClothState, CommandStack, ForgeCommand,
     ForgeDocument, HairPreset, HairState, LightingPreset, MotionClipId, OpticsState, Phase2Metrics,
-    Phase3Metrics, Phase4Metrics, ProofReport, ShadingMode, SoftPhysicsPreset, SpecimenKind,
-    TextileKind, TransientImpulse, TrustedMcpRegistry, VtuberState,
+    Phase3Metrics, Phase4Metrics, Phase5Metrics, ProofReport, ShadingMode, SoftPhysicsPreset,
+    SpecimenKind, TextileKind, TransientImpulse, TrustedMcpRegistry, VtuberState,
 };
 use forge_mcp::{
     CaptureViewportArgs, ExecuteCommandArgs, ExternalMcpCallArgs, ExternalMcpHost, LiveHttpBridge,
     McpBackend, RpcGate, StepSimArgs, dispatch_jsonrpc,
 };
 use forge_physics::SimulationEngine;
-use forge_render::{ForgeRenderer, OrbitCamera};
+use forge_render::{ForgeRenderer, OrbitCamera, measure_consecutive_frame_flicker};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -421,6 +422,7 @@ impl StudioCore {
                 match *imp {
                     TransientImpulse::Shockwave { strength } => {
                         s.soft_tissue.inject_global_shockwave(strength);
+                        s.tet_fem.inject_shockwave(strength);
                     }
                     TransientImpulse::HairWind { impulse } => {
                         let v = glam::Vec3::from(impulse);
@@ -2015,9 +2017,191 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         phase4.contact_sheet_height = sh;
     }
 
+    // Phase 5 Verification:
+    // 1) P5-1 3D Tetrahedral Neo-Hookean XPBD FEM (5 zones, 1,600 tets, 3G shock 60f + sustained 10G crush 15f @ 20FPS 2x)
+    let mut phase5 = Phase5Metrics::default();
+    {
+        let mut fem_doc = ForgeDocument::default();
+        fem_doc.soft_tissue.apply_preset(SoftPhysicsPreset::Realistic);
+        let mut fem = forge_physics::TetFem240HzSolver::default();
+        fem.bind(&core.sim.actor, &core.sim.pose);
+        fem.inject_shockwave(3.0);
+        let mut shock_inv = 0u32;
+        let mut shock_min_det = f32::INFINITY;
+        let mut shock_vol_err = 0.0f32;
+        let mut shock_disp_mm = 0.0f32;
+        let mut shock_min_z_margin_mm = f32::INFINITY;
+        let mut shock_nans = 0u32;
+        for _ in 0..60 {
+            fem.step(&core.sim.pose, &fem_doc.soft_tissue, 1.0 / 60.0, 1.0);
+            shock_inv = shock_inv.saturating_add(fem.telemetry.inversion_count);
+            shock_min_det = shock_min_det.min(fem.telemetry.min_det);
+            shock_vol_err = shock_vol_err.max(fem.telemetry.max_vol_err_pct);
+            shock_disp_mm = shock_disp_mm.max(fem.telemetry.max_disp_mm);
+            shock_min_z_margin_mm = shock_min_z_margin_mm.min(fem.telemetry.min_z_margin_mm);
+            shock_nans = shock_nans.saturating_add(fem.telemetry.nan_count);
+        }
+        // H-03 + L2-01: Independently record sustained -10G direct posterior crush at 20 FPS, 2.0x, JellyOverdrive!
+        let mut crush_doc = ForgeDocument::default();
+        crush_doc
+            .soft_tissue
+            .apply_preset(SoftPhysicsPreset::JellyOverdrive);
+        let mut fem_crush = forge_physics::TetFem240HzSolver::default();
+        fem_crush.bind(&core.sim.actor, &core.sim.pose);
+        fem_crush.inject_shockwave(10.0);
+        fem_crush.set_sustained_external_accel(glam::Vec3::new(0.0, 0.0, -98.1));
+        let mut crush_inv = 0u32;
+        let mut crush_min_det = f32::INFINITY;
+        let mut crush_vol_err = 0.0f32;
+        let mut crush_disp_mm = 0.0f32;
+        let mut crush_min_z_margin_mm = f32::INFINITY;
+        let mut crush_nans = 0u32;
+        for _ in 0..15 {
+            fem_crush.step(&core.sim.pose, &crush_doc.soft_tissue, 1.0 / 20.0, 2.0);
+            crush_inv = crush_inv.saturating_add(fem_crush.telemetry.inversion_count);
+            crush_min_det = crush_min_det.min(fem_crush.telemetry.min_det);
+            crush_vol_err = crush_vol_err.max(fem_crush.telemetry.max_vol_err_pct);
+            crush_disp_mm = crush_disp_mm.max(fem_crush.telemetry.max_disp_mm);
+            crush_min_z_margin_mm =
+                crush_min_z_margin_mm.min(fem_crush.telemetry.min_z_margin_mm);
+            crush_nans = crush_nans.saturating_add(fem_crush.telemetry.nan_count);
+        }
+        let worst_inv = shock_inv.saturating_add(crush_inv);
+        let worst_min_det = shock_min_det.min(crush_min_det);
+        let worst_vol_err = shock_vol_err.max(crush_vol_err);
+        let worst_disp_mm = shock_disp_mm.max(crush_disp_mm);
+        let worst_min_z_margin_mm = shock_min_z_margin_mm.min(crush_min_z_margin_mm);
+        let fem_nans = shock_nans.saturating_add(crush_nans);
+
+        phase5.tet_fem_zone_count = fem.telemetry.zone_count;
+        phase5.tet_fem_tetra_count = fem.telemetry.tetra_count;
+        phase5.tet_fem_bound_skin_vertices = fem.telemetry.bound_skin_vertex_count;
+        phase5.tet_fem_inversion_count = worst_inv;
+        phase5.tet_fem_min_det = if worst_min_det.is_finite() {
+            worst_min_det
+        } else {
+            0.0
+        };
+        phase5.tet_fem_max_vol_err_pct = worst_vol_err;
+        phase5.tet_fem_max_disp_mm = worst_disp_mm;
+        phase5.tet_fem_min_z_margin_mm = if worst_min_z_margin_mm.is_finite() {
+            worst_min_z_margin_mm
+        } else {
+            -1.0
+        };
+        phase5.tet_fem_shock_3g_pass = fem.telemetry.zone_count == 5
+            && fem.telemetry.tetra_count == 1600
+            && fem.telemetry.bound_skin_vertex_count > 1000
+            && shock_inv == 0
+            && shock_nans == 0
+            && shock_min_det >= 0.35
+            && shock_vol_err < 2.0
+            && shock_disp_mm <= 45.0
+            && shock_min_z_margin_mm >= -1e-4;
+        phase5.tet_fem_crush_10g_min_det = if crush_min_det.is_finite() {
+            crush_min_det
+        } else {
+            0.0
+        };
+        phase5.tet_fem_crush_10g_max_vol_err_pct = crush_vol_err;
+        phase5.tet_fem_crush_10g_max_disp_mm = crush_disp_mm;
+        phase5.tet_fem_crush_10g_pass = crush_inv == 0
+            && crush_nans == 0
+            && crush_min_det >= 0.35
+            && crush_vol_err < 2.0
+            && crush_disp_mm <= 45.0
+            && crush_min_z_margin_mm >= -1e-4;
+        phase5.phase5_nan_count = phase5.phase5_nan_count.saturating_add(fem_nans);
+    }
+
+    // 2) Physics 60-frame consecutive temporal jitter & continuity gate
+    {
+        let mut jdoc = ForgeDocument::default();
+        jdoc.timeline.clip = MotionClipId::DeepSquat;
+        jdoc.timeline.paused = false;
+        jdoc.cloth.enabled = true;
+        jdoc.hair.enabled = true;
+        let jm = core.sim.verify_consecutive_frame_temporal_jitter(&jdoc, 60);
+        phase5.temporal_jitter_frames = jm.frames_evaluated;
+        phase5.temporal_max_bone_step_mm = jm.max_bone_step_mm;
+        phase5.temporal_max_bone_jitter_mm = jm.max_bone_jitter_mm;
+        phase5.temporal_max_cloth_step_mm = jm.max_cloth_step_mm;
+        phase5.temporal_max_hair_step_deg = jm.max_hair_step_deg;
+        phase5.temporal_jitter_ok = jm.ok;
+        phase5.phase5_nan_count = phase5.phase5_nan_count.saturating_add(jm.nan_count);
+    }
+
+    // 3) GPU 16-frame consecutive render flicker & temporal strobe gate (actual RTX 4080 Vulkan)
+    {
+        let mut fdoc = ForgeDocument::default();
+        fdoc.timeline.clip = MotionClipId::DeepSquat;
+        fdoc.timeline.paused = false;
+        fdoc.cloth.enabled = true;
+        fdoc.hair.enabled = true;
+        let mut fsim = SimulationEngine::new(core.sim.actor.clone(), &fdoc);
+        let mut frend = ForgeRenderer::new(&device, &queue, 640, 384);
+        frend.upload_actor(&device, &queue, &fsim.actor);
+        let fcam = OrbitCamera::from_state(fdoc.camera.clone());
+        for _ in 0..6 {
+            fsim.step(&mut fdoc, 1.0 / 60.0);
+        }
+        let mut fframes = Vec::with_capacity(16);
+        for _ in 0..16 {
+            fsim.step(&mut fdoc, 1.0 / 60.0);
+            phase5.phase5_nan_count = phase5
+                .phase5_nan_count
+                .saturating_add(fsim.phase3_nan_count())
+                .saturating_add(fsim.tet_fem.telemetry.nan_count);
+            frend.render_frame(&device, &queue, &fcam, &fdoc, &fsim);
+            if let Ok(rgba) = frend.read_resolve_rgba(&device, &queue) {
+                fframes.push(rgba);
+            }
+        }
+        let fm = measure_consecutive_frame_flicker(&fframes, 640, 384);
+        phase5.render_flicker_frames = fm.frames_evaluated;
+        phase5.render_max_frame_luma_delta = fm.max_frame_luma_delta;
+        phase5.render_median_luma_delta = fm.median_luma_delta;
+        phase5.render_min_centered_delta = fm.min_centered_delta;
+        phase5.render_max_single_frame_jump_pct = fm.max_single_frame_jump_pct;
+        phase5.render_max_global_luma_strobe = fm.max_global_luma_strobe;
+        phase5.render_max_flash_revert_pixel_pct = fm.max_flash_revert_pixel_pct;
+        phase5.render_min_frame_luma_span = fm.min_frame_luma_span;
+        phase5.render_min_active_pixel_pct = fm.min_active_pixel_pct;
+        phase5.render_active_motion_frames = fm.active_motion_frames;
+        phase5.render_max_strobe_pixel_pct = fm.max_strobe_pixel_pct;
+        phase5.render_flicker_ok = fm.ok && fm.frames_evaluated == 16;
+    }
+
+    // 4) Interactive 5-dock Korean GUI E2E + live GPU-composited full IDE screenshot (`proof_18_gui_ide_e2e.png`)
+    {
+        let gui_png = output_dir.join("proof_18_gui_ide_e2e.png");
+        let mut gui_core = StudioCore::new_with_fallback(adapter_name.clone(), backend_name.clone());
+        let mut gui_rend = ForgeRenderer::new(&device, &queue, 1024, 640);
+        gui_rend.upload_actor(&device, &queue, &gui_core.sim.actor);
+        gui_core.actor_dirty_for_gpu = false;
+        if let Ok(gres) = run_interactive_gui_e2e(
+            &device,
+            &queue,
+            &mut gui_core,
+            &mut gui_rend,
+            width,
+            height,
+            Some(&gui_png),
+        ) {
+            phase5.gui_e2e_ok = gres.ok;
+            phase5.gui_e2e_width = gres.width;
+            phase5.gui_e2e_height = gres.height;
+            phase5.gui_e2e_actions_verified = gres.actions_verified;
+            phase5.gui_e2e_luma_span = gres.luma_span;
+            if gres.ok {
+                captured_files.push("proof_18_gui_ide_e2e.png".to_string());
+            }
+        }
+    }
+
     let detected_body_channels = core.detected_body_channel_count();
-    // M-13 + Phase 2 + Phase 3 + Phase 4 gates: verify ALL 17 proof shots & all solver telemetry!
-    let overall_pass = captured_files.len() == 17
+    // M-13 + Phase 2 + Phase 3 + Phase 4 + Phase 5 gates: verify ALL 18 proof shots & all solver telemetry!
+    let overall_pass = captured_files.len() == 18
         && core.sim.soft_tissue.telemetry.nan_count == 0
         && detected_body_channels == 14
         && squat_contact.measured
@@ -2078,6 +2262,26 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         && phase4.contact_sheet_width == 3200
         && phase4.contact_sheet_height == 1920
         && phase4.phase4_nan_count == 0
+        && phase5.tet_fem_shock_3g_pass
+        && phase5.tet_fem_crush_10g_pass
+        && phase5.tet_fem_bound_skin_vertices > 1000
+        && phase5.tet_fem_max_disp_mm <= 45.0
+        && phase5.tet_fem_min_z_margin_mm >= -1e-4
+        && phase5.tet_fem_inversion_count == 0
+        && phase5.temporal_jitter_ok
+        && phase5.temporal_jitter_frames == 60
+        && phase5.render_flicker_ok
+        && phase5.render_flicker_frames == 16
+        && phase5.render_active_motion_frames == 15
+        && phase5.render_max_flash_revert_pixel_pct < 0.50
+        && phase5.render_min_frame_luma_span >= 16
+        && phase5.render_min_active_pixel_pct >= 3.0
+        && phase5.gui_e2e_ok
+        && phase5.gui_e2e_actions_verified == 8
+        && phase5.gui_e2e_width == width
+        && phase5.gui_e2e_height == height
+        && phase5.gui_e2e_luma_span >= 64
+        && phase5.phase5_nan_count == 0
         && session_roundtrip_ok
         && mcp_roundtrip_ok
         && undo_redo_ok;
@@ -2104,6 +2308,7 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         phase2,
         phase3,
         phase4,
+        phase5,
         session_roundtrip_ok,
         mcp_roundtrip_ok,
         undo_redo_ok,

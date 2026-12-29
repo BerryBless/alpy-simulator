@@ -28,6 +28,7 @@ pub enum TransientImpulse {
 pub struct ApplyEffects {
     pub pose_discontinuity: bool,
     pub body_changed: bool,
+    pub soft_tissue_changed: bool,
     pub camera_changed: bool,
     pub actor_reload_requested: bool,
     pub motion_reload_requested: bool,
@@ -43,6 +44,7 @@ impl ApplyEffects {
     pub fn merge(&mut self, other: ApplyEffects) {
         self.pose_discontinuity |= other.pose_discontinuity;
         self.body_changed |= other.body_changed;
+        self.soft_tissue_changed |= other.soft_tissue_changed;
         self.camera_changed |= other.camera_changed;
         self.actor_reload_requested |= other.actor_reload_requested;
         self.motion_reload_requested |= other.motion_reload_requested;
@@ -324,9 +326,11 @@ impl ForgeCommand {
             ForgeCommand::SetSoftTissueEnabled { enabled } => {
                 doc.soft_tissue.enabled = *enabled;
                 fx.pose_discontinuity = true;
+                fx.soft_tissue_changed = true;
             }
             ForgeCommand::SetSoftTissuePreset { preset } => {
                 doc.soft_tissue.apply_preset(*preset);
+                fx.soft_tissue_changed = true;
                 if *preset == SoftPhysicsPreset::Off {
                     fx.pose_discontinuity = true;
                 }
@@ -339,6 +343,7 @@ impl ForgeCommand {
                     ForgeRanges::MIN_GRAVITY_SCALE,
                     ForgeRanges::MAX_GRAVITY_SCALE,
                 );
+                fx.soft_tissue_changed = true;
             }
             ForgeCommand::SetSoftCoupling { coupling } => {
                 if !coupling.is_finite() {
@@ -346,6 +351,7 @@ impl ForgeCommand {
                 }
                 doc.soft_tissue.coupling =
                     coupling.clamp(ForgeRanges::MIN_COUPLING, ForgeRanges::MAX_COUPLING);
+                fx.soft_tissue_changed = true;
             }
             ForgeCommand::SetSoftRegionParam {
                 region_index,
@@ -384,6 +390,7 @@ impl ForgeCommand {
                     r.max_disp_scale =
                         v.clamp(ForgeRanges::MIN_MAX_DISP, ForgeRanges::MAX_MAX_DISP);
                 }
+                fx.soft_tissue_changed = true;
             }
             ForgeCommand::SetBoneEulerOverride { bone, euler_deg } => {
                 if !ForgeRanges::is_finite_vec3(*euler_deg) {

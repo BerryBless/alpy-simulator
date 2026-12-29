@@ -28,7 +28,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DockTab {
     Outliner,
     Viewport,
@@ -120,6 +120,34 @@ impl Drop for ForgeStudioApp {
     }
 }
 
+fn build_default_dock_state() -> DockState<DockTab> {
+    // L-01: Blender 5.0 5-Zone Layout:
+    // Left Outliner (full height) | Center Viewport (top) + Timeline/AiLog (bottom ONLY under viewport!) | Right Inspector (full height)
+    let mut dock_state = DockState::new(vec![DockTab::Viewport]);
+    let surface = dock_state.main_surface_mut();
+    let [center_left, _right] = surface.split_right(
+        NodeIndex::root(),
+        0.76,
+        vec![
+            DockTab::InspectorSoft,
+            DockTab::InspectorHairCloth,
+            DockTab::InspectorBody,
+            DockTab::InspectorMotion,
+            DockTab::InspectorVtuber,
+            DockTab::InspectorOptics,
+            DockTab::InspectorExt,
+        ],
+    );
+    let [viewport_idx, _left] =
+        surface.split_left(center_left, 0.24, vec![DockTab::Outliner]);
+    let [_, _bottom] = surface.split_below(
+        viewport_idx,
+        0.74,
+        vec![DockTab::TimelineWaveform, DockTab::AiActionLog],
+    );
+    dock_state
+}
+
 impl ForgeStudioApp {
     pub fn new(cc: &eframe::CreationContext<'_>, bridge_port: Option<u16>) -> Self {
         configure_korean_fonts(&cc.egui_ctx);
@@ -146,30 +174,7 @@ impl ForgeStudioApp {
             wgpu::FilterMode::Linear,
         );
 
-        // L-01: Blender 5.0 5-Zone Layout:
-        // Left Outliner (full height) | Center Viewport (top) + Timeline/AiLog (bottom ONLY under viewport!) | Right Inspector (full height)
-        let mut dock_state = DockState::new(vec![DockTab::Viewport]);
-        let surface = dock_state.main_surface_mut();
-        let [center_left, _right] = surface.split_right(
-            NodeIndex::root(),
-            0.76,
-            vec![
-                DockTab::InspectorSoft,
-                DockTab::InspectorHairCloth,
-                DockTab::InspectorBody,
-                DockTab::InspectorMotion,
-                DockTab::InspectorVtuber,
-                DockTab::InspectorOptics,
-                DockTab::InspectorExt,
-            ],
-        );
-        let [viewport_idx, _left] =
-            surface.split_left(center_left, 0.24, vec![DockTab::Outliner]);
-        let [_, _bottom] = surface.split_below(
-            viewport_idx,
-            0.74,
-            vec![DockTab::TimelineWaveform, DockTab::AiActionLog],
-        );
+        let dock_state = build_default_dock_state();
 
         // H-02: NEVER print the Bearer auth token to stderr/stdout! Persist atomically and verify result!
         let http_bridge = bridge_port.and_then(|p| {
@@ -230,7 +235,7 @@ impl ForgeStudioApp {
         }
     }
 
-    fn process_pending_commands(&mut self, wgpu_state: &egui_wgpu::RenderState) {
+    fn process_pending_commands(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let cmds = std::mem::take(&mut self.pending_cmd);
         for c in cmds {
             if let Err(err) = self.core.execute(c, ActionSource::Human) {
@@ -239,15 +244,12 @@ impl ForgeStudioApp {
         }
         if self.core.actor_dirty_for_gpu {
             self.renderer
-                .upload_actor(&wgpu_state.device, &wgpu_state.queue, &self.core.sim.actor);
+                .upload_actor(device, queue, &self.core.sim.actor);
             self.core.actor_dirty_for_gpu = false;
         }
         if self.core.weapon_dirty_for_gpu {
-            self.renderer.upload_weapon_prop(
-                &wgpu_state.device,
-                &wgpu_state.queue,
-                self.core.loaded_weapon.clone(),
-            );
+            self.renderer
+                .upload_weapon_prop(device, queue, self.core.loaded_weapon.clone());
             self.core.weapon_dirty_for_gpu = false;
         }
     }
@@ -360,272 +362,335 @@ impl ForgeStudioApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context) {
-        // Track physical key hold states for IME-immune WASD/Q/E camera fly (L03)
-        ctx.input(|inp| {
+        apply_global_shortcuts(
+            ctx,
+            &mut self.core,
+            &mut self.pending_cmd,
+            &mut self.physical_keys_down,
+        );
+    }
+
+    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
+        draw_studio_top_bar(
+            ui,
+            &mut self.core,
+            &mut self.pending_cmd,
+            &self.session_path,
+            self.http_bridge.as_ref(),
+        );
+    }
+}
+
+/// Shared production IME-independent physical keyboard shortcut handler used identically by BOTH
+/// `ForgeStudioApp::update` AND `run_interactive_gui_e2e` (H-07: zero duplicated shortcut logic!).
+fn apply_global_shortcuts(
+    ctx: &egui::Context,
+    core: &mut StudioCore,
+    pending_cmd: &mut Vec<ForgeCommand>,
+    physical_keys_down: &mut HashSet<Key>,
+) {
+    // Track physical key hold states for IME-immune WASD/Q/E camera fly (L03)
+    ctx.input(|inp| {
+        for ev in &inp.events {
+            if let egui::Event::Key {
+                key,
+                physical_key,
+                pressed,
+                ..
+            } = ev
+            {
+                let k = physical_key.unwrap_or(*key);
+                if *pressed {
+                    physical_keys_down.insert(k);
+                } else {
+                    physical_keys_down.remove(&k);
+                }
+            }
+        }
+    });
+
+    if ctx.egui_wants_keyboard_input() {
+        return;
+    }
+    ctx.input(|inp| {
+        let phys_pressed = |target: Key| -> bool {
+            inp.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        physical_key,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } if *key == target || *physical_key == Some(target)
+                )
+            })
+        };
+        let phys_pressed_ctrl = |target: Key| -> (bool, bool) {
             for ev in &inp.events {
                 if let egui::Event::Key {
                     key,
                     physical_key,
-                    pressed,
-                    ..
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
                 } = ev
+                    && (*key == target || *physical_key == Some(target))
+                    && (inp.modifiers.ctrl || modifiers.ctrl)
                 {
-                    let k = physical_key.unwrap_or(*key);
-                    if *pressed {
-                        self.physical_keys_down.insert(k);
-                    } else {
-                        self.physical_keys_down.remove(&k);
-                    }
+                    return (true, inp.modifiers.shift || modifiers.shift);
                 }
             }
-        });
+            (false, false)
+        };
 
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
-        ctx.input(|inp| {
-            let phys_pressed = |target: Key| -> bool {
-                inp.events.iter().any(|ev| {
-                    matches!(
-                        ev,
-                        egui::Event::Key {
-                            key,
-                            physical_key,
-                            pressed: true,
-                            repeat: false,
-                            ..
-                        } if *key == target || *physical_key == Some(target)
-                    )
-                })
-            };
-
-            if inp.modifiers.ctrl && phys_pressed(Key::Z) {
-                if inp.modifiers.shift {
-                    if let Err(e) = self.core.redo() {
-                        self.core.status_banner = format!("다시실행 오류: {e}");
-                    }
-                } else if let Err(e) = self.core.undo() {
-                    self.core.status_banner = format!("실행취소 오류: {e}");
+        let (ctrl_z, shift_z) = phys_pressed_ctrl(Key::Z);
+        let (ctrl_y, _) = phys_pressed_ctrl(Key::Y);
+        if ctrl_z {
+            if shift_z {
+                if let Err(e) = core.redo() {
+                    core.status_banner = format!("다시실행 오류: {e}");
                 }
-            } else if inp.modifiers.ctrl && phys_pressed(Key::Y) {
-                if let Err(e) = self.core.redo() {
-                    self.core.status_banner = format!("다시실행 오류: {e}");
-                }
-            } else if phys_pressed(Key::Space) {
-                self.pending_cmd.push(ForgeCommand::SetPaused {
-                    paused: !self.core.doc.timeline.paused,
-                });
-            } else if self.core.doc.optics.enabled {
-                // M-10: In Optical Bench mode, NEVER route `F` or `Q/W/E/R/T/Z` to hidden character camera/tools!
-                // Pressing `F` cleanly resets the optical bench view instead.
-                if phys_pressed(Key::F) {
-                    let mut op = self.core.doc.optics.clone();
-                    op.pan_mm = [0.0, 0.0, 0.0];
-                    op.yaw_rad = 0.0;
-                    op.pitch_rad = 0.0;
-                    op.span_mm = 24.0;
-                    self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-                }
-            } else if phys_pressed(Key::F) {
-                let (bmin, bmax) = self.core.sim.compute_world_bounds();
-                let mut focused = self.core.camera.clone();
-                focused.focus_bounds(bmin, bmax);
-                self.pending_cmd.push(ForgeCommand::SetCamera {
-                    camera: focused.state,
-                });
-            } else if !inp.pointer.button_down(PointerButton::Secondary) {
-                if phys_pressed(Key::Q) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::Select,
-                    });
-                } else if phys_pressed(Key::W) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::Poke,
-                    });
-                } else if phys_pressed(Key::E) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::SkinDent,
-                    });
-                } else if phys_pressed(Key::R) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::ClothPin,
-                    });
-                } else if phys_pressed(Key::T) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::HairWind,
-                    });
-                } else if phys_pressed(Key::Z) {
-                    self.pending_cmd.push(ForgeCommand::SetActiveTool {
-                        tool: ViewportTool::BonePose,
-                    });
-                }
+            } else if let Err(e) = core.undo() {
+                core.status_banner = format!("실행취소 오류: {e}");
             }
-        });
-    }
-
-    fn draw_top_bar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("forge_top_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("PHYSICS FORGE STUDIO")
-                        .strong()
-                        .color(Color32::from_rgb(106, 188, 255)),
-                );
-                ui.separator();
-
-                if ui.button("파일 열기").clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
-                        .pick_file()
-                {
-                    self.pending_cmd.push(ForgeCommand::LoadActor {
-                        actor_id: path.to_string_lossy().to_string(),
-                    });
-                }
-                if ui.button("세션 저장").clicked() {
-                    self.core.doc.camera = self.core.camera.state.clone();
-                    self.core.doc.normalize_for_save();
-                    match self.core.doc.save_atomic(&self.session_path) {
-                        Ok(()) => self.core.status_banner = "세션 안전 저장 완료".into(),
-                        Err(e) => self.core.status_banner = format!("저장 실패: {e}"),
-                    }
-                }
-                if ui.button("세션 불러오기").clicked() {
-                    match ForgeDocument::load_strict(&self.session_path) {
-                        Ok(d) => self.pending_cmd.push(ForgeCommand::ReplaceDocument {
-                            document: Box::new(d),
-                        }),
-                        Err(e) => self.core.status_banner = format!("불러오기 실패: {e}"),
-                    }
-                }
-
-                ui.separator();
-                if ui
-                    .add_enabled(
-                        self.core.stack.can_undo(),
-                        egui::Button::new(format!("↩ 실행취소 ({})", self.core.stack.undo_len())),
-                    )
-                    .clicked()
-                {
-                    if let Err(e) = self.core.undo() {
-                        self.core.status_banner = format!("실행취소 오류: {e}");
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        self.core.stack.can_redo(),
-                        egui::Button::new(format!("↪ 다시실행 ({})", self.core.stack.redo_len())),
-                    )
-                    .clicked()
-                {
-                    if let Err(e) = self.core.redo() {
-                        self.core.status_banner = format!("다시실행 오류: {e}");
-                    }
-                }
-
-                ui.separator();
-                for (mode, label) in [
-                    (ShadingMode::StandardPbr, "PBR"),
-                    (ShadingMode::EndfieldNpr, "Endfield"),
-                    (ShadingMode::SilverPalace, "Silver"),
-                    (ShadingMode::FemHeatmap, "변위 열지도"),
-                    (ShadingMode::SolidClay, "점토"),
-                    (ShadingMode::Wireframe, "와이어"),
-                ] {
-                    if ui
-                        .selectable_label(self.core.doc.viewport.shading_mode == mode, label)
-                        .clicked()
-                    {
-                        self.pending_cmd
-                            .push(ForgeCommand::SetShadingMode { mode });
-                    }
-                }
-
-                ui.separator();
-                let mut bones = self.core.doc.viewport.show_bones;
-                let mut nodes = self.core.doc.viewport.show_soft_nodes;
-                let mut com = self.core.doc.viewport.show_com_fulcrum;
-                if ui.checkbox(&mut bones, "뼈대").changed() {
-                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                        show_grid: None,
-                        show_bones: Some(bones),
-                        show_soft_nodes: None,
-                        show_com_fulcrum: None,
-                        show_trajectories: None,
-                        show_wireframe_overlay: None,
-                    });
-                }
-                if ui.checkbox(&mut nodes, "노드").changed() {
-                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                        show_grid: None,
-                        show_bones: None,
-                        show_soft_nodes: Some(nodes),
-                        show_com_fulcrum: None,
-                        show_trajectories: None,
-                        show_wireframe_overlay: None,
-                    });
-                }
-                if ui.checkbox(&mut com, "CoM/지지면").changed() {
-                    self.pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                        show_grid: None,
-                        show_bones: None,
-                        show_soft_nodes: None,
-                        show_com_fulcrum: Some(com),
-                        show_trajectories: None,
-                        show_wireframe_overlay: None,
-                    });
-                }
-
-                ui.separator();
-                for (tool, label) in [
-                    (ViewportTool::Select, "선택[Q]"),
-                    (ViewportTool::Poke, "찌르기[W]"),
-                    (ViewportTool::SkinDent, "압입[E]"),
-                    (ViewportTool::ClothPin, "핀[R]"),
-                    (ViewportTool::HairWind, "바람[T]"),
-                    (ViewportTool::BonePose, "포즈[Z]"),
-                ] {
-                    if ui
-                        .selectable_label(self.core.doc.viewport.active_tool == tool, label)
-                        .clicked()
-                    {
-                        self.pending_cmd
-                            .push(ForgeCommand::SetActiveTool { tool });
-                    }
-                }
-
-                ui.separator();
-                let nav_label = match self.core.doc.viewport.nav_preset {
-                    NavPreset::Unity => "조작: Unity(기본)",
-                    NavPreset::Blender => "조작: Blender",
-                };
-                if ui.button(nav_label).clicked() {
-                    let next = match self.core.doc.viewport.nav_preset {
-                        NavPreset::Unity => NavPreset::Blender,
-                        NavPreset::Blender => NavPreset::Unity,
-                    };
-                    self.pending_cmd
-                        .push(ForgeCommand::SetNavPreset { preset: next });
-                }
-
-                if let Some(b) = &self.http_bridge {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(format!("MCP Live: {}", b.bound_addr))
-                            .color(Color32::from_rgb(95, 224, 150))
-                            .small(),
-                    );
-                }
+        } else if ctrl_y {
+            if let Err(e) = core.redo() {
+                core.status_banner = format!("다시실행 오류: {e}");
+            }
+        } else if phys_pressed(Key::Space) {
+            pending_cmd.push(ForgeCommand::SetPaused {
+                paused: !core.doc.timeline.paused,
             });
+        } else if core.doc.optics.enabled {
+            // M-10: In Optical Bench mode, NEVER route `F` or `Q/W/E/R/T/Z` to hidden character camera/tools!
+            // Pressing `F` cleanly resets the optical bench view instead.
+            if phys_pressed(Key::F) {
+                let mut op = core.doc.optics.clone();
+                op.pan_mm = [0.0, 0.0, 0.0];
+                op.yaw_rad = 0.0;
+                op.pitch_rad = 0.0;
+                op.span_mm = 24.0;
+                pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
+            }
+        } else if phys_pressed(Key::F) {
+            let (bmin, bmax) = core.sim.compute_world_bounds();
+            let mut focused = core.camera.clone();
+            focused.focus_bounds(bmin, bmax);
+            pending_cmd.push(ForgeCommand::SetCamera {
+                camera: focused.state,
+            });
+        } else if !inp.pointer.button_down(PointerButton::Secondary) {
+            if phys_pressed(Key::Q) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::Select,
+                });
+            } else if phys_pressed(Key::W) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::Poke,
+                });
+            } else if phys_pressed(Key::E) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::SkinDent,
+                });
+            } else if phys_pressed(Key::R) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::ClothPin,
+                });
+            } else if phys_pressed(Key::T) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::HairWind,
+                });
+            } else if phys_pressed(Key::Z) {
+                pending_cmd.push(ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::BonePose,
+                });
+            }
+        }
+    });
+}
+
+/// Shared production top menu bar used identically by BOTH `ForgeStudioApp::update` AND
+/// `run_interactive_gui_e2e` (H-07: zero duplicated top-bar rendering!).
+fn draw_studio_top_bar(
+    ui: &mut egui::Ui,
+    core: &mut StudioCore,
+    pending_cmd: &mut Vec<ForgeCommand>,
+    session_path: &std::path::Path,
+    http_bridge: Option<&LiveHttpBridge>,
+) {
+    egui::Panel::top("forge_top_bar").show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("PHYSICS FORGE STUDIO")
+                    .strong()
+                    .color(Color32::from_rgb(106, 188, 255)),
+            );
+            ui.separator();
+
+            if ui.button("파일 열기").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                    .pick_file()
+            {
+                pending_cmd.push(ForgeCommand::LoadActor {
+                    actor_id: path.to_string_lossy().to_string(),
+                });
+            }
+            if ui.button("세션 저장").clicked() {
+                core.doc.camera = core.camera.state.clone();
+                core.doc.normalize_for_save();
+                match core.doc.save_atomic(session_path) {
+                    Ok(()) => core.status_banner = "세션 안전 저장 완료".into(),
+                    Err(e) => core.status_banner = format!("저장 실패: {e}"),
+                }
+            }
+            if ui.button("세션 불러오기").clicked() {
+                match ForgeDocument::load_strict(session_path) {
+                    Ok(d) => pending_cmd.push(ForgeCommand::ReplaceDocument {
+                        document: Box::new(d),
+                    }),
+                    Err(e) => core.status_banner = format!("불러오기 실패: {e}"),
+                }
+            }
+
+            ui.separator();
+            if ui
+                .add_enabled(
+                    core.stack.can_undo(),
+                    egui::Button::new(format!("실행취소 ({})", core.stack.undo_len())),
+                )
+                .clicked()
+            {
+                if let Err(e) = core.undo() {
+                    core.status_banner = format!("실행취소 오류: {e}");
+                }
+            }
+            if ui
+                .add_enabled(
+                    core.stack.can_redo(),
+                    egui::Button::new(format!("다시실행 ({})", core.stack.redo_len())),
+                )
+                .clicked()
+            {
+                if let Err(e) = core.redo() {
+                    core.status_banner = format!("다시실행 오류: {e}");
+                }
+            }
+
+            ui.separator();
+            for (mode, label) in [
+                (ShadingMode::StandardPbr, "PBR"),
+                (ShadingMode::EndfieldNpr, "Endfield"),
+                (ShadingMode::SilverPalace, "Silver"),
+                (ShadingMode::FemHeatmap, "변위 열지도"),
+                (ShadingMode::SolidClay, "점토"),
+                (ShadingMode::Wireframe, "와이어"),
+            ] {
+                if ui
+                    .selectable_label(core.doc.viewport.shading_mode == mode, label)
+                    .clicked()
+                {
+                    pending_cmd.push(ForgeCommand::SetShadingMode { mode });
+                }
+            }
+
+            ui.separator();
+            let mut bones = core.doc.viewport.show_bones;
+            let mut nodes = core.doc.viewport.show_soft_nodes;
+            let mut com = core.doc.viewport.show_com_fulcrum;
+            if ui.checkbox(&mut bones, "뼈대").changed() {
+                pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                    show_grid: None,
+                    show_bones: Some(bones),
+                    show_soft_nodes: None,
+                    show_com_fulcrum: None,
+                    show_trajectories: None,
+                    show_wireframe_overlay: None,
+                });
+            }
+            if ui.checkbox(&mut nodes, "노드").changed() {
+                pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                    show_grid: None,
+                    show_bones: None,
+                    show_soft_nodes: Some(nodes),
+                    show_com_fulcrum: None,
+                    show_trajectories: None,
+                    show_wireframe_overlay: None,
+                });
+            }
+            if ui.checkbox(&mut com, "CoM/지지면").changed() {
+                pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                    show_grid: None,
+                    show_bones: None,
+                    show_soft_nodes: None,
+                    show_com_fulcrum: Some(com),
+                    show_trajectories: None,
+                    show_wireframe_overlay: None,
+                });
+            }
+
+            ui.separator();
+            for (tool, label) in [
+                (ViewportTool::Select, "선택[Q]"),
+                (ViewportTool::Poke, "찌르기[W]"),
+                (ViewportTool::SkinDent, "압입[E]"),
+                (ViewportTool::ClothPin, "핀[R]"),
+                (ViewportTool::HairWind, "바람[T]"),
+                (ViewportTool::BonePose, "포즈[Z]"),
+            ] {
+                if ui
+                    .selectable_label(core.doc.viewport.active_tool == tool, label)
+                    .clicked()
+                {
+                    pending_cmd.push(ForgeCommand::SetActiveTool { tool });
+                }
+            }
+
+            ui.separator();
+            let nav_label = match core.doc.viewport.nav_preset {
+                NavPreset::Unity => "조작: Unity(기본)",
+                NavPreset::Blender => "조작: Blender",
+            };
+            if ui.button(nav_label).clicked() {
+                let next = match core.doc.viewport.nav_preset {
+                    NavPreset::Unity => NavPreset::Blender,
+                    NavPreset::Blender => NavPreset::Unity,
+                };
+                pending_cmd.push(ForgeCommand::SetNavPreset { preset: next });
+            }
+
+            ui.separator();
+            ui.label(
+                RichText::new(format!(
+                    "TetFEM:{}tets(inv={})",
+                    core.sim.tet_fem.telemetry.tetra_count,
+                    core.sim.tet_fem.telemetry.inversion_count
+                ))
+                .small()
+                .color(Color32::from_rgb(150, 215, 255)),
+            );
+
+            if let Some(b) = http_bridge {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("MCP Live: {}", b.bound_addr))
+                        .color(Color32::from_rgb(95, 224, 150))
+                        .small(),
+                );
+            }
         });
-    }
+    });
 }
 
 struct ForgeTabViewer<'a> {
     core: &'a mut StudioCore,
     renderer: &'a mut ForgeRenderer,
     viewport_tex_id: TextureId,
-    wgpu_state: &'a egui_wgpu::RenderState,
+    device: &'a wgpu::Device,
+    queue: &'a wgpu::Queue,
+    egui_renderer: &'a mut egui_wgpu::Renderer,
     pending_cmd: &'a mut Vec<ForgeCommand>,
     viewport_drag_owner: &'a mut Option<PointerButton>,
     camera_drag_start: &'a mut Option<CameraState>,
@@ -634,6 +699,8 @@ struct ForgeTabViewer<'a> {
     blender_label: &'a str,
     fps: f32,
     dt: f32,
+    last_viewport_rect: Option<egui::Rect>,
+    rendered_tabs: Option<&'a mut HashSet<DockTab>>,
 }
 
 impl<'a> TabViewer for ForgeTabViewer<'a> {
@@ -660,6 +727,9 @@ impl<'a> TabViewer for ForgeTabViewer<'a> {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
+        if let Some(set) = self.rendered_tabs.as_mut() {
+            set.insert(*tab);
+        }
         match tab {
             DockTab::Viewport => self.ui_viewport(ui),
             DockTab::Outliner => self.ui_outliner(ui),
@@ -679,26 +749,24 @@ impl<'a> TabViewer for ForgeTabViewer<'a> {
 impl<'a> ForgeTabViewer<'a> {
     fn ui_viewport(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
+        self.last_viewport_rect = Some(rect);
         let ppp = ui.ctx().pixels_per_point();
         let px_w = (rect.width() * ppp).round().max(64.0) as u32;
         let px_h = (rect.height() * ppp).round().max(64.0) as u32;
 
-        if self.renderer.resize_if_needed(&self.wgpu_state.device, px_w, px_h) {
-            self.wgpu_state
-                .renderer
-                .write()
-                .update_egui_texture_from_wgpu_texture(
-                    &self.wgpu_state.device,
-                    &self.renderer.targets.resolve_view,
-                    wgpu::FilterMode::Linear,
-                    self.viewport_tex_id,
-                );
+        if self.renderer.resize_if_needed(self.device, px_w, px_h) {
+            self.egui_renderer.update_egui_texture_from_wgpu_texture(
+                self.device,
+                &self.renderer.targets.resolve_view,
+                wgpu::FilterMode::Linear,
+                self.viewport_tex_id,
+            );
         }
 
         // Render live 3D frame into 4x MSAA offscreen texture
         self.renderer.render_frame(
-            &self.wgpu_state.device,
-            &self.wgpu_state.queue,
+            self.device,
+            self.queue,
             &self.core.camera,
             &self.core.doc,
             &self.core.sim,
@@ -1107,7 +1175,7 @@ impl<'a> ForgeTabViewer<'a> {
             });
 
             if ui
-                .button(RichText::new("⚡ 전신 충격파 발사").strong())
+                .button(RichText::new("전신 충격파 발사").strong())
                 .clicked()
             {
                 self.pending_cmd
@@ -1245,7 +1313,7 @@ impl<'a> ForgeTabViewer<'a> {
             if hair_changed {
                 self.pending_cmd.push(ForgeCommand::SetHairState { hair: h });
             }
-            if ui.button("💨 순간 돌풍 불기").clicked() {
+            if ui.button("순간 돌풍 불기").clicked() {
                 self.pending_cmd.push(ForgeCommand::PushHairWind {
                     impulse: [3.2, 0.4, 0.9],
                 });
@@ -1303,16 +1371,16 @@ impl<'a> ForgeTabViewer<'a> {
                 self.pending_cmd.push(ForgeCommand::SetClothState { cloth: c });
             }
             ui.horizontal_wrapped(|ui| {
-                if ui.button("⚡ 올풀림(Snag) 발생").clicked() {
+                if ui.button("올풀림(Snag) 발생").clicked() {
                     self.pending_cmd.push(ForgeCommand::TriggerNylonSnag {
                         uv: [0.25, 0.30],
                         severity: 0.85,
                     });
                 }
-                if ui.button("✨ 스타킹 복구").clicked() {
+                if ui.button("스타킹 복구").clicked() {
                     self.pending_cmd.push(ForgeCommand::RepairNylon);
                 }
-                if ui.button("👇 허벅지 압입").clicked() {
+                if ui.button("허벅지 압입").clicked() {
                     let pt = self.core.sim.nylon_snag.default_thigh_touch_point();
                     self.pending_cmd.push(ForgeCommand::ApplySkinDent {
                         world_pos: pt.to_array(),
@@ -1582,7 +1650,7 @@ impl<'a> ForgeTabViewer<'a> {
             });
 
             ui.separator();
-            ui.label("7단계 줌 프리셋 (2 m → 2 µm):");
+            ui.label("7단계 줌 프리셋 (2 m -> 2 µm):");
             ui.horizontal_wrapped(|ui| {
                 for &s in &OPTICS_PRESET_SPANS_MM {
                     let lbl = format_length_mm(s);
@@ -1649,7 +1717,7 @@ impl<'a> ForgeTabViewer<'a> {
             if ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new("🎬 현재 포즈 Cycles 원클릭 렌더 (Captures/cycles_render.png)"),
+                    egui::Button::new("현재 포즈 Cycles 원클릭 렌더 (Captures/cycles_render.png)"),
                 )
                 .clicked()
             {
@@ -1716,7 +1784,7 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
             if ui
-                .add_enabled(!busy, egui::Button::new("🧪 외부 MCP 연결 왕복 테스트 (Tripo3D Mock)"))
+                .add_enabled(!busy, egui::Button::new("외부 MCP 연결 왕복 테스트 (Tripo3D Mock)"))
                 .clicked()
             {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -1742,22 +1810,22 @@ impl<'a> ForgeTabViewer<'a> {
     fn ui_timeline_waveform(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let play_txt = if self.core.doc.timeline.paused {
-                "▶ 재생"
+                "재생"
             } else {
-                "⏸ 일시정지"
+                "일시정지"
             };
             if ui.button(play_txt).clicked() {
                 self.pending_cmd.push(ForgeCommand::SetPaused {
                     paused: !self.core.doc.timeline.paused,
                 });
             }
-            if ui.button("⏮ -1f").clicked() {
+            if ui.button("-1f").clicked() {
                 let prev = (self.core.doc.timeline.frame + ForgeRanges::TOTAL_FRAMES - 1)
                     % ForgeRanges::TOTAL_FRAMES;
                 self.pending_cmd.push(ForgeCommand::SetPaused { paused: true });
                 self.pending_cmd.push(ForgeCommand::SetFrame { frame: prev });
             }
-            if ui.button("+1f ⏭").clicked() {
+            if ui.button("+1f").clicked() {
                 let next = (self.core.doc.timeline.frame + 1) % ForgeRanges::TOTAL_FRAMES;
                 self.pending_cmd.push(ForgeCommand::SetPaused { paused: true });
                 self.pending_cmd.push(ForgeCommand::SetFrame { frame: next });
@@ -1884,30 +1952,573 @@ impl eframe::App for ForgeStudioApp {
         self.poll_live_mcp_bridge(wgpu_state);
         self.handle_global_shortcuts(&ctx);
         self.draw_top_bar(ui);
-        self.process_pending_commands(wgpu_state);
+        self.process_pending_commands(&wgpu_state.device, &wgpu_state.queue);
 
         self.core.step_frame(dt);
 
-        let mut viewer = ForgeTabViewer {
-            core: &mut self.core,
-            renderer: &mut self.renderer,
-            viewport_tex_id: self.viewport_tex_id,
-            wgpu_state,
-            pending_cmd: &mut self.pending_cmd,
-            viewport_drag_owner: &mut self.viewport_drag_owner,
-            camera_drag_start: &mut self.camera_drag_start,
-            physical_keys_down: &self.physical_keys_down,
-            bg_job: &mut self.bg_job,
-            blender_label: &self.blender_label,
-            fps: self.fps_smooth,
-            dt,
-        };
-        let dock_style = Style::from_egui(ctx.style_of(egui::Theme::Dark).as_ref());
-        DockArea::new(&mut self.dock_state)
-            .style(dock_style)
-            .show_inside(ui, &mut viewer);
+        {
+            let mut egui_r = wgpu_state.renderer.write();
+            let mut viewer = ForgeTabViewer {
+                core: &mut self.core,
+                renderer: &mut self.renderer,
+                viewport_tex_id: self.viewport_tex_id,
+                device: &wgpu_state.device,
+                queue: &wgpu_state.queue,
+                egui_renderer: &mut egui_r,
+                pending_cmd: &mut self.pending_cmd,
+                viewport_drag_owner: &mut self.viewport_drag_owner,
+                camera_drag_start: &mut self.camera_drag_start,
+                physical_keys_down: &self.physical_keys_down,
+                bg_job: &mut self.bg_job,
+                blender_label: &self.blender_label,
+                fps: self.fps_smooth,
+                dt,
+                last_viewport_rect: None,
+                rendered_tabs: None,
+            };
+            let dock_style = Style::from_egui(ctx.style_of(egui::Theme::Dark).as_ref());
+            DockArea::new(&mut self.dock_state)
+                .style(dock_style)
+                .show_inside(ui, &mut viewer);
+        }
 
-        self.process_pending_commands(wgpu_state);
+        self.process_pending_commands(&wgpu_state.device, &wgpu_state.queue);
         ctx.request_repaint();
+    }
+}
+
+/// Phase 5: Real interactive 5-dock GUI E2E verification metrics.
+#[derive(Debug, Clone)]
+pub struct GuiE2eResult {
+    pub ok: bool,
+    pub width: u32,
+    pub height: u32,
+    pub actions_verified: u32,
+    pub luma_span: u8,
+}
+
+/// Drives the REAL 5-dock `ForgeStudioApp` UI (`egui` + `egui_dock` + `egui_plot` + `ForgeRenderer` +
+/// `egui_wgpu::Renderer`) offscreen on actual GPU hardware, exercising real mouse drag orbit,
+/// IME-independent physical keyboard shortcuts, Undo/Redo, Optics 2 µm input guard, and compositing
+/// the full `width x height` Korean 5-dock IDE screenshot (`proof_18_gui_ide_e2e.png`).
+pub fn run_interactive_gui_e2e(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    core: &mut StudioCore,
+    renderer: &mut ForgeRenderer,
+    width: u32,
+    height: u32,
+    out_png: Option<&std::path::Path>,
+) -> Result<GuiE2eResult, String> {
+    let ctx = egui::Context::default();
+    configure_korean_fonts(&ctx);
+    apply_pro_dcc_theme(&ctx);
+
+    let mut egui_renderer = egui_wgpu::Renderer::new(
+        device,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        egui_wgpu::RendererOptions::default(),
+    );
+    let viewport_tex_id = egui_renderer.register_native_texture(
+        device,
+        &renderer.targets.resolve_view,
+        wgpu::FilterMode::Linear,
+    );
+
+    let mut dock_state = build_default_dock_state();
+    let mut pending_cmd: Vec<ForgeCommand> = Vec::new();
+    let mut viewport_drag_owner: Option<PointerButton> = None;
+    let mut camera_drag_start: Option<CameraState> = None;
+    let mut physical_keys_down: HashSet<Key> = HashSet::new();
+    let mut bg_job: Option<BgJobHandle> = None;
+    let blender_label = "Blender 5.3.1 (E2E)".to_string();
+    let e2e_session_path = std::env::temp_dir().join("forge_gui_e2e_session.forge.json");
+    let screen_rect = egui::Rect::from_min_size(
+        egui::pos2(0.0, 0.0),
+        egui::vec2(width as f32, height as f32),
+    );
+    let mut sim_time_s = 0.0f64;
+    let mut measured_fps = 60.0f32;
+    let mut last_wall = std::time::Instant::now();
+
+    let mut run_gui_frame = |events: Vec<egui::Event>,
+                             _modifiers: egui::Modifiers,
+                             core: &mut StudioCore,
+                             renderer: &mut ForgeRenderer|
+     -> (egui::FullOutput, Option<egui::Rect>, HashSet<DockTab>) {
+        let wall_dt = last_wall.elapsed().as_secs_f32().max(1.0 / 240.0);
+        last_wall = std::time::Instant::now();
+        measured_fps = (1.0 / wall_dt).clamp(1.0, 240.0);
+        sim_time_s += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen_rect),
+            time: Some(sim_time_s),
+            predicted_dt: 1.0 / 60.0,
+            events,
+            ..Default::default()
+        };
+        let mut vp_rect = None;
+        let mut rendered_tabs = HashSet::new();
+        let full_output = ctx.run_ui(raw, |ui| {
+            let ctx_ref = ui.ctx().clone();
+            // H-07: Invoke the EXACT shared production shortcut handler & top bar!
+            apply_global_shortcuts(&ctx_ref, core, &mut pending_cmd, &mut physical_keys_down);
+            draw_studio_top_bar(ui, core, &mut pending_cmd, &e2e_session_path, None);
+
+            for c in std::mem::take(&mut pending_cmd) {
+                let _ = core.execute(c, ActionSource::Human);
+            }
+            core.step_frame(1.0 / 60.0);
+
+            let mut viewer = ForgeTabViewer {
+                core,
+                renderer,
+                viewport_tex_id,
+                device,
+                queue,
+                egui_renderer: &mut egui_renderer,
+                pending_cmd: &mut pending_cmd,
+                viewport_drag_owner: &mut viewport_drag_owner,
+                camera_drag_start: &mut camera_drag_start,
+                physical_keys_down: &physical_keys_down,
+                bg_job: &mut bg_job,
+                blender_label: &blender_label,
+                fps: measured_fps,
+                dt: 1.0 / 60.0,
+                last_viewport_rect: None,
+                rendered_tabs: Some(&mut rendered_tabs),
+            };
+            let dock_style = Style::from_egui(ctx_ref.style_of(egui::Theme::Dark).as_ref());
+            DockArea::new(&mut dock_state)
+                .style(dock_style)
+                .show_inside(ui, &mut viewer);
+            vp_rect = viewer.last_viewport_rect;
+
+            for c in std::mem::take(&mut pending_cmd) {
+                let _ = core.execute(c, ActionSource::Human);
+            }
+        });
+        for (id, deltas) in &full_output.textures_delta.set {
+            for image_delta in deltas {
+                egui_renderer.update_texture(device, queue, *id, image_delta);
+            }
+        }
+        for id in &full_output.textures_delta.free {
+            egui_renderer.free_texture(id);
+        }
+        (full_output, vp_rect, rendered_tabs)
+    };
+
+    let mut actions_verified = 0u32;
+
+    // Reset to clean default state for deterministic GUI E2E
+    core.execute(
+        ForgeCommand::Batch {
+            label: "GUI E2E Reset".into(),
+            commands: vec![
+                ForgeCommand::SetShadingMode {
+                    mode: ShadingMode::StandardPbr,
+                },
+                ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::Select,
+                },
+                ForgeCommand::SetNavPreset {
+                    preset: NavPreset::Unity,
+                },
+                ForgeCommand::SetPaused { paused: true },
+                ForgeCommand::SetClip {
+                    clip: MotionClipId::IdleBreath,
+                },
+                ForgeCommand::SetFrame { frame: 0 },
+                ForgeCommand::SetCamera {
+                    camera: CameraState {
+                        yaw_deg: 16.0,
+                        pitch_deg: 5.0,
+                        radius: 2.90,
+                        target: [0.0, 0.80, 0.0],
+                        fov_y_deg: 36.0,
+                    },
+                },
+            ],
+        },
+        ActionSource::System,
+    )?;
+
+    // Action 1: Initial 5-dock layout & verify ALL 4 active dock panes + viewport Rect rendered (H-07)
+    let (out1, vp_rect1, tabs1) = run_gui_frame(vec![], egui::Modifiers::NONE, core, renderer);
+    let vp_rect = vp_rect1.ok_or("GUI E2E: viewport dock rect not produced")?;
+    let required_tabs = [
+        DockTab::Outliner,
+        DockTab::Viewport,
+        DockTab::TimelineWaveform,
+        DockTab::InspectorSoft,
+    ];
+    let missing_tabs: Vec<DockTab> = required_tabs
+        .iter()
+        .copied()
+        .filter(|t| !tabs1.contains(t))
+        .collect();
+    if vp_rect.width() < 300.0
+        || vp_rect.height() < 200.0
+        || out1.shapes.len() < 40
+        || !missing_tabs.is_empty()
+    {
+        return Err(format!(
+            "GUI E2E layout invalid: vp_rect={vp_rect:?} shapes={} missing_tabs={missing_tabs:?}",
+            out1.shapes.len()
+        ));
+    }
+    actions_verified += 1;
+
+    // Action 2: Real Unity RMB drag orbit on center 3D viewport -> yaw changes & commits to Undo stack!
+    let vp_center = vp_rect.center();
+    let yaw_before = core.camera.state.yaw_deg;
+    let undo_before_orbit = core.stack.undo_len();
+    let _ = run_gui_frame(
+        vec![
+            egui::Event::PointerMoved(vp_center),
+            egui::Event::PointerButton {
+                pos: vp_center,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    let drag_end = egui::pos2(vp_center.x + 80.0, vp_center.y - 25.0);
+    let _ = run_gui_frame(
+        vec![egui::Event::PointerMoved(drag_end)],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    let _ = run_gui_frame(
+        vec![egui::Event::PointerButton {
+            pos: drag_end,
+            button: PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    if (core.camera.state.yaw_deg - yaw_before).abs() < 1.0
+        || core.stack.undo_len() <= undo_before_orbit
+    {
+        return Err(format!(
+            "GUI E2E RMB orbit failed: yaw {} -> {}, undo {} -> {}",
+            yaw_before,
+            core.camera.state.yaw_deg,
+            undo_before_orbit,
+            core.stack.undo_len()
+        ));
+    }
+    actions_verified += 1;
+
+    // Action 3: IME-independent physical `[Space]` toggles timeline pause
+    let paused_before = core.doc.timeline.paused;
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::Space,
+            physical_key: Some(Key::Space),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    if core.doc.timeline.paused == paused_before {
+        return Err("GUI E2E Space key did not toggle pause".into());
+    }
+    actions_verified += 1;
+
+    // Action 4: Physical `[W]` switches active tool to `ViewportTool::Poke`
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::W,
+            physical_key: Some(Key::W),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    if core.doc.viewport.active_tool != ViewportTool::Poke {
+        return Err(format!(
+            "GUI E2E [W] key did not select Poke tool: {:?}",
+            core.doc.viewport.active_tool
+        ));
+    }
+    actions_verified += 1;
+
+    // Action 5: `[Ctrl+Z]` Undo restores Select tool
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::Z,
+            physical_key: Some(Key::Z),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        egui::Modifiers::CTRL,
+        core,
+        renderer,
+    );
+    if core.doc.viewport.active_tool != ViewportTool::Select {
+        return Err(format!(
+            "GUI E2E Ctrl+Z did not restore Select tool: {:?}",
+            core.doc.viewport.active_tool
+        ));
+    }
+    actions_verified += 1;
+
+    // Action 6: `[Ctrl+Y]` Redo restores Poke tool
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::Y,
+            physical_key: Some(Key::Y),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        egui::Modifiers::CTRL,
+        core,
+        renderer,
+    );
+    if core.doc.viewport.active_tool != ViewportTool::Poke {
+        return Err(format!(
+            "GUI E2E Ctrl+Y did not restore Poke tool: {:?}",
+            core.doc.viewport.active_tool
+        ));
+    }
+    actions_verified += 1;
+
+    // Action 7: Optics 2 µm input guard (`[F]` resets optical pan without moving character camera)
+    let saved_cam = core.camera.state.clone();
+    let mut op_st = core.doc.optics.clone();
+    op_st.enabled = true;
+    op_st.span_mm = 0.002;
+    op_st.pan_mm = [12.5, -6.0, 0.0];
+    core.execute(
+        ForgeCommand::SetOpticsState { optics: op_st },
+        ActionSource::Human,
+    )?;
+    let _ = run_gui_frame(
+        vec![egui::Event::Key {
+            key: Key::F,
+            physical_key: Some(Key::F),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        egui::Modifiers::NONE,
+        core,
+        renderer,
+    );
+    if core.doc.optics.pan_mm[0].abs() > 1e-4 || core.camera.state != saved_cam {
+        return Err("GUI E2E Optics [F] guard failed".into());
+    }
+    actions_verified += 1;
+
+    // Action 8: Restore PBR showcase pose, settle 2 frames, and GPU-composite the FULL 1600x960 5-dock IDE!
+    let mut op_off = core.doc.optics.clone();
+    op_off.enabled = false;
+    core.execute(
+        ForgeCommand::Batch {
+            label: "GUI E2E Showcase Capture".into(),
+            commands: vec![
+                ForgeCommand::SetOpticsState { optics: op_off },
+                ForgeCommand::SetActiveTool {
+                    tool: ViewportTool::Select,
+                },
+                ForgeCommand::SetShadingMode {
+                    mode: ShadingMode::StandardPbr,
+                },
+                ForgeCommand::SetPaused { paused: false },
+                ForgeCommand::SetCamera {
+                    camera: CameraState {
+                        yaw_deg: 18.0,
+                        pitch_deg: 5.0,
+                        radius: 2.85,
+                        target: [0.0, 0.80, 0.0],
+                        fov_y_deg: 36.0,
+                    },
+                },
+            ],
+        },
+        ActionSource::System,
+    )?;
+    let _ = run_gui_frame(vec![], egui::Modifiers::NONE, core, renderer);
+    let (final_out, _, _) = run_gui_frame(vec![], egui::Modifiers::NONE, core, renderer);
+
+    // Composite final egui FullOutput (including live 3D Alet viewport texture!) via real `egui_wgpu::Renderer`
+    let clipped = ctx.tessellate(final_out.shapes, 1.0);
+    let screen_desc = egui_wgpu::ScreenDescriptor {
+        size_in_pixels: [width, height],
+        pixels_per_point: 1.0,
+    };
+
+    let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("gui_e2e_target"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("gui_e2e_encoder"),
+    });
+    egui_renderer.update_buffers(device, queue, &mut enc, &clipped, &screen_desc);
+    {
+        let rpass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("gui_e2e_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                        r: 0.08,
+                        g: 0.09,
+                        b: 0.11,
+                        a: 1.0,
+                    }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        egui_renderer.render(&mut rpass.forget_lifetime(), &clipped, &screen_desc);
+    }
+
+    let unpadded_bpr = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+    let staging = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("gui_e2e_readback"),
+        size: (padded_bpr * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(std::iter::once(enc.finish()));
+
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .map_err(|e| format!("gui e2e readback recv: {e}"))?
+        .map_err(|e| format!("gui e2e map_async: {e:?}"))?;
+    let mapped = slice.get_mapped_range().map_err(|e| format!("map range: {e:?}"))?;
+    let mut rgba = Vec::with_capacity((unpadded_bpr * height) as usize);
+    for row in 0..height as usize {
+        let st = row * padded_bpr as usize;
+        rgba.extend_from_slice(&mapped[st..st + unpadded_bpr as usize]);
+    }
+    drop(mapped);
+    staging.unmap();
+
+    let (mut lo, mut hi) = (255u8, 0u8);
+    for px in rgba.chunks_exact(4) {
+        let y = (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32)
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        lo = lo.min(y);
+        hi = hi.max(y);
+    }
+    let luma_span = hi.saturating_sub(lo);
+    if luma_span < 64 {
+        return Err(format!("GUI E2E rendered image too flat: luma_span={luma_span}"));
+    }
+    if let Some(p) = out_png {
+        if let Some(parent) = p.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        image::save_buffer(p, &rgba, width, height, image::ColorType::Rgba8)
+            .map_err(|e| format!("save GUI E2E PNG failed: {e}"))?;
+    }
+    actions_verified += 1;
+
+    Ok(GuiE2eResult {
+        ok: actions_verified == 8 && luma_span >= 64,
+        width,
+        height,
+        actions_verified,
+        luma_span,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_gui_e2e_5dock_ide_and_input_controls_pass() {
+        let (device, queue, adapter_name, backend_name) =
+            forge_render::create_headless_gpu().expect("headless GPU for GUI E2E");
+        let mut core = StudioCore::new_with_fallback(adapter_name, backend_name);
+        let mut renderer = ForgeRenderer::new(&device, &queue, 1024, 640);
+        renderer.upload_actor(&device, &queue, &core.sim.actor);
+        core.actor_dirty_for_gpu = false;
+
+        let td = tempfile::tempdir().expect("tempdir");
+        let out_png = td.path().join("gui_e2e_test.png");
+        let res = run_interactive_gui_e2e(
+            &device,
+            &queue,
+            &mut core,
+            &mut renderer,
+            1280,
+            768,
+            Some(&out_png),
+        )
+        .expect("interactive GUI E2E must succeed");
+        assert!(res.ok);
+        assert_eq!(res.actions_verified, 8);
+        assert!(res.luma_span >= 64);
+        assert!(out_png.is_file());
     }
 }

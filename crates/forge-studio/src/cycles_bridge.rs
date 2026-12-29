@@ -58,6 +58,8 @@ pub struct CyclesExportStats {
     pub vertices: usize,
     pub triangles: usize,
     pub nan_count: u32,
+    pub exported_vertex_alphas: std::collections::HashMap<String, Vec<f32>>,
+    pub material_has_vertex_alpha: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +123,8 @@ pub struct SnapshotSubmesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<[f32; 2]>,
+    /// P5-5: Per-vertex `COLOR_0.a` alpha propagated to Blender Cycles `ForgeColorAlpha` attribute!
+    pub vertex_alphas: Vec<f32>,
     pub indices: Vec<u32>,
 }
 
@@ -210,12 +214,24 @@ impl PosedSceneSnapshot {
                     }
                 })
                 .collect();
+            let vertex_alphas: Vec<f32> = (0..def.positions.len())
+                .map(|vi| {
+                    let a = sm.base_colors.get(vi).map(|c| c[3]).unwrap_or(1.0);
+                    if a.is_finite() {
+                        a.clamp(0.0, 1.0)
+                    } else {
+                        nan_count = nan_count.saturating_add(1);
+                        1.0
+                    }
+                })
+                .collect();
             submeshes.push(SnapshotSubmesh {
                 name: format!("submesh_{si}_{}", sanitize_ident(&sm.name)),
                 material_index: sm.material_index.min(materials.len() - 1),
                 positions,
                 normals,
                 uvs,
+                vertex_alphas,
                 indices: sm.indices.clone(),
             });
         }
@@ -274,6 +290,17 @@ impl PosedSceneSnapshot {
                         }
                     })
                     .collect();
+                let vertex_alphas: Vec<f32> = (0..sm.base_positions.len())
+                    .map(|vi| {
+                        let a = sm.base_colors.get(vi).map(|c| c[3]).unwrap_or(1.0);
+                        if a.is_finite() {
+                            a.clamp(0.0, 1.0)
+                        } else {
+                            nan_count = nan_count.saturating_add(1);
+                            1.0
+                        }
+                    })
+                    .collect();
                 let mat_i = (base_mat_idx + sm.material_index).min(materials.len() - 1);
                 submeshes.push(SnapshotSubmesh {
                     name: format!("weapon_{si}_{}", sanitize_ident(&sm.name)),
@@ -281,6 +308,7 @@ impl PosedSceneSnapshot {
                     positions,
                     normals,
                     uvs,
+                    vertex_alphas,
                     indices: sm.indices.clone(),
                 });
             }
@@ -496,17 +524,49 @@ pub fn export_snapshot_obj(
     let mut total_tris = 0usize;
     // M-02: Count ONLY export-stage additional non-finite values so callers never double-count `snap.nan_count`!
     let mut export_nan_count = 0u32;
+    let mut exported_vertex_alphas: std::collections::HashMap<String, Vec<f32>> =
+        std::collections::HashMap::new();
+    let mut material_has_vertex_alpha = vec![false; snap.materials.len()];
 
     for sm in &snap.submeshes {
         if sm.positions.is_empty() || sm.indices.len() < 3 {
             continue;
         }
+        let n_v = sm.positions.len();
+        // H-06: Compact each submesh strictly to referenced vertices in deterministic order so
+        // Blender 5.x `wm.obj_import` (which drops unreferenced vertices!) ALWAYS matches
+        // `len(mesh.vertices) == len(exported_vertex_alphas[sm.name])` 1:1!
+        let mut used = vec![false; n_v];
+        let mut valid_tris: Vec<[usize; 3]> = Vec::with_capacity(sm.indices.len() / 3);
+        for tri in sm.indices.chunks_exact(3) {
+            let a = tri[0] as usize;
+            let b = tri[1] as usize;
+            let c = tri[2] as usize;
+            if a < n_v && b < n_v && c < n_v && a != b && b != c && a != c {
+                used[a] = true;
+                used[b] = true;
+                used[c] = true;
+                valid_tris.push([a, b, c]);
+            }
+        }
+        if valid_tris.is_empty() {
+            continue;
+        }
+        let mut old_to_new: Vec<Option<usize>> = vec![None; n_v];
+        let mut compact_indices: Vec<usize> = Vec::new();
+        for (oi, &u) in used.iter().enumerate() {
+            if u {
+                old_to_new[oi] = Some(compact_indices.len());
+                compact_indices.push(oi);
+            }
+        }
+        let n_compact = compact_indices.len();
+
         let mat_name = &snap.materials[sm.material_index].name;
         writeln!(w, "o {}", sm.name).map_err(|e| e.to_string())?;
         writeln!(w, "usemtl {mat_name}").map_err(|e| e.to_string())?;
-        let n_v = sm.positions.len();
-        for i in 0..n_v {
-            let bp = forge_to_blender_pos(sm.positions[i]);
+        for &oi in &compact_indices {
+            let bp = forge_to_blender_pos(sm.positions[oi]);
             if !bp[0].is_finite() || !bp[1].is_finite() || !bp[2].is_finite() {
                 export_nan_count = export_nan_count.saturating_add(1);
                 writeln!(w, "v 0 0 0").map_err(|e| e.to_string())?;
@@ -515,8 +575,8 @@ pub fn export_snapshot_obj(
                     .map_err(|e| e.to_string())?;
             }
         }
-        for i in 0..n_v {
-            let uv = sm.uvs.get(i).copied().unwrap_or([0.0, 0.0]);
+        for &oi in &compact_indices {
+            let uv = sm.uvs.get(oi).copied().unwrap_or([0.0, 0.0]);
             // Flip V for standard OBJ/Blender bottom-left UV origin
             let u = if uv[0].is_finite() {
                 uv[0]
@@ -532,8 +592,8 @@ pub fn export_snapshot_obj(
             };
             writeln!(w, "vt {:.6} {:.6}", u, v).map_err(|e| e.to_string())?;
         }
-        for i in 0..n_v {
-            let raw_n = sm.normals.get(i).copied().unwrap_or(Vec3::Y);
+        for &oi in &compact_indices {
+            let raw_n = sm.normals.get(oi).copied().unwrap_or(Vec3::Y);
             if !raw_n.is_finite() {
                 export_nan_count = export_nan_count.saturating_add(1);
             }
@@ -541,21 +601,40 @@ pub fn export_snapshot_obj(
             writeln!(w, "vn {:.6} {:.6} {:.6}", bn[0], bn[1], bn[2])
                 .map_err(|e| e.to_string())?;
         }
-        for tri in sm.indices.chunks_exact(3) {
-            let a = tri[0] as usize;
-            let b = tri[1] as usize;
-            let c = tri[2] as usize;
-            if a < n_v && b < n_v && c < n_v {
-                let ia = v_offset + a;
-                let ib = v_offset + b;
-                let ic = v_offset + c;
-                writeln!(w, "f {ia}/{ia}/{ia} {ib}/{ib}/{ib} {ic}/{ic}/{ic}")
-                    .map_err(|e| e.to_string())?;
-                total_tris += 1;
+        // M-08 + H-06: Preserve compacted vertex alphas whenever ANY vertex has `alpha < 1.0`
+        // (never omitting near-1 values like `0.9995` that cross `alpha_cutoff` with `base_alpha`!)
+        let mut compacted_alphas = Vec::with_capacity(n_compact);
+        let mut any_non_unit_alpha = false;
+        for &oi in &compact_indices {
+            let a = sm.vertex_alphas.get(oi).copied().unwrap_or(1.0);
+            let safe_a = if a.is_finite() {
+                a.clamp(0.0, 1.0)
+            } else {
+                export_nan_count = export_nan_count.saturating_add(1);
+                1.0
+            };
+            if safe_a < 1.0 {
+                any_non_unit_alpha = true;
             }
+            compacted_alphas.push(safe_a);
         }
-        v_offset += n_v;
-        total_verts += n_v;
+        if any_non_unit_alpha {
+            if let Some(slot) = material_has_vertex_alpha.get_mut(sm.material_index) {
+                *slot = true;
+            }
+            exported_vertex_alphas.insert(sm.name.clone(), compacted_alphas);
+        }
+
+        for [a, b, c] in valid_tris {
+            let ia = v_offset + old_to_new[a].unwrap();
+            let ib = v_offset + old_to_new[b].unwrap();
+            let ic = v_offset + old_to_new[c].unwrap();
+            writeln!(w, "f {ia}/{ia}/{ia} {ib}/{ib}/{ib} {ic}/{ic}/{ic}")
+                .map_err(|e| e.to_string())?;
+            total_tris += 1;
+        }
+        v_offset += n_compact;
+        total_verts += n_compact;
     }
     w.flush().map_err(|e| e.to_string())?;
 
@@ -565,6 +644,8 @@ pub fn export_snapshot_obj(
             vertices: total_verts,
             triangles: total_tris,
             nan_count: export_nan_count,
+            exported_vertex_alphas,
+            material_has_vertex_alpha,
         },
     ))
 }
@@ -661,6 +742,28 @@ for obj in bpy.context.scene.objects:
         for poly in mesh.polygons:
             poly.use_smooth = True
 
+# P5-5 + H-06: Attach per-vertex `COLOR_0.a` (`ForgeColorAlpha`) strictly verified 1:1 against imported vertices
+v_alpha_map = params.get("vertex_alphas", {})
+if v_alpha_map:
+    matched_objs = 0
+    for obj in bpy.data.objects:
+        if obj.type == "MESH" and obj.name in v_alpha_map:
+            alphas = v_alpha_map[obj.name]
+            mesh = obj.data
+            if len(alphas) != len(mesh.vertices):
+                raise RuntimeError(
+                    f"ForgeColorAlpha vertex count mismatch on {obj.name}: exported={len(alphas)} vs blender={len(mesh.vertices)}"
+                )
+            ca = mesh.color_attributes.new(name="ForgeColorAlpha", type="FLOAT_COLOR", domain="POINT")
+            for vi, a in enumerate(alphas):
+                av = max(0.0, min(1.0, float(a)))
+                ca.data[vi].color = (1.0, 1.0, 1.0, av)
+            matched_objs += 1
+    if matched_objs != len(v_alpha_map):
+        raise RuntimeError(
+            f"ForgeColorAlpha object match mismatch: matched={matched_objs} vs expected={len(v_alpha_map)}"
+        )
+
 mat_meta = params.get("materials", {})
 for mat in bpy.data.materials:
     if not mat.use_nodes or not mat.node_tree:
@@ -669,13 +772,14 @@ for mat in bpy.data.materials:
     bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
     if bsdf is None:
         continue
-    # M-03: Apply exact per-material alpha metadata (`alpha_cutoff` / `alpha_blend` / `base_alpha`) from Forge!
+    # M-03 + P5-5: Apply exact per-material alpha metadata + optional `ForgeColorAlpha` vertex alpha!
     base_inp = bsdf.inputs.get("Base Color")
     alpha_inp = bsdf.inputs.get("Alpha")
     info = mat_meta.get(mat.name, {})
     alpha_cutoff = float(info.get("alpha_cutoff", -1.0))
     alpha_blend = bool(info.get("alpha_blend", False))
     base_alpha = float(info.get("base_alpha", 1.0))
+    has_vert_alpha = bool(info.get("has_vertex_alpha", False))
     if alpha_inp:
         for lnk in list(alpha_inp.links):
             nt.links.remove(lnk)
@@ -687,28 +791,45 @@ for mat in bpy.data.materials:
             src_tex = cand
     if alpha_inp:
         clamped_base = max(0.0, min(1.0, base_alpha))
-        if alpha_cutoff >= 0.0:
+        if alpha_cutoff >= 0.0 or alpha_blend:
+            cur_sock = None
             if src_tex is not None:
                 mul_node = nt.nodes.new("ShaderNodeMath")
                 mul_node.operation = "MULTIPLY"
                 mul_node.inputs[1].default_value = clamped_base
                 nt.links.new(src_tex.outputs["Alpha"], mul_node.inputs[0])
-                cutoff_node = nt.nodes.new("ShaderNodeMath")
-                cutoff_node.operation = "GREATER_THAN"
-                cutoff_node.inputs[1].default_value = alpha_cutoff - 1.0e-6
-                nt.links.new(mul_node.outputs["Value"], cutoff_node.inputs[0])
-                nt.links.new(cutoff_node.outputs["Value"], alpha_inp)
+                cur_sock = mul_node.outputs["Value"]
+            if has_vert_alpha:
+                va_node = nt.nodes.new("ShaderNodeAttribute")
+                va_node.attribute_name = "ForgeColorAlpha"
+                va_mul = nt.nodes.new("ShaderNodeMath")
+                va_mul.operation = "MULTIPLY"
+                if cur_sock is not None:
+                    nt.links.new(cur_sock, va_mul.inputs[0])
+                else:
+                    va_mul.inputs[0].default_value = clamped_base
+                nt.links.new(va_node.outputs["Alpha"], va_mul.inputs[1])
+                cur_sock = va_mul.outputs["Value"]
+            if alpha_cutoff >= 0.0:
+                if cur_sock is not None:
+                    # M-08: Exact match to `character.wgsl` (`if (out_alpha < alpha_cutoff) discard;`)
+                    # i.e. keep iff `!(cur_sock < alpha_cutoff)` == `1.0 - LESS_THAN(cur_sock, alpha_cutoff)`!
+                    lt_node = nt.nodes.new("ShaderNodeMath")
+                    lt_node.operation = "LESS_THAN"
+                    lt_node.inputs[1].default_value = alpha_cutoff
+                    nt.links.new(cur_sock, lt_node.inputs[0])
+                    inv_node = nt.nodes.new("ShaderNodeMath")
+                    inv_node.operation = "SUBTRACT"
+                    inv_node.inputs[0].default_value = 1.0
+                    nt.links.new(lt_node.outputs["Value"], inv_node.inputs[1])
+                    nt.links.new(inv_node.outputs["Value"], alpha_inp)
+                else:
+                    alpha_inp.default_value = 1.0 if clamped_base >= alpha_cutoff else 0.0
             else:
-                alpha_inp.default_value = 1.0 if clamped_base >= alpha_cutoff else 0.0
-        elif alpha_blend:
-            if src_tex is not None:
-                mul_node = nt.nodes.new("ShaderNodeMath")
-                mul_node.operation = "MULTIPLY"
-                mul_node.inputs[1].default_value = clamped_base
-                nt.links.new(src_tex.outputs["Alpha"], mul_node.inputs[0])
-                nt.links.new(mul_node.outputs["Value"], alpha_inp)
-            else:
-                alpha_inp.default_value = clamped_base
+                if cur_sock is not None:
+                    nt.links.new(cur_sock, alpha_inp)
+                else:
+                    alpha_inp.default_value = clamped_base
     lname = mat.name.lower()
     if any(k in lname for k in ("skin", "body", "head", "face")) and "eye" not in lname:
         if "Subsurface Weight" in bsdf.inputs:
@@ -848,14 +969,20 @@ pub fn render_snapshot_cycles_cancellable(
     std::fs::write(&script_path, BLENDER_CYCLES_DRIVER_PY)
         .map_err(|e| CyclesError::msg(format!("write Cycles driver script failed: {e}")))?;
 
+    let mut v_alpha_map = serde_json::Map::new();
+    for (name, alphas) in &stats.exported_vertex_alphas {
+        v_alpha_map.insert(name.clone(), json!(alphas));
+    }
+
     let mut mat_map = serde_json::Map::new();
-    for m in &snap.materials {
+    for (mi, m) in snap.materials.iter().enumerate() {
         mat_map.insert(
             m.name.clone(),
             json!({
                 "alpha_blend": m.alpha_blend,
                 "alpha_cutoff": m.alpha_cutoff,
                 "base_alpha": m.base_color[3].clamp(0.0, 1.0),
+                "has_vertex_alpha": stats.material_has_vertex_alpha.get(mi).copied().unwrap_or(false),
             }),
         );
     }
@@ -873,6 +1000,7 @@ pub fn render_snapshot_cycles_cancellable(
         "camera_eye": forge_to_blender_pos(snap.camera_eye),
         "camera_target": forge_to_blender_pos(snap.camera_target),
         "materials": Value::Object(mat_map),
+        "vertex_alphas": Value::Object(v_alpha_map),
     }))
     .map_err(|e| CyclesError::msg(e.to_string()))?;
     std::fs::write(&params_path, params_json)
@@ -1375,5 +1503,87 @@ mod tests {
             "expected export-stage NaN rejection with nan_count>=1, got: {exp_err} (nans={})",
             exp_err.nan_count
         );
+    }
+
+    #[test]
+    fn cycles_vertex_alpha_compacts_unused_vertices_and_matches_exact_cutoff_in_blender() {
+        // H-06 + M-08: Construct a 4-vertex mesh where vertex 1 is UNUSED (triangle references 0, 2, 3),
+        // with `vertex_alpha = 0.9995` and `base_alpha = 0.5`, `alpha_cutoff = 0.5` -> effective alpha
+        // `0.49975 < 0.5` MUST be preserved (NOT dropped at `0.999`), compacted to 3 vertices to match
+        // Blender 5.3 OBJ import 1:1, and cleanly cut out in a real Blender Cycles render!
+        let make_snap = |v_alpha: f32| PosedSceneSnapshot {
+            actor_name: "vert_alpha_probe".into(),
+            submeshes: vec![SnapshotSubmesh {
+                name: "cutout_tri".into(),
+                material_index: 0,
+                positions: vec![
+                    Vec3::new(-0.6, 0.2, 0.0),
+                    Vec3::new(9.0, 9.0, 9.0), // UNUSED vertex 1!
+                    Vec3::new(0.6, 0.2, 0.0),
+                    Vec3::new(0.0, 1.4, 0.0),
+                ],
+                normals: vec![Vec3::Z; 4],
+                uvs: vec![[0.0, 0.0], [0.5, 0.5], [1.0, 0.0], [0.5, 1.0]],
+                vertex_alphas: vec![v_alpha, 0.1, v_alpha, v_alpha],
+                indices: vec![0, 2, 3],
+            }],
+            materials: vec![SnapshotMaterial {
+                name: "mat_cutout".into(),
+                base_color: [1.0, 1.0, 1.0, 0.5002],
+                metallic: 0.0,
+                roughness: 0.5,
+                alpha_blend: false,
+                alpha_cutoff: 0.5,
+                albedo_rgba: None,
+            }],
+            camera_eye: Vec3::new(0.0, 0.8, 2.2),
+            camera_target: Vec3::new(0.0, 0.8, 0.0),
+            camera_fov_y_deg: 40.0,
+            exposure: 1.0,
+            nan_count: 0,
+        };
+
+        // L2-03: BOTH cut (`0.9990 * 0.5002 = 0.49970 < 0.5`) AND keep (`0.9998 * 0.5002 = 0.50010 >= 0.5`)
+        // have vertex alpha strictly `< 1.0`, guaranteeing BOTH branches exercise the real `ForgeColorAlpha`
+        // Cycles Attribute node graph rather than constant-alpha fast path!
+        let snap_cut = make_snap(0.9990);
+        let snap_keep = make_snap(0.9998);
+        let td = tempfile::tempdir().expect("tempdir");
+        let (_obj_cut, stats_cut) = export_snapshot_obj(&snap_cut, td.path()).expect("export cut obj");
+        assert_eq!(stats_cut.vertices, 3, "H-06: unused vertex must be compacted out of OBJ");
+        assert_eq!(stats_cut.triangles, 1);
+        assert!(stats_cut.material_has_vertex_alpha[0], "M-08: 0.9990 < 1.0 must NOT be omitted");
+        let alphas = stats_cut
+            .exported_vertex_alphas
+            .get("cutout_tri")
+            .expect("compacted vertex alphas");
+        assert_eq!(alphas.len(), 3, "H-06: exported vertex alpha count must match compacted 3 verts");
+        assert!((alphas[0] - 0.9990).abs() < 1e-6);
+
+        let td_keep = tempfile::tempdir().expect("tempdir keep");
+        let (_obj_keep, stats_keep) =
+            export_snapshot_obj(&snap_keep, td_keep.path()).expect("export keep obj");
+        assert!(
+            stats_keep.material_has_vertex_alpha[0],
+            "L2-03: keep branch (0.9998 < 1.0) must ALSO exercise real ForgeColorAlpha attribute path"
+        );
+
+        // If Blender 5.x is installed locally, verify REAL Cycles render executes with zero vertex-count
+        // mismatch error AND `0.9990 * 0.5002 (<0.5)` is discarded while `0.9998 * 0.5002 (>=0.5)` stays visible!
+        if find_blender_executable().is_some() {
+            let cut_out = "Captures/_test_cycles_va_cut.png";
+            let keep_out = "Captures/_test_cycles_va_keep.png";
+            let r_cut = render_snapshot_cycles(&snap_cut, cut_out, 160, 120, 4)
+                .expect("Cycles render with unused vertex + 0.9990 vertex alpha must succeed");
+            let r_keep = render_snapshot_cycles(&snap_keep, keep_out, 160, 120, 4)
+                .expect("Cycles render with 0.9998 vertex alpha must succeed");
+            let _ = std::fs::remove_file(cut_out);
+            let _ = std::fs::remove_file(keep_out);
+            assert!(
+                r_keep.luma_span > r_cut.luma_span + 15,
+                "L2-03: 0.9990*0.5002 (<0.5) must be cut out (span={}) while 0.9998*0.5002 (>=0.5) stays visible (span={})",
+                r_cut.luma_span, r_keep.luma_span
+            );
+        }
     }
 }

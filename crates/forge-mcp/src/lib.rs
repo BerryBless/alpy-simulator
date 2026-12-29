@@ -254,4 +254,230 @@ mod tests {
             "expected StreamableHttp rejection message, got: {e_http}"
         );
     }
+
+    #[test]
+    fn ext_mcp_host_cancellation_joins_io_threads_cleanly() {
+        use forge_core::{ExternalMcpConfig, ExternalMcpTransport};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        // Spawn a silent direct child process (no shell grandchild, no stdout noise!) that sleeps 5s,
+        // then flip `cancel` after 120ms so `ChildGuard` kills/reaps it AND `IoThreadsGuard` joins both I/O threads immediately!
+        let cfg = ExternalMcpConfig {
+            name: "cancel_probe".into(),
+            transport: ExternalMcpTransport::Stdio,
+            command: if cfg!(windows) {
+                "powershell.exe".into()
+            } else {
+                "sleep".into()
+            },
+            args: if cfg!(windows) {
+                vec![
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    "Start-Sleep -Seconds 5".into(),
+                ]
+            } else {
+                vec!["5".into()]
+            },
+            endpoint_url: None,
+            enabled: true,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c_flip = std::sync::Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            c_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let t0 = std::time::Instant::now();
+        let err = ExternalMcpHost::call_tool_cancellable(
+            &cfg,
+            "ping",
+            json!({}),
+            Duration::from_secs(10),
+            Some(&cancel),
+        )
+        .expect_err("cancelled call must return error");
+        let elapsed = t0.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "cancellation + thread join took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn ext_mcp_host_cancellation_kills_grandchild_process_tree_without_hanging() {
+        use forge_core::{ExternalMcpConfig, ExternalMcpTransport};
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        // H-05: Spawn a shell parent that spawns a sleeping grandchild inheriting stdout pipe!
+        // `ChildGuard` must terminate the entire process tree (`/T /F` on Windows) so `IoThreadsGuard`
+        // joins both I/O threads immediately instead of hanging for 15 seconds!
+        let cfg = ExternalMcpConfig {
+            name: "grandchild_cancel_probe".into(),
+            transport: ExternalMcpTransport::Stdio,
+            command: if cfg!(windows) {
+                "cmd.exe".into()
+            } else {
+                "sh".into()
+            },
+            args: if cfg!(windows) {
+                vec![
+                    "/C".into(),
+                    "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 15"
+                        .into(),
+                ]
+            } else {
+                vec!["-c".into(), "sleep 15".into()]
+            },
+            endpoint_url: None,
+            enabled: true,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c_flip = std::sync::Arc::clone(&cancel);
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(180));
+            c_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let t0 = std::time::Instant::now();
+        let err = ExternalMcpHost::call_tool_cancellable(
+            &cfg,
+            "ping",
+            json!({}),
+            Duration::from_secs(15),
+            Some(&cancel),
+        )
+        .expect_err("cancelled grandchild call must return error");
+        let elapsed = t0.elapsed();
+        flipper.join().unwrap();
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "H-05: grandchild process tree leaked pipe and delayed teardown: {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ext_mcp_host_cancellation_reaps_orphaned_grandchild_after_parent_exits() {
+        use forge_core::{ExternalMcpConfig, ExternalMcpTransport};
+        use std::process::Command;
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        // H2-03: Direct child (`cmd.exe`) spawns an orphaned sleeping grandchild inheriting stdout
+        // (`start /B "" powershell.exe ...`) and IMMEDIATELY exits BEFORE cancellation fires!
+        // `ChildGuard` + `IoThreadsGuard` must still hunt down and terminate the orphaned grandchild
+        // with ZERO surviving grandchild processes immediately after cancellation returns!
+        let tag = format!(
+            "FORGE_ORPHAN_PROBE_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        );
+        let cfg = ExternalMcpConfig {
+            name: "orphaned_grandchild_probe".into(),
+            transport: ExternalMcpTransport::Stdio,
+            command: "powershell.exe".into(),
+            args: vec![
+                "-NoProfile".into(),
+                "-NonInteractive".into(),
+                "-Command".into(),
+                format!(
+                    "Start-Process -FilePath powershell.exe -ArgumentList @('-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 20; $x=\"{tag}\"') -NoNewWindow; exit 0"
+                ),
+            ],
+            endpoint_url: None,
+            enabled: true,
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let c_flip = std::sync::Arc::clone(&cancel);
+        let tag_for_probe = tag.clone();
+        let saw_alive = std::sync::Arc::new(AtomicBool::new(false));
+        let saw_alive_bg = std::sync::Arc::clone(&saw_alive);
+        let cancel_instant = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+        let cancel_instant_bg = std::sync::Arc::clone(&cancel_instant);
+        let flipper = std::thread::spawn(move || {
+            for _ in 0..30 {
+                std::thread::sleep(Duration::from_millis(120));
+                let out = Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        &format!(
+                            "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -eq 'powershell.exe' -and $_.CommandLine -like '*Start-Sleep -Seconds 20*{tag_for_probe}*' }}).Count"
+                        ),
+                    ])
+                    .output();
+                if let Ok(o) = out
+                    && String::from_utf8_lossy(&o.stdout).trim().parse::<usize>().unwrap_or(0) >= 1
+                {
+                    saw_alive_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+            }
+            *cancel_instant_bg.lock().unwrap() = Some(std::time::Instant::now());
+            c_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let err = ExternalMcpHost::call_tool_cancellable(
+            &cfg,
+            "ping",
+            json!({}),
+            Duration::from_secs(20),
+            Some(&cancel),
+        )
+        .expect_err("cancelled orphaned grandchild call must return error");
+        let done_at = std::time::Instant::now();
+        flipper.join().unwrap();
+        let teardown_elapsed = cancel_instant
+            .lock()
+            .unwrap()
+            .map(|t| done_at.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO);
+        assert!(
+            saw_alive.load(std::sync::atomic::Ordering::SeqCst),
+            "H2-03 test setup: orphaned grandchild never became observable before cancel"
+        );
+        assert!(
+            err.contains("cancelled"),
+            "expected cancellation error, got: {err}"
+        );
+        assert!(
+            teardown_elapsed < Duration::from_secs(4),
+            "H2-03: orphaned grandchild teardown took too long after cancel: {teardown_elapsed:?}"
+        );
+
+        let check_out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                &format!(
+                    "@(Get-CimInstance Win32_Process | Where-Object {{ $_.ProcessId -ne $PID -and $_.CommandLine -like '*Start-Sleep -Seconds 20*{tag}*' }}).Count"
+                ),
+            ])
+            .output()
+            .expect("query surviving orphaned processes");
+        let surviving: usize = String::from_utf8_lossy(&check_out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(999);
+        assert_eq!(
+            surviving, 0,
+            "H2-03: {surviving} orphaned grandchild processes with tag {tag} survived after cancellation!"
+        );
+    }
 }

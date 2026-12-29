@@ -1,6 +1,6 @@
 # Physics Forge Studio (Rust Native Edition) — 기능 명세서 (Functional Specification)
 
-- **문서 버전**: 1.2 (Phase 1–4 완료, Astra max 전수 감사 및 GPU 하드웨어·삼각형 충돌 보강 반영, 2026-12-29)
+- **문서 버전**: 1.3 (Phase 1–5 핵심 달성: 3D 사면체 Neo-Hookean FEM, 60f 연속 프레임 지터·16f GPU 플리커·8액션 5구역 GUI E2E·Cycles 정점 알파·MCP 스레드 회수 반영, 2026-12-29)
 - **프로젝트 경로**: `F:\AI\Projects\physics-forge-studio-rs`
 - **관련 문서**: [Phase 5 극한 물리 로드맵 및 TODO (ROADMAP_TODO.md)](./ROADMAP_TODO.md)
 - **실행 바이너리**: `target\release\physics-forge-studio.exe`
@@ -15,7 +15,7 @@
 |---|---|---|
 | `forge-core` | `crates/forge-core/src/lib.rs` | 문서 모델(`ForgeDocument` 스키마 v2), 전역 수치 범위(`ForgeRanges`), Undo/Redo 통합 커맨드 스택(`ForgeCommand`, `CommandStack`), `TrustedMcpRegistry`, 텔레메트리 및 `ProofReport` |
 | `forge-assets` | `crates/forge-assets/src/lib.rs` | 자급형 `Assets/` 경로 해석(`BuiltinAssetPaths`), FBX(`fbx_loader`), 하드닝된 glTF 2.0 / VRM 1.0 로더(`gltf_loader`), 외부 모션(`.bvh`, Unity `.anim`) 파서(`motion_loader`), 무기 프롭 로더(`load_weapon_prop`) |
-| `forge-physics` | `crates/forge-physics/src/lib.rs` | 통합 물리 파이프라인(`SimulationEngine`) 및 9개 시뮬레이션 솔버(연조직, 평발 IK/모션, 헤어, VRM SpringBone, 실크 XPBD, 나일론 올풀림·피부 압입, 외부 모션 리타게팅·무기 파지, VTuber 표정·립싱크, Lifted-Origin 광학 현미경) |
+| `forge-physics` | `crates/forge-physics/src/lib.rs` | 통합 물리 파이프라인(`SimulationEngine`) 및 10개 시뮬레이션 솔버(집중 연조직, 3D 사면체 Neo-Hookean FEM, 평발 IK/모션, 헤어, VRM SpringBone, 실크 XPBD, 나일론 올풀림·피부 압입, 외부 모션 리타게팅·무기 파지, VTuber 표정·립싱크, Lifted-Origin 광학 현미경) |
 | `forge-render` | `crates/forge-render/src/lib.rs` | 4x MSAA 오프스크린 `wgpu` 렌더러(`ForgeRenderer`), `OrbitCamera`, 6종 캐릭터 셰이딩 WGSL(`character.wgsl`), 2 m–2 um 광학 벤치 WGSL(`optics.wgsl`), 동적 의상/무기 프롭 버퍼 업로드 |
 | `forge-mcp` | `crates/forge-mcp/src/lib.rs` | MCP 2024-11-05 JSON-RPC 2.0 파서·디스패처(내장 도구 10종), Stdio 서버(`serve_stdio`), 인증 헤더 및 Origin 검증 루프백 HTTP 브리지(`LiveHttpBridge`), 취소 가능한 외부 MCP 클라이언트(`ExternalMcpHost`) |
 | `forge-studio` | `crates/forge-studio/src/main.rs` | 5구역 도킹 GUI(`ui.rs`), 뷰포트 기즈모·오버레이(`gizmo.rs`), 상태 관리·샌드박스 경로 검증·헤드리스 증빙 러너(`studio_state.rs`), Blender 5.3 Cycles 브리지·4x4 컨택트 시트·모의 외부 MCP 서버(`cycles_bridge.rs`) |
@@ -66,7 +66,7 @@
 ### 3.3. 120 Hz 헤어 체인 솔버 (`hair_sim.rs`, `HairChainSolver`)
 - **서브스텝**: `120 Hz` (`HAIR_SUBSTEP_TICKS = 6_000`, `dt = 1/120 s`, 최대 `20` 서브스텝, 속도 상한 `8.0 m/s`).
 - **프리셋 4종**: `Standard`, `Silky`, `Heavy`, `Bouncy` + 바람 방향/세기(명령 `[0, 10]`, GUI 슬라이더 `[0, 6]`), 돌풍 난류(명령 `[0, 2.5]`, GUI 슬라이더 `[0, 2]`), 순간 돌풍 임펄스(`PushHairWind`).
-- **제약 조건**: 각도·길이 클램프 후 부모 기준 로컬 스윙(`<= 34.0 deg`, `w >= 0` 정규화) 및 `recompute_subtree` 이후 분기 시작 뼈(`ni == 0`, 예: `Hair02_Side_L_sub005`, `Hair02_Front_L_sub01`)를 포함한 전 체인 조상 관절 협력 회피(3링 x 16방위 원뿔 탐색 포함)로 7종 내장 모션 x 270프레임 최대 바람(`10.0`, 돌풍 `2.5`) 조건에서도 회전 적용 후 캡슐 관통 `<= 0.05 mm` (실측 `0.00 mm`)와 관절당 회전 상한 `34.0 deg` (`MAX_JOINT_SWAY_DEG`)를 동시 유지한다.
+- **제약 조건**: 각도·길이 클램프 후 부모 기준 로컬 스윙(`<= 34.0 deg`, `w >= 0` 정규화) 및 `recompute_subtree` 이후 분기 시작 뼈(`ni == 0`, 예: `Hair02_Side_L_sub005`, `Hair02_Front_L_sub01`)를 포함한 전 체인 조상 관절 협력 회피(1차 6링 x 24방위 원뿔 탐색 + 사후 20단계 하향 격자 및 4링 x 32방위 원뿔 탐색, 캡슐 중심축 일치 정점 직교 법선 폴백 포함)로 7종 내장 모션 x 270프레임 최대 바람(`10.0`, 돌풍 `2.5`) 조건에서도 회전 적용 후 캡슐 관통 `<= 0.05 mm`와 관절당 회전 상한 `34.0 deg` (`MAX_JOINT_SWAY_DEG`)를 동시 유지한다.
 - **Alet 실측**: 13체인, 51본, 최대 흔들림 `<= 34.0 deg`, NaN 0건.
 
 ### 3.4. 120 Hz VRM 1.0 SpringBone 솔버 (`vrm_spring.rs`, `VrmSpringBoneSolver`)
@@ -113,6 +113,11 @@
 - **A/B 비교 모드 4종**: `0` 단일 뷰, `1` 전체 vs 매크로, `2` 실제 IEEE-754 `f32` 월드 연산 vs Lifted `hi/lo` 이중단정밀도, `3` 대역제한 AA vs 무필터.
 - **스케일바**: 임의 화면 폭(`1..=1600 px`)에서 패닉·우측 여백 클리핑 0건, 실제 표본 영역 휘도 검증 시 하단 스케일바 제외.
 
+### 3.10. 240 Hz 3D 체적 사면체 Neo-Hookean XPBD FEM 솔버 (`tet_fem.rs`, `TetFem240HzSolver`)
+- **서브스텝 및 체적 메시**: `240 Hz` (`SUBSTEP_TICKS = 3_000`, `dt = 1/240 s`, 5개 해부학 구역 x 3계층 피부·지방·근육 코어 = 총 **1,600 사면체 / 625 정점**).
+- **Macklin & Müller (2021) XPBD Neo-Hookean 제약 및 캐릭터 결합**: 4패스 비압축(`nu = 0.494–0.495`) 정수압·편차 탄성 제약 + 골격 자세 기반 실시간 능동 근육 강성 변조(`update_active_muscle_stiffness_from_pose`) + 사후 해부학 근막 경계(후면 뼈 배리어·최대 변위 `<= 45.0 mm`) 및 `det(F) >= 0.35`·부피 오차 `< 2.0%` 볼록 수축 가드. 매 프레임 외피 체적 변위를 실제 캐릭터 스킨 정점(`apply_to_deformed_skin`, `BodySkinMeshCollider`·GPU 업로드 상류)과 GPU FEM 히트맵(`renderer.rs`)에 직접 결합하며, `SoftPhysicsPreset::Off` 및 `intensity`/`max_disp_scale`·시뮬레이션 시간 관성·서브스텝 전수 비유한 감지를 준수한다.
+- **실측 검증**: 3G 충격파(60프레임)와 지속 `-10G` 직접 후면 압착(15프레임, `20 FPS`, `2.0x`, `JellyOverdrive`) 모두에서 매 내부 서브스텝 사면체 반전(`det(F) <= 0`) **0건**, 최소 `det(F) >= 0.35`, 최대 부피 오차 `< 2.0%`, 최대 변위 `<= 45.0 mm`, NaN 0건 보장.
+
 ---
 
 ## 4. 렌더링·IDE UI·조작 및 단축키 (`forge-render`, `forge-studio/src/ui.rs`)
@@ -133,7 +138,7 @@
 - **실행 경로**: CLI `--render-cycles <out.png>`, GUI `확장 · MCP` 패널 백그라운드 원클릭 렌더, `--proof <dir>` 자동 증빙(`proof_17_cycles_bridge.png`).
 - **좌표·재질 정합성**:
   - 오른손 Y-up → 오른손 Z-up 변환 `(x, -z, y)` (`det = +1`), 투명 오클루더·각막 셸 제외.
-  - 불투명 재질 PNG 알파 강제 `255` 고정(패킹된 거칠기 마스크 오인 방지), `scene_params.json`의 재질별 실제 `alpha_cutoff`(`0.45`/`0.40` 등)·`alpha_blend`·`base_alpha`를 Principled BSDF에 정확 반영, `AgX` 3점 조명, `transparent_max_bounces = 32`, OPTIX/CUDA 자동 선택 및 CPU 폴백.
+  - 불투명 재질 PNG 알파 강제 `255` 고정(패킹된 거칠기 마스크 오인 방지), 참조 정점 압축(미사용 정점 제거로 Blender OBJ 정점 인덱스와 1:1 일치 강제 및 불일치 시 즉시 오류), `scene_params.json`의 재질별 실제 `alpha_cutoff`·`alpha_blend`·`base_alpha` 및 정점 컬러 알파(`alpha < 1.0` 전수 보존 -> `ForgeColorAlpha` `FLOAT_COLOR` `POINT` 어트리뷰트, `character.wgsl`과 동일한 `1.0 - LESS_THAN(alpha, cutoff)` 절단식)를 Principled BSDF에 정확 반영, `AgX` 3점 조명, `transparent_max_bounces = 32`, OPTIX/CUDA 자동 선택 및 CPU 폴백.
 - **보안·안정성**:
   - 스냅샷 또는 OBJ 내보내기 단계 비유한값(`nan_count > 0`) 검출 시 Blender 탐지·버전 조회·실행 전에 즉시 오류 반환(`CyclesError { message, nan_count }`).
   - 정적 Python 드라이버 + JSON 파라미터 분리(문자열 주입 차단), `resolve_sandboxed_path` 출력 경로 검증(상위 경로 `..` 및 심볼릭 링크/NTFS 정션 거부), RAII `tempfile::tempdir()` 자동 삭제, `ChildGuard` + 타임아웃(120 s / 버전 조회 10 s) + GUI 종료 시 `Drop`에서 모든 백그라운드 작업 취소·`join()` 회수.
@@ -144,7 +149,7 @@
   - HTTP 브리지 보안: 127.0.0.1 바인딩, 무작위 인증 헤더(401 거부) 및 Origin 검증(403 거부), JSON-RPC 2.0 알림 204 무응답, 인증 파일 `Sessions/.mcp_bridge_token` 원자적 저장(표준출력 노출 금지).
 - **외부 MCP 클라이언트 호스트 (`ExternalMcpHost`)**:
   - 신뢰 목록은 세션 파일(`.forge.json`)과 완전 분리된 로컬 `trusted_mcp_hosts.json`에만 저장(기본 비활성).
-  - `call_tool_cancellable`: 50 ms 폴링 취소 + `ChildGuard` 즉시 회수, MCP 2024-11-05 `initialize` → `notifications/initialized` → `tools/call` 전체 생명주기 지원.
+  - `call_tool_cancellable`: 50 ms 폴링 취소 + Windows 프로세스 트리 종료(`taskkill /PID /T /F`) 및 조기 종료 부모의 고아 손자 `Win32_Process` BFS 추적 종료 포함 `ChildGuard` 즉시 회수 + RAII `IoThreadsGuard`로 stdin/stdout 보조 스레드 시간 제한 명시적 `join()` 회수, MCP 2024-11-05 `initialize` → `notifications/initialized` → `tools/call` 전체 생명주기 지원.
   - 내장 모의 서버 `--mock-tripo-mcp`: Khronos glTF 2.0 4바이트 정렬 바이너리 `.glb`(6정점, 8삼각형)를 샌드박스 경로에 생성하고 `load_gltf_or_vrm_actor`로 실전 로드 검증.
 
 ### 5.3. CLI 옵션 요약 (`crates/forge-studio/src/main.rs`)
@@ -153,19 +158,20 @@
 - `--mcp-stdio`: 헤드리스 Stdio MCP 2024-11-05 서버
 - `--render-cycles <out.png>`: 현재 기본 씬 Blender 5.3 Cycles 헤드리스 렌더
 - `--mock-tripo-mcp`: 내장 로컬 모의 Tripo3D Stdio MCP 서버
-- `--proof <dir>`: Phase 1–4 전체 자동 증빙 실행(17장 1600x960 PNG + 3200x1920 4x4 컨택트 시트 + `proof_report.json`)
+- `--proof <dir>`: Phase 1–5 전체 자동 증빙 실행(18장 1600x960 PNG + 3200x1920 4x4 컨택트 시트 + `proof_report.json`)
 
 ---
 
-## 6. 자동 검증 게이트 및 산출물 (`proof_report.json`, 36개 릴리스 테스트)
+## 6. 자동 검증 게이트 및 산출물 (`proof_report.json`, 49개 릴리스 테스트)
 
-- **단위 테스트 (36/36 통과)**: `forge-assets` 5, `forge-core` 7, `forge-mcp` 3, `forge-physics` 17(9종 솔버 + 멀티 액터 코스메틱 LOD 6건), `forge-render` 1(실제 Vulkan GPU 하드웨어 광학 정밀도 검증), `forge-studio` 3.
-- **증빙 보고서 완결성**: `Phase3Metrics`에 `retarget_foot_measured`, `retarget_foot_pen_mm`, `retarget_foot_slip_mm`를 모두 영속해 `overall_pass` 64개 게이트 전수를 `proof_report.json` 단독으로 독립 재계산 가능. `average_fps`의 `fps_scope`는 정점 업로드·GPU 드로우 제출만 포함(물리 연산·PNG 인코딩 제외)함을 명시.
+- **단위 테스트 (49/49 통과, 경고 0건)**: `forge-assets` 5, `forge-core` 7, `forge-mcp` 6(직접 자식·손자 트리 및 조기 종료 부모 고아 손자 프로세스 취소·잔존 0건·I/O 스레드 회수 포함), `forge-physics` 23(10종 솔버 + 3D TetFEM 3건 + 60f 연속 프레임 지터 1건 + 실크+스타킹 동시 착용 `Jogging 270f(1.55x=5.27 mm)`·`60f(1.0x=3.40 mm)`·`IdleBreath 30f` 전신 131,316삼각형 0교차 및 Near/Mid LOD 스키닝·동시 착용·Mid 홀수 슬롯 기상·풀 재사용 회귀 1건 + 체형 변경(`Preset 2->0`) 및 외부 모션(`Fire_Pistol`/`Slide`) 풀 재사용·`Weak<ForgeActor>` ABA 차단·`DeepSquat`/`JumpLand` 12프레임 전수 0교차·비리깅 시계 초기화 1건 + 멀티 액터 코스메틱 LOD 6건), `forge-render` 3(실제 Vulkan GPU 하드웨어 광학 정밀도 + 16f 연속 프레임 렌더 플리커 + 빈 화면/정지/전역 밝기 진동/어두운 배경 및 밝은 이동 물체 내부 1% 단발성 섬광 반례 8종 기각), `forge-studio` 5(미사용 정점 압축·`ForgeColorAlpha` 양분기 `COLOR_0.a` 절단 경계 Blender 실렌더 검증 + 8액션 5구역 GUI E2E 포함).
+- **증빙 보고서 완결성**: `Phase3Metrics`와 `Phase5Metrics`(TetFEM 결합 스킨 정점 수·최대 변위·최소 후면 여유·3G 충격파·지속 10G 압착 원시 지표, 60f 연속 지터, 16f GPU 플리커 전체 원시 지표 11항목 — 중앙값·최소 중심화 이동·전역 밝기 진동·단발성 반전 화소 비율·최소 명암폭·최소 활성 화소 비율·활성 움직임 쌍·최대 단일 프레임 점프·4프레임 스트로브, 8액션 5구역 GUI E2E 명암폭 `>= 64`)를 모두 영속해 `overall_pass` **84개 최상위 게이트**와 플리커 내부 판정식 전수를 `proof_report.json` 단독으로 독립 재계산 가능(단, 11·12번 증빙 샷은 각각 실크 단독/나일론 단독이며 동시 착용 0교차는 `forge-physics` 회귀 테스트에서 검증). `average_fps`(실측 `21.65 FPS`, `proof_report.json` 원시값 `21.645454`)의 `fps_scope`는 정점 업로드·GPU 드로우 제출만 포함(물리 연산·PNG 인코딩 제외)함을 명시.
 - **증빙 산출물 (`Captures/`)**:
   - Phase 1: `proof_01_layout_pbr.png` – `proof_08_side_squat_flatfoot.png` (8장)
   - Phase 2: `proof_09_cinder_vrm1_spring.png` – `proof_12_nylon_snag_dent.png` (4장)
   - Phase 3: `proof_13_vtuber_cinder_expr.png` – `proof_16_optics_iris_ab_split.png` (4장)
-  - Phase 4: `proof_17_cycles_bridge.png` (Blender 5.3.1 Cycles) + `physics_forge_studio_contact_sheet.png` (3200x1920 4x4 시트) + `proof_report.json`.
+  - Phase 4: `proof_17_cycles_bridge.png` (Blender 5.3.1 Cycles) + `physics_forge_studio_contact_sheet.png` (3200x1920 4x4 시트)
+  - Phase 5: `proof_18_gui_ide_e2e.png` (실제 GPU 합성 5구역 한글 도킹 IDE `1600x960` E2E 스크린샷) + `proof_report.json`.
 - **알려진 비차단 제한 사항 및 향후 확장**:
-  - GUI 창 수동 마우스 조작 체감 및 상용 Tripo3D 클라우드 서비스 실연동은 헤드리스 자동 검증 및 로컬 모의 서버로 대체 검증되었다.
-  - Phase 4 비차단 폴리싱 및 Phase 5 극한 물리 확장 항목(체적 사면체 Neo-Hookean FEM, 양방향 의상-피부 연성, `wgpu` Compute Shader GPU 병렬 물리, 반동 연성·SPH 습윤 물리)은 [ROADMAP_TODO.md](./ROADMAP_TODO.md)에서 관리한다.
+  - 상용 Tripo3D 클라우드 서비스 실연동은 외부 유료 API 키가 필요해 로컬 Stdio 모의 서버(`--mock-tripo-mcp`)와 취소·스레드 회수 단위 테스트로 대체 검증되었다(원칙 10: 로컬 단독 완결성).
+  - Phase 5 후속 항목(연조직 자가 접촉, 양방향 의상-피부 연성, `wgpu` Compute Shader GPU 병렬 물리, 반동 연성·SPH 습윤 물리)은 [ROADMAP_TODO.md](./ROADMAP_TODO.md)에서 관리한다.

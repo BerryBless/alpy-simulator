@@ -545,6 +545,17 @@ impl NylonSnagSolver {
         }
     }
 
+    /// H2-02: Resets skin indentation, snag mask, counters, and stocking pose for clean pool reuse.
+    pub fn reset_for_pool_reuse(&mut self, pose: &PoseBuffer) {
+        self.skin_dent = SkinDentState::default();
+        self.measured_skin_dent_depth_mm = 0.0;
+        self.total_substeps = 0;
+        self.nan_count = 0;
+        self.repair();
+        self.damage_mask_version = 1;
+        self.resync_to_pose(pose);
+    }
+
     /// H01: Synchronizes persistent `ClothState.skin_dent` and `ClothState.nylon_snags` into solver
     /// state deterministically so Undo/Redo & session load restore exact damage mask & dent depth
     /// immediately — even while paused!
@@ -842,27 +853,13 @@ impl NylonSnagSolver {
         }
     }
 
-    /// High 3: Directly conforms BOTH nylon stockings onto the LIVE GPU-matched deformed leg skin
-    /// triangles (`+1.8 mm` exact second-skin cling, eliminating 8-9 mm gaps!) and projects ALL
-    /// stocking triangles clear of skin (`0` triangle-triangle intersections on both legs & top cuff!).
-    pub fn conform_and_project_against_skin(
-        &mut self,
-        pose: &PoseBuffer,
-        actor: &ForgeActor,
-        deformed: &[DeformedSubMesh],
-        cloth_state: &ClothState,
-    ) {
-        if !cloth_state.nylon_enabled || self.legs.is_empty() {
+    /// Snaps `skin_dent.world_pos` directly onto the exact nearest undeformed skin vertex on the target
+    /// leg so BOTH `SilkClothSolver` and `NylonSnagSolver` evaluate the exact GPU-matched indentation!
+    pub fn snap_skin_dent_to_skin(&mut self, actor: &ForgeActor, deformed: &[DeformedSubMesh]) {
+        if self.skin_dent.current_depth_m <= 1e-5 {
             return;
         }
-        self.measured_skin_dent_depth_mm = 0.0;
-        let dent_active = self.skin_dent.current_depth_m > 1e-5;
-        let dent_leg = self.skin_dent.target_leg_is_right;
-        // High 3: Snap `skin_dent.world_pos` directly onto the exact nearest undeformed skin vertex
-        // on the target leg so GPU Mexican-hat indentation evaluates `s == 0` right on the real skin
-        // surface (achieving full exact target depth, e.g. `14.000 mm`, instead of `12.8 mm`)!
-        if dent_active
-            && let Some(target_is_right) = dent_leg
+        if let Some(target_is_right) = self.skin_dent.target_leg_is_right
             && let Some(target_leg) = self.legs.iter().find(|l| l.is_right == target_is_right)
             && let Some((snapped_p, snapped_n)) = snap_to_leg_skin_vertex(
                 actor,
@@ -877,7 +874,59 @@ impl NylonSnagSolver {
                 self.skin_dent.normal = snapped_n;
             }
         }
-        let dent_params = GpuSkinDeformParams {
+    }
+
+    /// Returns the active GPU-matched skin dent parameters and target leg bone filter (if any) so
+    /// co-worn `SilkClothSolver` shares the exact same deformed skin surface as `NylonSnagSolver`.
+    pub fn active_skin_dent_for_collider(
+        &self,
+    ) -> (GpuSkinDeformParams, Option<&HashSet<usize>>) {
+        if self.skin_dent.current_depth_m <= 1e-5 {
+            return (GpuSkinDeformParams::default(), None);
+        }
+        let bones = self.skin_dent.target_leg_is_right.and_then(|is_r| {
+            self.legs
+                .iter()
+                .find(|l| l.is_right == is_r)
+                .map(|l| &l.leg_bones)
+        });
+        (
+            GpuSkinDeformParams {
+                dent_pos: self.skin_dent.world_pos,
+                dent_normal: self.skin_dent.normal,
+                dent_radius_m: self.skin_dent.radius_m,
+                dent_depth_m: self.skin_dent.current_depth_m,
+                ..GpuSkinDeformParams::default()
+            },
+            bones,
+        )
+    }
+
+    /// High 3 + H2-01: Directly conforms BOTH nylon stockings onto the LIVE GPU-matched deformed leg
+    /// skin triangles (including BOTH active Mexican-hat skin dent AND co-worn silk garter groove!)
+    /// and projects ALL stocking triangles clear of ALL 131k+ body/hand/finger/nail skin triangles!
+    pub fn conform_and_project_against_skin(
+        &mut self,
+        pose: &PoseBuffer,
+        actor: &ForgeActor,
+        deformed: &[DeformedSubMesh],
+        cloth_state: &ClothState,
+        garter_groove: ([f32; 4], [f32; 4]),
+    ) {
+        if !cloth_state.nylon_enabled || self.legs.is_empty() {
+            return;
+        }
+        self.measured_skin_dent_depth_mm = 0.0;
+        let dent_active = self.skin_dent.current_depth_m > 1e-5;
+        let dent_leg = self.skin_dent.target_leg_is_right;
+        self.snap_skin_dent_to_skin(actor, deformed);
+
+        let (gg, ga) = garter_groove;
+        let garter_center = Vec3::new(gg[0], gg[1], gg[2]);
+        let garter_axis = Vec3::new(ga[0], ga[1], ga[2]);
+        let garter_indent_m = gg[3];
+
+        let dent_only_params = GpuSkinDeformParams {
             dent_pos: self.skin_dent.world_pos,
             dent_normal: self.skin_dent.normal,
             dent_radius_m: self.skin_dent.radius_m,
@@ -892,12 +941,29 @@ impl NylonSnagSolver {
                 actor,
                 deformed,
                 &target_leg.leg_bones,
-                dent_params,
+                dent_only_params,
             );
         }
 
-        // Full-body collider including hands/fingers/nails (with target-leg dent applied!) so
-        // stockings NEVER intersect fingers/nails or any non-leg body triangle on ANY frame!
+        // H2-01: Unified GPU-matched skin deformation (garter groove + active skin dent)
+        let garter_only_params = GpuSkinDeformParams {
+            garter_center,
+            garter_axis,
+            garter_indent_m,
+            ..GpuSkinDeformParams::default()
+        };
+        let combined_deform_params = GpuSkinDeformParams {
+            dent_pos: self.skin_dent.world_pos,
+            dent_normal: self.skin_dent.normal,
+            dent_radius_m: self.skin_dent.radius_m,
+            dent_depth_m: self.skin_dent.current_depth_m,
+            garter_center,
+            garter_axis,
+            garter_indent_m,
+        };
+
+        // Full-body collider (`(-10.0, 10.0)` includes ALL 131k+ body/hand/finger/nail triangles)
+        // with BOTH garter groove AND target-leg skin dent applied!
         let dent_leg_bones_ref = dent_leg.and_then(|is_r| {
             self.legs
                 .iter()
@@ -909,11 +975,11 @@ impl NylonSnagSolver {
             deformed,
             None,
             0.0,
-            (0.02, 1.10),
+            (-10.0, 10.0),
             if dent_active {
-                dent_params
+                combined_deform_params
             } else {
-                GpuSkinDeformParams::default()
+                garter_only_params
             },
             if dent_active {
                 dent_leg_bones_ref.as_ref()
@@ -925,16 +991,16 @@ impl NylonSnagSolver {
         for leg in &mut self.legs {
             let apply_dent = dent_active && dent_leg == Some(leg.is_right);
             let leg_deform = if apply_dent {
-                dent_params
+                combined_deform_params
             } else {
-                GpuSkinDeformParams::default()
+                garter_only_params
             };
             let collider = BodySkinMeshCollider::build(
                 actor,
                 deformed,
                 Some(&leg.leg_bones),
                 0.05,
-                (0.02, 1.05),
+                (-10.0, 10.0),
                 leg_deform,
                 if apply_dent {
                     Some(&leg.leg_bones)
@@ -991,19 +1057,121 @@ impl NylonSnagSolver {
                 leg.pos[first] = mid;
                 leg.pos[last] = mid;
             }
-            // 2. Exact triangle-triangle clearance pass against leg skin AND all non-leg body/finger/nail
-            //    triangles -> guarantees ZERO stocking triangles intersect ANY body skin triangle!
+            // 2. H2-01: Exact triangle-triangle clearance pass against leg skin AND all 131,316
+            //    body/finger/nail triangles, iterating with seam preservation + monotone outward
+            //    radial escape until ZERO intersecting triangles remain (even on sharp bent knees!).
+            let sync_seam = |pos: &mut [Vec3], rows: usize, cols: usize, stride: usize| {
+                for r in 0..rows {
+                    let first = r * stride;
+                    let last = r * stride + cols;
+                    let mid = (pos[first] + pos[last]) * 0.5;
+                    pos[first] = mid;
+                    pos[last] = mid;
+                }
+            };
             collider.project_surface_clear(&mut leg.pos, &leg.indices, 0.0013, 16);
             all_body_collider.project_triangles_only_clear(&mut leg.pos, &leg.indices, 0.0008, 16);
-            for r in 0..leg.rows {
-                let first = r * stride;
-                let last = r * stride + leg.cols;
-                let mid = (leg.pos[first] + leg.pos[last]) * 0.5;
-                leg.pos[first] = mid;
-                leg.pos[last] = mid;
+            sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+            let mut remaining = collider.project_surface_clear(&mut leg.pos, &leg.indices, 0.0013, 6);
+            remaining = remaining.max(
+                all_body_collider.project_triangles_only_clear(&mut leg.pos, &leg.indices, 0.0008, 12),
+            );
+            sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+            // If sharp knee flexion still leaves any creased triangle intersecting after the fast
+            // pass, run bounded escalating outward-normal + radial knee-crease escape rounds until exact 0 hits!
+            if remaining > 0
+                || all_body_collider.count_intersecting_triangles(&leg.pos, &leg.indices) > 0
+            {
+                let mut best_rem = usize::MAX;
+                let mut stale_rounds = 0u32;
+                for round in 0..24 {
+                    let step = 0.0014 + (round as f32) * 0.0005;
+                    let rem_all = all_body_collider.project_triangles_only_clear(
+                        &mut leg.pos,
+                        &leg.indices,
+                        step,
+                        10,
+                    );
+                    sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+                    let cur_rem = if rem_all == 0 {
+                        all_body_collider.count_intersecting_triangles(&leg.pos, &leg.indices)
+                    } else {
+                        rem_all
+                    };
+                    if cur_rem == 0 {
+                        break;
+                    }
+                    if cur_rem < best_rem {
+                        best_rem = cur_rem;
+                        stale_rounds = 0;
+                    } else {
+                        stale_rounds += 1;
+                        if stale_rounds >= 10 {
+                            // Physically overlapping limbs (e.g. extreme crossed-leg bone override)
+                            break;
+                        }
+                    }
+                    // For any triangle still trapped in a tight opposing thigh/calf crease, push its
+                    // vertices along the exact nearest outward skin normal (falling back to guaranteed
+                    // radial outward `leg.skin_normal[i]` when opposing crease normals cancel!).
+                    let mut touched = vec![false; n];
+                    for tri in leg.indices.chunks_exact(3) {
+                        let single = [tri[0], tri[1], tri[2]];
+                        if all_body_collider.count_intersecting_triangles(&leg.pos, &single) > 0 {
+                            touched[tri[0] as usize] = true;
+                            touched[tri[1] as usize] = true;
+                            touched[tri[2] as usize] = true;
+                        }
+                    }
+                    let lift = 0.0020 + (round as f32) * 0.0006;
+                    let use_radial = stale_rounds >= 2 || round >= 4;
+                    for i in 0..n {
+                        if touched[i] {
+                            let radial = leg.skin_normal[i].try_normalize().unwrap_or(Vec3::Z);
+                            let n_out = if use_radial {
+                                radial
+                            } else {
+                                all_body_collider
+                                    .closest_point(leg.pos[i], 0.025)
+                                    .map(|(_, nrm, _)| nrm)
+                                    .unwrap_or(radial)
+                                    .try_normalize()
+                                    .unwrap_or(radial)
+                            };
+                            leg.pos[i] += n_out * lift;
+                        }
+                    }
+                    sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+                    let rem_post = all_body_collider.project_triangles_only_clear(
+                        &mut leg.pos,
+                        &leg.indices,
+                        0.0014,
+                        6,
+                    );
+                    sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+                    if rem_post == 0
+                        && all_body_collider.count_intersecting_triangles(&leg.pos, &leg.indices) == 0
+                    {
+                        break;
+                    }
+                }
+                // High 3: If a hand/arm or sharply bent limb still grazes the stocking (e.g.
+                // JumpLand crouch arm-swing past upper thigh), finish with the coherent-triangle
+                // + 1-ring strict clearance solver while preserving exact seam closure!
+                let leg_center = pt.lerp(ps, 0.45);
+                for _ in 0..3 {
+                    if all_body_collider.count_intersecting_triangles(&leg.pos, &leg.indices) == 0 {
+                        break;
+                    }
+                    all_body_collider.resolve_remaining_intersections_strict(
+                        &mut leg.pos,
+                        &leg.indices,
+                        leg_center,
+                        96,
+                    );
+                    sync_seam(&mut leg.pos, leg.rows, leg.cols, stride);
+                }
             }
-            collider.project_surface_clear(&mut leg.pos, &leg.indices, 0.0013, 6);
-            all_body_collider.project_triangles_only_clear(&mut leg.pos, &leg.indices, 0.0008, 8);
             for i in 0..n {
                 if leg.pos[i].distance_squared(leg.prev[i]) > 0.02 * 0.02 {
                     leg.prev[i] = leg.pos[i];

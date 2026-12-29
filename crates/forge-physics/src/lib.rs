@@ -11,6 +11,7 @@ pub mod retarget;
 pub mod silk_cloth;
 pub mod skin_collider;
 pub mod soft_tissue;
+pub mod tet_fem;
 pub mod vrm_spring;
 pub mod vtuber;
 
@@ -25,7 +26,7 @@ pub use optics::{
     OPTICS_PRESET_SPANS_MM, OpticsFrameParams, ScaleBarInfo, build_optics_frame,
     compute_scale_bar, format_length_mm, lifted_exponent, specimen_profile,
 };
-pub use pipeline::SimulationEngine;
+pub use pipeline::{SimulationEngine, TemporalJitterMetrics};
 pub use pose::{DeformedSubMesh, PoseBuffer, compute_region_mass_scales};
 pub use retarget::{RetargetMetrics, is_false_ledger_action_clip};
 pub use silk_cloth::{DynamicRenderSurface, DynamicSurfaceKind, SilkClothSolver};
@@ -33,6 +34,7 @@ pub use skin_collider::{
     BodySkinMeshCollider, GpuSkinDeformParams, SkinTri, collect_leg_bone_sets, vertex_leg_id,
 };
 pub use soft_tissue::{SoftNode, SoftTissue240HzSolver, WAVEFORM_LEN};
+pub use tet_fem::{TetFem240HzSolver, TetFemTelemetry};
 pub use vrm_spring::VrmSpringBoneSolver;
 pub use vtuber::{VTUBER_EXPRESSION_NAMES, VTUBER_VOWEL_NAMES, VtuberSolver};
 
@@ -1045,10 +1047,10 @@ mod tests {
             );
         }
 
-        // 2. High 2: Shot 11 EXACT sequence (HipWhip starting at frame 45 for ALL 42 frames 45..87 +
+        // 2. High 2 + M2-07: Shot 11 EXACT sequence (HipWhip starting at frame 45 for ALL 42 frames 45..87 +
         //    wind + 1.55x garter): silk skirt + Chantilly lace + waistband + garter have ZERO triangle
-        //    intersections with ALL 121k+ body/hand/finger/nail skin triangles on EVERY frame AND tight
-        //    waistband/garter skin hug (`<= 4.5 mm`) AND stretch `< 15.0%`!
+        //    intersections with ALL 131,316 body/hand/finger/nail skin triangles on EVERY frame AND tight
+        //    waistband/garter skin hug (`<= 4.5 mm`, 0 missing hits) on EVERY frame AND stretch `< 15.0%`!
         let mut doc11 = ForgeDocument::default();
         doc11.timeline.clip = MotionClipId::HipWhip;
         doc11.timeline.frame = 45;
@@ -1066,7 +1068,7 @@ mod tests {
                 &eng11.deformed,
                 None,
                 0.0,
-                (0.05, 1.30),
+                (-10.0, 10.0),
                 GpuSkinDeformParams {
                     garter_center: glam::Vec3::new(gg[0], gg[1], gg[2]),
                     garter_axis: glam::Vec3::new(ga[0], ga[1], ga[2]),
@@ -1075,24 +1077,38 @@ mod tests {
                 },
                 None,
             );
+            assert_eq!(
+                skin_col11.tris.len(),
+                131_316,
+                "M2-07: Shot 11 full-body collider must include all 131,316 deformed body triangles"
+            );
             for surf in eng11.silk_cloth.build_render_surfaces(&doc11.cloth) {
                 let hits = skin_col11.count_intersecting_triangles(&surf.positions, &surf.indices);
                 assert_eq!(
                     hits, 0,
-                    "High 2 frame {}: {} had {hits} triangle intersections with ALL deformed skin (incl. fingers/nails)!",
+                    "High 2 frame {}: {} had {hits} triangle intersections with ALL 131,316 deformed skin tris!",
                     f_idx + 1,
                     surf.name
                 );
-                if f_idx == 41 && surf.name.contains("Garter") {
+                if surf.name.contains("Garter") {
                     let mut max_band_gap_mm = 0.0f32;
+                    let mut missing_hits = 0usize;
                     for &vp in &surf.positions {
                         if let Some((q, _, _)) = skin_col11.closest_point(vp, 0.045) {
                             max_band_gap_mm = max_band_gap_mm.max(vp.distance(q) * 1000.0);
+                        } else {
+                            missing_hits += 1;
                         }
                     }
+                    assert_eq!(
+                        missing_hits, 0,
+                        "M2-07 frame {}: VelvetWaist/Garter had {missing_hits} vertices with no skin closest_point!",
+                        f_idx + 1
+                    );
                     assert!(
                         max_band_gap_mm <= 4.5,
-                        "High 2: VelvetWaist/Garter max skin gap {:.3} mm exceeded 4.5 mm!",
+                        "High 2 frame {}: VelvetWaist/Garter max skin gap {:.3} mm exceeded 4.5 mm!",
+                        f_idx + 1,
                         max_band_gap_mm
                     );
                 }
@@ -1104,9 +1120,9 @@ mod tests {
             eng11.silk_cloth.max_stretch_pct
         );
 
-        // 3. High 3: Shot 12 EXACT sequence (IdleBreath ALL 36 frames): nylon stockings have ZERO
-        //    intersections with ALL 121k+ body/finger/nail skin triangles on EVERY frame, max outward
-        //    leg skin gap <= 4.0 mm, AND actual measured skin-surface dent depth >= 13.8 mm!
+        // 3. High 3 + M2-07: Shot 12 EXACT sequence (IdleBreath ALL 36 frames): nylon stockings have ZERO
+        //    intersections with ALL 131,316 body/finger/nail skin triangles on EVERY frame, max outward
+        //    leg skin gap <= 4.0 mm (0 missing hits) on EVERY frame, AND actual measured skin-surface dent >= 13.8 mm!
         let mut doc12 = ForgeDocument::default();
         doc12.timeline.clip = MotionClipId::IdleBreath;
         doc12.cloth.nylon_enabled = true;
@@ -1128,9 +1144,14 @@ mod tests {
                 &eng12.deformed,
                 None,
                 0.0,
-                (0.02, 1.10),
+                (-10.0, 10.0),
                 dent_p,
                 Some(&l_leg_bones),
+            );
+            assert_eq!(
+                all_skin_col12.tris.len(),
+                131_316,
+                "M2-07: Shot 12 full-body collider must include all 131,316 deformed body triangles"
             );
             let surfs12 = eng12.nylon_snag.build_render_surfaces(&doc12.cloth);
             assert_eq!(surfs12.len(), 2);
@@ -1139,35 +1160,43 @@ mod tests {
                     all_skin_col12.count_intersecting_triangles(&surf.positions, &surf.indices);
                 assert_eq!(
                     hits_all, 0,
-                    "High 3 frame {}: {} had {hits_all} triangle intersections with ALL deformed skin (incl. fingers/nails)!",
+                    "High 3 frame {}: {} had {hits_all} triangle intersections with ALL 131,316 deformed skin tris!",
                     f_idx + 1,
                     surf.name
                 );
-                if f_idx == 35 {
-                    let is_left = li == 0;
-                    let leg_set = if is_left { &l_leg_bones } else { &r_leg_bones };
-                    let leg_col = BodySkinMeshCollider::build(
-                        &eng12.actor,
-                        &eng12.deformed,
-                        Some(leg_set),
-                        0.05,
-                        (0.02, 1.05),
-                        if is_left { dent_p } else { GpuSkinDeformParams::default() },
-                        if is_left { Some(leg_set) } else { None },
-                    );
-                    let mut max_gap_mm = 0.0f32;
-                    for &vp in &surf.positions {
-                        if let Some((q, _, _)) = leg_col.closest_point(vp, 0.045) {
-                            max_gap_mm = max_gap_mm.max(vp.distance(q) * 1000.0);
-                        }
+                let is_left = li == 0;
+                let leg_set = if is_left { &l_leg_bones } else { &r_leg_bones };
+                let leg_col = BodySkinMeshCollider::build(
+                    &eng12.actor,
+                    &eng12.deformed,
+                    Some(leg_set),
+                    0.05,
+                    (-10.0, 10.0),
+                    if is_left { dent_p } else { GpuSkinDeformParams::default() },
+                    if is_left { Some(leg_set) } else { None },
+                );
+                let mut max_gap_mm = 0.0f32;
+                let mut missing_hits = 0usize;
+                for &vp in &surf.positions {
+                    if let Some((q, _, _)) = leg_col.closest_point(vp, 0.045) {
+                        max_gap_mm = max_gap_mm.max(vp.distance(q) * 1000.0);
+                    } else {
+                        missing_hits += 1;
                     }
-                    assert!(
-                        max_gap_mm <= 4.0,
-                        "High 3: {} max outward skin gap {:.3} mm exceeded 4.0 mm!",
-                        surf.name,
-                        max_gap_mm
-                    );
                 }
+                assert_eq!(
+                    missing_hits, 0,
+                    "M2-07 frame {}: {} had {missing_hits} vertices with no leg skin closest_point!",
+                    f_idx + 1,
+                    surf.name
+                );
+                assert!(
+                    max_gap_mm <= 4.0,
+                    "High 3 frame {}: {} max outward skin gap {:.3} mm exceeded 4.0 mm!",
+                    f_idx + 1,
+                    surf.name,
+                    max_gap_mm
+                );
             }
         }
         assert!(
@@ -1176,8 +1205,8 @@ mod tests {
             eng12.nylon_snag.measured_skin_dent_depth_mm
         );
 
-        // 4. Medium 1 (M-03): ALL 7 builtin clips x 270 frames at max wind 10.0 / gust 2.5 maintain
-        //    BOTH <= 34.0 deg per-joint sway AND <= 0.01 mm post-writeback bone capsule penetration!
+        // 4. Medium 1 (M-03 + L2-02): ALL 7 builtin clips x 270 frames at max wind 10.0 / gust 2.5 maintain
+        //    BOTH strict <= 34.0 deg per-joint sway AND <= 0.05 mm post-writeback bone capsule penetration!
         let all_clips = [
             MotionClipId::FullShowcase,
             MotionClipId::IdleBreath,
@@ -1205,8 +1234,8 @@ mod tests {
                 }
             }
             assert!(
-                heng.hair_sim.max_sway_deg <= 34.05,
-                "M-03 {clip:?}: max_sway_deg {:.3} exceeded 34.0 deg",
+                heng.hair_sim.max_sway_deg <= 34.0,
+                "L2-02 {clip:?}: max_sway_deg {:.5} exceeded strict 34.0 deg",
                 heng.hair_sim.max_sway_deg
             );
             let bad_name = heng.actor.skeleton.bones.get(worst_info.3).map(|b| b.name.as_str()).unwrap_or("?");
@@ -1215,6 +1244,722 @@ mod tests {
                 "M-03 {clip:?}: post-writeback hair capsule penetration {:.4} mm exceeded 0.05 mm! (chain={} node={} bone={} cap={} frame={})",
                 clip_max_pen, worst_info.1, worst_info.2, bad_name, worst_info.4, worst_info.5
             );
+        }
+    }
+
+    #[test]
+    fn h2_01_and_h2_02_cowear_zero_intersections_and_near_mid_lod_skinning() {
+        use crate::skin_collider::{BodySkinMeshCollider, GpuSkinDeformParams};
+
+        let alet = load_actor_by_id_or_path("alet_default").expect("load Alet");
+        let mut l_leg_bones = std::collections::HashSet::new();
+        for (bi, b) in alet.skeleton.bones.iter().enumerate() {
+            if b.name.starts_with("L_Thigh")
+                || b.name.starts_with("L_Shin")
+                || b.name.starts_with("L_Foot")
+                || b.name.starts_with("L_Toe")
+            {
+                l_leg_bones.insert(bi);
+            }
+        }
+
+        // H2-01: Silk + Garter (`1.0x -> 3.40 mm` AND `1.55x -> 5.27 mm` garter groove) + Nylon
+        // Stockings + 14 mm SkinDent simultaneously active across FULL 270 frames of `Jogging`
+        // (including sharp knee bends!) AND `IdleBreath` -> 0 intersections on ALL 131,316 tris!
+        for (clip, tension, frames) in [
+            (MotionClipId::Jogging, 1.55f32, 270usize),
+            (MotionClipId::Jogging, 1.00f32, 60usize),
+            (MotionClipId::IdleBreath, 1.55f32, 30usize),
+        ] {
+            let mut doc = ForgeDocument::default();
+            doc.timeline.clip = clip;
+            doc.cloth.enabled = true;
+            doc.cloth.garter_tension = tension;
+            doc.cloth.nylon_enabled = true;
+            let mut eng = SimulationEngine::new(alet.clone(), &doc);
+            let dent_pt = eng.nylon_snag.outer_thigh_dent_point();
+            eng.nylon_snag.apply_skin_dent(dent_pt, 14.0, 34.0);
+            for f_idx in 0..frames {
+                eng.step(&mut doc, 1.0 / 60.0);
+                let (gg, ga) = eng.silk_cloth.gpu_garter_groove_uniforms(true);
+                let unified_deform = GpuSkinDeformParams {
+                    dent_pos: eng.nylon_snag.skin_dent.world_pos,
+                    dent_normal: eng.nylon_snag.skin_dent.normal,
+                    dent_radius_m: eng.nylon_snag.skin_dent.radius_m,
+                    dent_depth_m: eng.nylon_snag.skin_dent.current_depth_m,
+                    garter_center: glam::Vec3::new(gg[0], gg[1], gg[2]),
+                    garter_axis: glam::Vec3::new(ga[0], ga[1], ga[2]),
+                    garter_indent_m: gg[3],
+                };
+                let col = BodySkinMeshCollider::build(
+                    &eng.actor,
+                    &eng.deformed,
+                    None,
+                    0.0,
+                    (-10.0, 10.0),
+                    unified_deform,
+                    Some(&l_leg_bones),
+                );
+                assert_eq!(col.tris.len(), 131_316);
+                for surf in eng.collect_dynamic_surfaces(&doc) {
+                    let hits = col.count_intersecting_triangles(&surf.positions, &surf.indices);
+                    assert_eq!(
+                        hits, 0,
+                        "H2-01 {clip:?} tension={tension:.2} frame {}: co-worn {} had {hits} intersections against unified 131,316-tri skin!",
+                        f_idx + 1,
+                        surf.name
+                    );
+                }
+            }
+        }
+
+        // H2-02: Near and Mid LOD MUST update deformed skin vertices even when silk cloth is OFF,
+        // keep co-worn Silk + Nylon at 0 intersections across dynamic frames, AND handle odd-slot
+        // Mid wake-from-Culled & recycled-pool engine reuse with 0 intersections and exact doc.frame!
+        for tier in [CosmeticLodTier::Near, CosmeticLodTier::Mid] {
+            let mut doc_off = ForgeDocument::default();
+            doc_off.timeline.clip = MotionClipId::Jogging;
+            doc_off.cloth.enabled = false;
+            doc_off.cloth.nylon_enabled = false;
+            let mut eng_off = SimulationEngine::new(alet.clone(), &doc_off);
+            let initial_pos: Vec<glam::Vec3> = eng_off
+                .deformed
+                .iter()
+                .flat_map(|d| d.positions.iter().copied())
+                .collect();
+            for fi in 0..7u64 {
+                eng_off.step_with_lod(&mut doc_off, 1.0 / 60.0, tier, fi, 0, 1);
+            }
+            let max_skin_move_mm = eng_off
+                .deformed
+                .iter()
+                .flat_map(|d| d.positions.iter())
+                .zip(initial_pos.iter())
+                .map(|(a, b)| a.distance(*b) * 1000.0)
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_skin_move_mm > 50.0,
+                "H2-02 {tier:?} with silk OFF failed to update deformed skin vertices: max_move={max_skin_move_mm:.3}mm"
+            );
+
+            let mut doc_on = ForgeDocument::default();
+            doc_on.timeline.clip = MotionClipId::Jogging;
+            doc_on.cloth.enabled = true;
+            doc_on.cloth.garter_tension = 1.55;
+            doc_on.cloth.nylon_enabled = true;
+            let mut eng_on = SimulationEngine::new(alet.clone(), &doc_on);
+            for fi in 0..20u64 {
+                eng_on.step_with_lod(&mut doc_on, 1.0 / 60.0, tier, fi, 0, 1);
+                let (gg, ga) = eng_on.silk_cloth.gpu_garter_groove_uniforms(true);
+                let col = BodySkinMeshCollider::build(
+                    &eng_on.actor,
+                    &eng_on.deformed,
+                    None,
+                    0.0,
+                    (-10.0, 10.0),
+                    GpuSkinDeformParams {
+                        garter_center: glam::Vec3::new(gg[0], gg[1], gg[2]),
+                        garter_axis: glam::Vec3::new(ga[0], ga[1], ga[2]),
+                        garter_indent_m: gg[3],
+                        ..GpuSkinDeformParams::default()
+                    },
+                    None,
+                );
+                for surf in eng_on.collect_dynamic_surfaces(&doc_on) {
+                    let hits = col.count_intersecting_triangles(&surf.positions, &surf.indices);
+                    assert_eq!(
+                        hits, 0,
+                        "H2-02 {tier:?} frame {} co-worn {} had {hits} skin intersections!",
+                        fi + 1,
+                        surf.name
+                    );
+                }
+            }
+        }
+
+        // H2-02 (Mid odd-slot wake + pooled-engine reuse): waking a remote actor into Mid at slot_index=1
+        // on frame 0 must immediately produce 0 cloth intersections, exact pose match (0 mm), and preserve
+        // `doc.timeline.frame` (never reverting to a previously pooled actor's stale frame)!
+        {
+            let shared = std::sync::Arc::new(alet.clone());
+            let mut world = CosmeticCrowdWorld::new(CosmeticLodConfig::default());
+            world.spawn_actor_shared(
+                0,
+                std::sync::Arc::clone(&shared),
+                ForgeDocument::default(),
+                ActorNetPose::hero(0, [0.0, 0.0, 0.0]),
+            );
+            let mut mid_doc = ForgeDocument::default();
+            mid_doc.timeline.clip = MotionClipId::Jogging;
+            mid_doc.timeline.frame = 0;
+            mid_doc.cloth.enabled = true;
+            mid_doc.cloth.garter_tension = 1.55;
+            mid_doc.cloth.nylon_enabled = true;
+            world.spawn_actor_shared(
+                1,
+                std::sync::Arc::clone(&shared),
+                mid_doc,
+                ActorNetPose::remote(1, [25.0, 0.0, 0.0], true, 0.0),
+            );
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(1, [25.0, 0.0, 0.0], true, 0.0)],
+            );
+            world.step(1.0 / 60.0);
+            let slot1 = world.get_actor(1).unwrap();
+            assert_eq!(slot1.tier, CosmeticLodTier::Mid);
+            let eng1 = slot1.engine.as_ref().unwrap();
+            let (gg, ga) = eng1.silk_cloth.gpu_garter_groove_uniforms(true);
+            let col1 = BodySkinMeshCollider::build(
+                &eng1.actor,
+                &eng1.deformed,
+                None,
+                0.0,
+                (-10.0, 10.0),
+                GpuSkinDeformParams {
+                    garter_center: glam::Vec3::new(gg[0], gg[1], gg[2]),
+                    garter_axis: glam::Vec3::new(ga[0], ga[1], ga[2]),
+                    garter_indent_m: gg[3],
+                    ..GpuSkinDeformParams::default()
+                },
+                None,
+            );
+            for surf in eng1.collect_dynamic_surfaces(&slot1.doc) {
+                let hits = col1.count_intersecting_triangles(&surf.positions, &surf.indices);
+                assert_eq!(
+                    hits, 0,
+                    "H2-02 Mid odd-slot wake frame 0 {} had {hits} skin intersections!",
+                    surf.name
+                );
+            }
+
+            // Advance Actor 1 with REAL external motion (`Fire_Pistol.anim`) + gusting wind so
+            // `external_motion`, `sim_clock_s`, `hair_sim.sim_time_s`, and `silk_cloth.sim_time_s`
+            // are all heavily dirtied; then cull Actor 1 so its engine returns to the archetype pool.
+            let fire_clip = forge_assets::ExternalMotionClip::load(
+                &forge_assets::BuiltinAssetPaths::clips_dir().join("Fire_Pistol.anim"),
+            )
+            .expect("load Fire_Pistol.anim");
+            world
+                .get_actor_mut(1)
+                .unwrap()
+                .engine
+                .as_mut()
+                .unwrap()
+                .set_external_motion(Some(fire_clip));
+            {
+                let s1 = world.get_actor_mut(1).unwrap();
+                s1.doc.hair.gust = 0.55;
+                s1.doc.hair.wind_strength = 1.8;
+            }
+            for _ in 0..16 {
+                world.step(1.0 / 60.0);
+            }
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(1, [100.0, 0.0, 0.0], true, 0.0)],
+            );
+            assert_eq!(world.get_actor(1).unwrap().tier, CosmeticLodTier::Culled);
+            assert_eq!(world.pooled_engine_count(), 1);
+
+            // Spawn Actor 2 (brand-new actor sharing the same `Arc<ForgeActor>` archetype, with
+            // `external_motion = None`, `Jogging` frame 45, active silk + nylon + gusting hair) and
+            // wake it into `Mid` so it MUST reuse Actor 1's dirty pooled engine!
+            let mut actor2_doc = ForgeDocument::default();
+            actor2_doc.timeline.clip = MotionClipId::Jogging;
+            actor2_doc.timeline.frame = 45;
+            actor2_doc.cloth.enabled = true;
+            actor2_doc.cloth.nylon_enabled = true;
+            actor2_doc.hair.gust = 0.55;
+            actor2_doc.hair.wind_strength = 1.8;
+            let slot2_idx = world.spawn_actor_shared(
+                2,
+                std::sync::Arc::clone(&shared),
+                actor2_doc.clone(),
+                ActorNetPose::remote(2, [100.0, 0.0, 0.0], true, 0.0),
+            );
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(2, [25.0, 0.0, 0.0], true, 0.0)],
+            );
+            assert_eq!(world.get_actor(2).unwrap().tier, CosmeticLodTier::Mid);
+            assert_eq!(
+                world.pool_reuse_count(),
+                1,
+                "H2-02: Actor 2 must reuse Actor 1's pooled engine"
+            );
+            assert!(
+                world.get_actor(2).unwrap().engine.as_ref().unwrap().external_motion.is_none(),
+                "H2-02: recycled pooled engine leaked Actor 1's external_motion!"
+            );
+
+            // Build an independent FRESH engine with the exact same `actor2_doc` and step both
+            // identically across 4 frames (covering both odd & even Mid parity steps: 45 -> 47 -> 49)!
+            let mut ref_doc = actor2_doc.clone();
+            let mut fresh_eng = SimulationEngine::new(alet.clone(), &ref_doc);
+            for step_i in 0..4 {
+                let fidx = world.frame_index();
+                world.step(1.0 / 60.0);
+                fresh_eng.step_with_lod(
+                    &mut ref_doc,
+                    1.0 / 60.0,
+                    CosmeticLodTier::Mid,
+                    fidx,
+                    slot2_idx,
+                    1,
+                );
+                let slot2_after = world.get_actor(2).unwrap();
+                assert_eq!(
+                    slot2_after.doc.timeline.frame, ref_doc.timeline.frame,
+                    "H2-02 step {step_i}: recycled Mid engine frame {} != fresh engine frame {}",
+                    slot2_after.doc.timeline.frame, ref_doc.timeline.frame
+                );
+                let eng_after = slot2_after.engine.as_ref().unwrap();
+                let max_skin_err_mm = eng_after
+                    .deformed
+                    .iter()
+                    .flat_map(|d| d.positions.iter())
+                    .zip(fresh_eng.deformed.iter().flat_map(|d| d.positions.iter()))
+                    .map(|(a, b)| a.distance(*b) * 1000.0)
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_skin_err_mm < 1e-4,
+                    "H2-02 step {step_i}: recycled Mid engine skin differed from fresh engine by {max_skin_err_mm:.6}mm"
+                );
+                let (max_hair_deg, worst_bi) = eng_after
+                    .pose
+                    .local_rot
+                    .iter()
+                    .zip(fresh_eng.pose.local_rot.iter())
+                    .enumerate()
+                    .fold((0.0f32, 0usize), |(bd, bi), (i, (a, b))| {
+                        let rel = a.conjugate() * *b;
+                        let d = (2.0 * rel.xyz().length().atan2(rel.w.abs())).to_degrees();
+                        if d > bd { (d, i) } else { (bd, bi) }
+                    });
+                assert!(
+                    max_hair_deg < 1e-4,
+                    "H2-02 step {step_i} (fidx={fidx}, slot={slot2_idx}): bone {} (#{worst_bi}) differed from fresh engine by {max_hair_deg:.6}deg (rec={:?} fresh={:?})",
+                    eng_after.actor.skeleton.bones[worst_bi].name,
+                    eng_after.pose.local_rot[worst_bi],
+                    fresh_eng.pose.local_rot[worst_bi],
+                );
+                let rec_surfs = eng_after.collect_dynamic_surfaces(&slot2_after.doc);
+                let ref_surfs = fresh_eng.collect_dynamic_surfaces(&ref_doc);
+                assert_eq!(rec_surfs.len(), ref_surfs.len());
+                let max_cloth_err_mm = rec_surfs
+                    .iter()
+                    .flat_map(|s| s.positions.iter())
+                    .zip(ref_surfs.iter().flat_map(|s| s.positions.iter()))
+                    .map(|(a, b)| a.distance(*b) * 1000.0)
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_cloth_err_mm < 1e-4,
+                    "H2-02 step {step_i}: recycled Mid engine cloth/nylon differed from fresh engine by {max_cloth_err_mm:.6}mm"
+                );
+            }
+        }
+
+        // M2-01: Body morph edit (`apply_effects(body_changed)`) must preserve TetFEM volumetric skin coupling!
+        let mut doc_m = ForgeDocument::default();
+        doc_m.timeline.clip = MotionClipId::DeepSquat;
+        let mut eng_m = SimulationEngine::new(alet.clone(), &doc_m);
+        eng_m.tet_fem.inject_shockwave(3.0);
+        for _ in 0..10 {
+            eng_m.step(&mut doc_m, 1.0 / 60.0);
+        }
+        doc_m.body.channels[0] = 0.25;
+        eng_m.apply_effects(
+            &doc_m,
+            forge_core::ApplyEffects {
+                body_changed: true,
+                ..Default::default()
+            },
+        );
+        let after_edit: Vec<glam::Vec3> = eng_m
+            .deformed
+            .iter()
+            .flat_map(|d| d.positions.iter().copied())
+            .collect();
+        let mut raw_skin = eng_m.deformed.clone();
+        for (sm, def) in eng_m.actor.submeshes.iter().zip(raw_skin.iter_mut()) {
+            def.skin_parallel(sm, &eng_m.pose.world_mats, &eng_m.pose.skin_mats, eng_m.pose.root_y_offset);
+        }
+        let mut expected_skin = raw_skin;
+        eng_m
+            .tet_fem
+            .apply_to_deformed_skin(&eng_m.pose, &mut expected_skin, &doc_m.soft_tissue);
+        let max_err_mm = after_edit
+            .iter()
+            .zip(expected_skin.iter().flat_map(|d| d.positions.iter()))
+            .map(|(a, b)| a.distance(*b) * 1000.0)
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err_mm < 1e-4,
+            "M2-01: body morph edit dropped TetFEM skin coupling (diff={max_err_mm:.4}mm)"
+        );
+
+        // M2-06: Actor with 0 hair chains must FAIL `verify_consecutive_frame_temporal_jitter` when `doc.hair.enabled == true`!
+        let mut no_hair_actor = alet.clone();
+        for (bi, b) in no_hair_actor.skeleton.bones.iter_mut().enumerate() {
+            let low = b.name.to_ascii_lowercase();
+            if b.name.starts_with("Hair02_")
+                || low.contains("hair")
+                || low.contains("bang")
+                || low.contains("ponytail")
+                || low.contains("twintail")
+            {
+                b.name = format!("StaticDeco_{bi}");
+            }
+        }
+        let mut nh_doc = ForgeDocument::default();
+        nh_doc.timeline.clip = MotionClipId::DeepSquat;
+        nh_doc.hair.enabled = true;
+        let nh_eng = SimulationEngine::new(no_hair_actor, &nh_doc);
+        assert!(nh_eng.hair_sim.active_bone_indices().is_empty());
+        let nh_jm = nh_eng.verify_consecutive_frame_temporal_jitter(&nh_doc, 30);
+        assert!(
+            !nh_jm.ok,
+            "M2-06: verify_consecutive_frame_temporal_jitter must reject 0-hair-joint actor when doc.hair.enabled == true"
+        );
+    }
+
+    #[test]
+    fn real_alet_60f_consecutive_temporal_jitter_and_continuity_verification() {
+        let alet = load_actor_by_id_or_path("alet_default").expect("load Alet");
+        let mut doc = ForgeDocument::default();
+        doc.timeline.clip = MotionClipId::DeepSquat;
+        doc.timeline.paused = false;
+        doc.cloth.enabled = true;
+        doc.hair.enabled = true;
+        let eng = SimulationEngine::new(alet, &doc);
+        let jm = eng.verify_consecutive_frame_temporal_jitter(&doc, 60);
+        assert_eq!(jm.frames_evaluated, 60);
+        assert_eq!(jm.nan_count, 0);
+        assert!(
+            jm.ok,
+            "60f temporal jitter check failed: bone_step={:.2}mm bone_jitter={:.2}mm cloth_step={:.2}mm hair_step={:.2}deg",
+            jm.max_bone_step_mm, jm.max_bone_jitter_mm, jm.max_cloth_step_mm, jm.max_hair_step_deg
+        );
+    }
+
+    #[test]
+    fn round5_pool_morph_rebind_aba_safety_deep_squat_jump_zero_intersections() {
+        let alet = load_actor_by_id_or_path("alet_default").expect("load Alet");
+
+        // 1. High 1: Actor 1 with Body Preset 2 (Glamour) + ClothPin + 14mm SkinDent + Snag +
+        //    Shockwave + Gust + real `Fire_Pistol.anim` & `Slide.anim` -> culled -> Actor 2 with
+        //    Body Preset 0 (Default) wakes into Mid & Near reusing Actor 1's pooled engine ->
+        //    MUST match fresh `SimulationEngine::new` to 0.000 mm skin/silk/nylon & 0.000 deg hair!
+        for clip_file in ["Fire_Pistol.anim", "Slide.anim"] {
+            for (tier_label, dist_x, expected_tier) in [
+                ("Mid", 25.0, CosmeticLodTier::Mid),
+                ("Near", 5.0, CosmeticLodTier::Near),
+            ] {
+                let shared = std::sync::Arc::new(alet.clone());
+                let mut world = CosmeticCrowdWorld::new(CosmeticLodConfig::default());
+                world.spawn_actor_shared(
+                    0,
+                    std::sync::Arc::clone(&shared),
+                    ForgeDocument::default(),
+                    ActorNetPose::hero(0, [0.0, 0.0, 0.0]),
+                );
+
+                let mut doc1 = ForgeDocument::default();
+                doc1.body.enabled = true;
+                doc1.body.preset_index = 2;
+                doc1.body.channels = forge_core::BODY_PRESET_VALUES[2];
+                doc1.timeline.clip = MotionClipId::Jogging;
+                doc1.cloth.enabled = true;
+                doc1.cloth.garter_tension = 1.55;
+                doc1.cloth.nylon_enabled = true;
+                doc1.cloth.nylon_snags.push(forge_core::NylonSnagSpec {
+                    uv: [0.25, 0.42],
+                    severity: 1.0,
+                });
+                doc1.hair.gust = 0.60;
+                doc1.hair.wind_strength = 1.9;
+                world.spawn_actor_shared(
+                    1,
+                    std::sync::Arc::clone(&shared),
+                    doc1,
+                    ActorNetPose::remote(1, [dist_x, 0.0, 0.0], true, 0.0),
+                );
+                world.update_camera_and_poses(
+                    [0.0, 0.0, 0.0],
+                    &[ActorNetPose::remote(1, [dist_x, 0.0, 0.0], true, 0.0)],
+                );
+                {
+                    let slot1 = world.get_actor_mut(1).unwrap();
+                    let eng1 = slot1.engine.as_mut().unwrap();
+                    let ext = forge_assets::ExternalMotionClip::load(
+                        &forge_assets::BuiltinAssetPaths::clips_dir().join(clip_file),
+                    )
+                    .expect("load external clip");
+                    eng1.set_external_motion(Some(ext));
+                    if let Some(pin_p) = eng1
+                        .silk_cloth
+                        .build_render_surfaces(&slot1.doc.cloth)
+                        .first()
+                        .and_then(|s| s.positions.get(20).copied())
+                    {
+                        slot1.doc.cloth.cloth_pin = Some(forge_core::ClothPinSpec {
+                            world_pos: pin_p.to_array(),
+                            pull_delta: [0.0, 0.02, 0.03],
+                            panel_index: None,
+                            vertex_index: None,
+                        });
+                    }
+                    let lt = eng1.actor.skeleton.find("L_Thigh").unwrap();
+                    let ls = eng1.actor.skeleton.find("L_Shin").unwrap();
+                    let dent_p = eng1.pose.world_pos(lt).lerp(eng1.pose.world_pos(ls), 0.45)
+                        + glam::Vec3::new(0.0, 0.0, 0.08);
+                    slot1.doc.cloth.skin_dent = Some(forge_core::SkinDentSpec {
+                        world_pos: dent_p.to_array(),
+                        depth_mm: 14.0,
+                        radius_mm: 36.0,
+                    });
+                    eng1.sync_interactive_state_from_doc(&slot1.doc);
+                    eng1.soft_tissue.inject_global_shockwave(2.5);
+                    eng1.tet_fem.inject_shockwave(2.5);
+                }
+                for _ in 0..10 {
+                    world.step_with_budget_sample(1.0 / 60.0, 2.0);
+                }
+                world.update_camera_and_poses(
+                    [0.0, 0.0, 0.0],
+                    &[ActorNetPose::remote(1, [100.0, 0.0, 0.0], true, 0.0)],
+                );
+                assert_eq!(world.get_actor(1).unwrap().tier, CosmeticLodTier::Culled);
+                assert_eq!(world.pooled_engine_count(), 1);
+
+                // Actor 2: Default body (Preset 0), external_motion = None, Jogging frame 45
+                let mut doc2 = ForgeDocument::default();
+                doc2.body.enabled = true;
+                doc2.body.preset_index = 0;
+                doc2.body.channels = [0.0; 14];
+                doc2.timeline.clip = MotionClipId::Jogging;
+                doc2.timeline.frame = 45;
+                doc2.cloth.enabled = true;
+                doc2.cloth.garter_tension = 1.55;
+                doc2.cloth.nylon_enabled = true;
+                doc2.hair.gust = 0.55;
+                doc2.hair.wind_strength = 1.8;
+                let slot2_idx = world.spawn_actor_shared(
+                    2,
+                    std::sync::Arc::clone(&shared),
+                    doc2.clone(),
+                    ActorNetPose::remote(2, [100.0, 0.0, 0.0], true, 0.0),
+                );
+                world.update_camera_and_poses(
+                    [0.0, 0.0, 0.0],
+                    &[ActorNetPose::remote(2, [dist_x, 0.0, 0.0], true, 0.0)],
+                );
+                assert_eq!(world.get_actor(2).unwrap().tier, expected_tier);
+                assert_eq!(world.pool_reuse_count(), 1);
+
+                let mut ref_doc = doc2.clone();
+                let mut fresh_eng = SimulationEngine::new(alet.clone(), &ref_doc);
+                for step_i in 0..3 {
+                    let fidx = world.frame_index();
+                    world.step_with_budget_sample(1.0 / 60.0, 2.0);
+                    fresh_eng.step_with_lod(
+                        &mut ref_doc,
+                        1.0 / 60.0,
+                        expected_tier,
+                        fidx,
+                        slot2_idx,
+                        1,
+                    );
+                    let slot2 = world.get_actor(2).unwrap();
+                    let eng2 = slot2.engine.as_ref().unwrap();
+                    assert_eq!(slot2.doc.timeline.frame, ref_doc.timeline.frame);
+
+                    let skin_err_mm = eng2
+                        .deformed
+                        .iter()
+                        .flat_map(|d| d.positions.iter())
+                        .zip(fresh_eng.deformed.iter().flat_map(|d| d.positions.iter()))
+                        .map(|(a, b)| a.distance(*b) * 1000.0)
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        skin_err_mm < 1e-3,
+                        "High 1 ({clip_file}/{tier_label}/step {step_i}): skin err {skin_err_mm:.4}mm"
+                    );
+
+                    let rec_surfs = eng2.collect_dynamic_surfaces(&slot2.doc);
+                    let ref_surfs = fresh_eng.collect_dynamic_surfaces(&ref_doc);
+                    assert_eq!(rec_surfs.len(), ref_surfs.len());
+                    for (rs, fs) in rec_surfs.iter().zip(ref_surfs.iter()) {
+                        let err_mm = rs
+                            .positions
+                            .iter()
+                            .zip(fs.positions.iter())
+                            .map(|(a, b)| a.distance(*b) * 1000.0)
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            err_mm < 1e-3,
+                            "High 1 ({clip_file}/{tier_label}/step {step_i}) surface {} err {err_mm:.4}mm",
+                            rs.name
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. High 2: Removing all 16 actors using a 96-vertex mannequin Arc MUST drop/purge its
+        //    pool so a newly allocated Alet Arc can NEVER reuse a stale mannequin engine!
+        {
+            let mut world = CosmeticCrowdWorld::new(CosmeticLodConfig::default());
+            for round in 0..4u64 {
+                let mannequin =
+                    std::sync::Arc::new(forge_assets::build_procedural_fallback_actor());
+                let mannequin_verts = mannequin.total_vertex_count();
+                assert!(mannequin_verts < 1000);
+                let mut poses = Vec::new();
+                for k in 0..16u64 {
+                    let id = round * 100 + k;
+                    let p = ActorNetPose::remote(id, [4.0 + k as f64 * 0.2, 0.0, 0.0], true, 0.0);
+                    world.spawn_actor_shared(id, std::sync::Arc::clone(&mannequin), ForgeDocument::default(), p);
+                    poses.push(p);
+                }
+                world.update_camera_and_poses([0.0, 0.0, 0.0], &poses);
+                world.step_with_budget_sample(1.0 / 60.0, 2.0);
+                for k in 0..16u64 {
+                    assert!(world.remove_actor(round * 100 + k));
+                }
+                drop(mannequin);
+
+                let alet_arc = std::sync::Arc::new(alet.clone());
+                let alet_id = 10_000 + round;
+                world.spawn_actor_shared(
+                    alet_id,
+                    std::sync::Arc::clone(&alet_arc),
+                    ForgeDocument::default(),
+                    ActorNetPose::remote(alet_id, [4.0, 0.0, 0.0], true, 0.0),
+                );
+                world.update_camera_and_poses(
+                    [0.0, 0.0, 0.0],
+                    &[ActorNetPose::remote(alet_id, [4.0, 0.0, 0.0], true, 0.0)],
+                );
+                let eng = world.get_actor(alet_id).unwrap().engine.as_ref().unwrap();
+                assert_eq!(
+                    eng.actor.total_vertex_count(),
+                    alet.total_vertex_count(),
+                    "High 2: Alet actor received stale mannequin engine ({} verts)!",
+                    eng.actor.total_vertex_count()
+                );
+                assert!(world.remove_actor(alet_id));
+            }
+        }
+
+        // 3. High 3: Fresh `SimulationEngine::new` at DeepSquat frame 133 & JumpLand frame 68
+        //    (plus additional extreme frames) MUST have EXACT 0 garment-skin intersections!
+        for (clip, frames) in [
+            (MotionClipId::DeepSquat, &[0u32, 60, 120, 133, 150, 210][..]),
+            (MotionClipId::JumpLand, &[0u32, 45, 68, 90, 135, 180][..]),
+        ] {
+            for &fr in frames {
+                let mut doc = ForgeDocument::default();
+                doc.timeline.clip = clip;
+                doc.timeline.frame = fr;
+                doc.cloth.enabled = true;
+                doc.cloth.garter_tension = 1.55;
+                doc.cloth.nylon_enabled = true;
+                let eng = SimulationEngine::new(alet.clone(), &doc);
+                let (gg, ga) = eng.silk_cloth.gpu_garter_groove_uniforms(true);
+                let col = BodySkinMeshCollider::build(
+                    &eng.actor,
+                    &eng.deformed,
+                    None,
+                    0.0,
+                    (-10.0, 10.0),
+                    GpuSkinDeformParams {
+                        garter_center: glam::Vec3::new(gg[0], gg[1], gg[2]),
+                        garter_axis: glam::Vec3::new(ga[0], ga[1], ga[2]),
+                        garter_indent_m: gg[3],
+                        ..GpuSkinDeformParams::default()
+                    },
+                    None,
+                );
+                for surf in eng.collect_dynamic_surfaces(&doc) {
+                    let hits = col.count_intersecting_triangles(&surf.positions, &surf.indices);
+                    if hits > 0 {
+                        let mut hit_tris = Vec::new();
+                        for (ti, tri) in surf.indices.chunks_exact(3).enumerate() {
+                            if col.count_intersecting_triangles(&surf.positions, tri) > 0 {
+                                let c = (surf.positions[tri[0] as usize]
+                                    + surf.positions[tri[1] as usize]
+                                    + surf.positions[tri[2] as usize])
+                                    / 3.0;
+                                hit_tris.push((ti, tri[0], tri[1], tri[2], c));
+                            }
+                        }
+                        let hips_bi = eng.actor.skeleton.find("M_Hips").unwrap();
+                        let lt_bi = eng.actor.skeleton.find("L_Thigh").unwrap();
+                        let ls_bi = eng.actor.skeleton.find("L_Shin").unwrap();
+                        panic!(
+                            "High 3: fresh engine {:?} frame {} surface {} had {hits} hits! hips={:?} l_thigh={:?} l_shin={:?} sample_hits={:?}",
+                            clip,
+                            fr,
+                            surf.name,
+                            eng.pose.world_pos(hips_bi),
+                            eng.pose.world_pos(lt_bi),
+                            eng.pose.world_pos(ls_bi),
+                            &hit_tris[..hit_tris.len().min(6)],
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Low 1: `has_rig == false` (Cinder VRM1) pooled engine reuse MUST reset `motion_ik`
+        //    clock immediately upon acquire (before first `step`)!
+        {
+            let cinder = load_actor_by_id_or_path("cinder_vrm").expect("load Cinder VRM1");
+            let shared_c = std::sync::Arc::new(cinder);
+            let mut world = CosmeticCrowdWorld::new(CosmeticLodConfig::default());
+            let mut cdoc1 = ForgeDocument::default();
+            cdoc1.timeline.frame = 73;
+            world.spawn_actor_shared(
+                1,
+                std::sync::Arc::clone(&shared_c),
+                cdoc1,
+                ActorNetPose::remote(1, [5.0, 0.0, 0.0], true, 0.0),
+            );
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(1, [5.0, 0.0, 0.0], true, 0.0)],
+            );
+            assert_eq!(
+                world.get_actor(1).unwrap().engine.as_ref().unwrap().motion_ik.current_frame(),
+                73
+            );
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(1, [100.0, 0.0, 0.0], true, 0.0)],
+            );
+            let mut cdoc2 = ForgeDocument::default();
+            cdoc2.timeline.frame = 0;
+            world.spawn_actor_shared(
+                2,
+                std::sync::Arc::clone(&shared_c),
+                cdoc2,
+                ActorNetPose::remote(2, [100.0, 0.0, 0.0], true, 0.0),
+            );
+            world.update_camera_and_poses(
+                [0.0, 0.0, 0.0],
+                &[ActorNetPose::remote(2, [5.0, 0.0, 0.0], true, 0.0)],
+            );
+            assert_eq!(world.pool_reuse_count(), 1);
+            let eng_c2 = world.get_actor(2).unwrap().engine.as_ref().unwrap();
+            assert_eq!(
+                eng_c2.motion_ik.current_frame(),
+                0,
+                "Low 1: Cinder reused engine kept stale frame {}",
+                eng_c2.motion_ik.current_frame()
+            );
+            assert_eq!(eng_c2.motion_ik.clip_time, 0.0);
         }
     }
 }

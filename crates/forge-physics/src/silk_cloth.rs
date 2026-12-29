@@ -970,6 +970,19 @@ impl SilkClothSolver {
         self.rebuild_garter_mesh(pose, garter_tension);
     }
 
+    /// H2-02: Resets solver clock, XPBD Lagrange multipliers, telemetry counters, and pin state so
+    /// a pooled engine starts identically to a freshly bound `SilkClothSolver` with zero gust drift.
+    pub fn reset_for_pool_reuse(&mut self, pose: &PoseBuffer, garter_tension: f32) {
+        self.sim_time_s = 0.0;
+        self.total_substeps = 0;
+        self.nan_count = 0;
+        self.last_pin_resolved = None;
+        for panel in &mut self.panels {
+            panel.lambdas.fill(0.0);
+        }
+        self.resync_to_pose(pose, garter_tension);
+    }
+
     pub fn step(
         &mut self,
         pose: &PoseBuffer,
@@ -1313,9 +1326,10 @@ impl SilkClothSolver {
         self.garter_surface.indices = indices;
     }
 
-    /// High 2: Conforms the velvet waistband & thigh garter directly onto the LIVE GPU-matched
-    /// deformed body skin via radial raycasting (`<= 3.5 mm` tight hug!) and projects ALL 4 silk/lace
-    /// panels + waistband + garter strictly clear of ALL 121k+ body/hand/finger/nail skin triangles!
+    /// High 2 + H2-01: Conforms the velvet waistband & thigh garter directly onto the LIVE GPU-matched
+    /// deformed body skin (including active garter groove AND any co-worn nylon skin dent!) via radial
+    /// raycasting (`<= 3.5 mm` tight hug!) and projects ALL 4 silk/lace panels + waistband + garter
+    /// strictly clear of ALL 131k+ body/hand/finger/nail skin triangles!
     pub fn project_against_skin(
         &mut self,
         pose: &PoseBuffer,
@@ -1323,15 +1337,37 @@ impl SilkClothSolver {
         deformed: &[DeformedSubMesh],
         cloth_enabled: bool,
     ) {
+        self.project_against_skin_with_dent(
+            pose,
+            actor,
+            deformed,
+            cloth_enabled,
+            GpuSkinDeformParams::default(),
+            None,
+        );
+    }
+
+    pub fn project_against_skin_with_dent(
+        &mut self,
+        pose: &PoseBuffer,
+        actor: &ForgeActor,
+        deformed: &[DeformedSubMesh],
+        cloth_enabled: bool,
+        skin_dent: GpuSkinDeformParams,
+        dent_leg_bones: Option<&HashSet<usize>>,
+    ) {
         if !cloth_enabled || self.panels.is_empty() {
             return;
         }
         let (gg, ga) = self.gpu_garter_groove_uniforms(true);
         let deform = GpuSkinDeformParams {
+            dent_pos: skin_dent.dent_pos,
+            dent_normal: skin_dent.dent_normal,
+            dent_radius_m: skin_dent.dent_radius_m,
+            dent_depth_m: skin_dent.dent_depth_m,
             garter_center: Vec3::new(gg[0], gg[1], gg[2]),
             garter_axis: Vec3::new(ga[0], ga[1], ga[2]),
             garter_indent_m: gg[3],
-            ..GpuSkinDeformParams::default()
         };
         let core_filter = if self.body_core_bones.is_empty() {
             None
@@ -1343,23 +1379,23 @@ impl SilkClothSolver {
             deformed,
             core_filter,
             0.25,
-            (0.10, 1.25),
+            (-10.0, 10.0),
             deform,
-            None,
+            dent_leg_bones,
         );
         if collider.is_empty() {
             return;
         }
-        // Full-body collider including hands, fingers & nails (`bone_filter: None`) so cloth/lace
-        // NEVER intersects swinging fingers/nails on ANY frame!
+        // Full-body collider (`(-10.0, 10.0)` includes ALL 131k+ body/hand/finger/nail triangles)
+        // so cloth/lace NEVER intersects swinging fingers/nails or any skin triangle on ANY frame!
         let all_body_collider = BodySkinMeshCollider::build(
             actor,
             deformed,
             None,
             0.0,
-            (0.05, 1.30),
+            (-10.0, 10.0),
             deform,
-            None,
+            dent_leg_bones,
         );
 
         // 0. Conform VelvetWaist (48 segs x 4 rows) & Garter (g_segs x 3 rows) directly onto
@@ -1469,6 +1505,7 @@ impl SilkClothSolver {
             }
         }
 
+        let (hips_p_fallback, _) = self.hips_frame(pose);
         for panel in &mut self.panels {
             // 1. Push clear of deformed core body skin AND any touching hands/fingers/nails
             collider.project_surface_clear(&mut panel.pos, &panel.indices, 0.0026, 16);
@@ -1536,6 +1573,12 @@ impl SilkClothSolver {
                 0.0008,
                 16,
             );
+            all_body_collider.resolve_remaining_intersections_strict(
+                &mut panel.pos,
+                &panel.indices,
+                hips_p_fallback,
+                160,
+            );
             for i in 0..panel.pos.len() {
                 if panel.inv_mass[i] == 0.0 {
                     panel.prev[i] = panel.pos[i];
@@ -1544,6 +1587,7 @@ impl SilkClothSolver {
         }
 
         if !self.garter_surface.positions.is_empty() {
+            let (hips_p, _) = self.hips_frame(pose);
             collider.project_surface_clear(
                 &mut self.garter_surface.positions,
                 &self.garter_surface.indices,
@@ -1555,6 +1599,17 @@ impl SilkClothSolver {
                 &self.garter_surface.indices,
                 0.0008,
                 16,
+            );
+            let garter_fallback = if self.garter_ring_active {
+                self.garter_ring_center
+            } else {
+                hips_p
+            };
+            all_body_collider.resolve_remaining_intersections_strict(
+                &mut self.garter_surface.positions,
+                &self.garter_surface.indices,
+                garter_fallback,
+                160,
             );
             // Recompute smooth outward normals on the projected waistband + garter mesh
             let n = self.garter_surface.positions.len();

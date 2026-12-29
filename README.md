@@ -7,8 +7,9 @@ Unity 런타임, Three.js, HTML 의존성 없이 동작하며 워크스페이스
 
 ## 핵심 기능
 
-### 1. 통합 실시간 물리 시뮬레이션 엔진 (9종 솔버, 공통 720,000 ticks/s 정수 클록)
+### 1. 통합 실시간 물리 시뮬레이션 엔진 (10종 솔버, 공통 720,000 ticks/s 정수 클록)
 - **240 Hz 5부위 연조직 솔버 (`soft_tissue.rs`)**: 가슴·둔부·복부·허벅지·팔뚝 20노드 초탄성 스프링-질량 결합, 5종 프리셋(`Off` / `Realistic` / `Soft` / `Extreme` / `JellyOverdrive`), 실시간 5부위 파형 텔레메트리 및 0–32 mm 교정 GPU FEM 히트맵.
+- **240 Hz 3D 체적 사면체 Neo-Hookean XPBD FEM (`tet_fem.rs`)**: 5구역 3계층(피부·지방·근육 코어) `1,600`사면체/`625`정점 체적 연속체 솔버, 라이브 캐릭터 스킨·충돌기·GPU FEM 히트맵 결합, 자세 기반 능동 근육 강성 변조, 3G 충격파 및 지속 `-10G` 후면 압착(`20 FPS 2x JellyOverdrive`)에서 사면체 반전 `0건`·`det(F) >= 0.35`·부피 오차 `< 2.0%`·최대 변위 `<= 45.0 mm`.
 - **270프레임 평발 생체역학 IK (`ik_motion.rs`)**: 뒤꿈치·중족골·발가락 끝 3구역 독립 보정, 내장 모션 7종, 무게중심(CoM) 및 발 지지 다각형 오버레이.
 - **120 Hz 멀티 스트랜드 헤어 (`hair_sim.rs`)**: 4종 프리셋, 바람·돌풍 임펄스, 부모 기준 관절당 `34.0 deg` 제한 및 신체 캡슐 비관통 회피.
 - **120 Hz VRM 1.0 SpringBone (`vrm_spring.rs`)**: 공식 `VRMC_springBone` 관절 체인 및 다중 구/캡슐 충돌체 비관통 솔버.
@@ -37,8 +38,8 @@ Unity 런타임, Three.js, HTML 의존성 없이 동작하며 워크스페이스
 |---|---|
 | `crates/forge-core` | 문서 스키마 v2(`ForgeDocument`), 전역 범위(`ForgeRanges`), 통합 Undo/Redo `CommandStack`, 신뢰 MCP 레지스트리 |
 | `crates/forge-assets` | FBX(`ufbx`), 하드닝된 glTF 2.0 / VRM 1.0 로더, `.bvh`/`.anim` 파서, 무기 프롭 로더, 절차적 기본 마네킹 |
-| `crates/forge-physics` | 통합 시뮬레이션 파이프라인, 9종 물리 솔버, 실시간 변형 피부 삼각형 공간 충돌기(`BodySkinMeshCollider`) |
-| `crates/forge-render` | `wgpu` 4x MSAA 오프스크린 렌더러, `OrbitCamera`, WGSL 캐릭터·광학 셰이더, GPU 하드웨어 정밀도 시험 |
+| `crates/forge-physics` | 통합 시뮬레이션 파이프라인, 10종 물리 솔버(3D 사면체 Neo-Hookean FEM 포함), 실시간 변형 피부 삼각형 공간 충돌기(`BodySkinMeshCollider`), 60f 연속 프레임 지터 검증 |
+| `crates/forge-render` | `wgpu` 4x MSAA 오프스크린 렌더러, `OrbitCamera`, WGSL 캐릭터·광학 셰이더, GPU 하드웨어 광학 정밀도 및 16f 연속 플리커 시험 |
 | `crates/forge-mcp` | MCP 2024-11-05 JSON-RPC 2.0 파서, Stdio/HTTP 브리지 서버, 외부 MCP 호스트 |
 | `crates/forge-studio` | 5구역 도킹 GUI, 기즈모·오버레이, 샌드박스 상태 관리, Blender 5.3 Cycles 브리지, CLI 진입점 |
 
@@ -96,6 +97,8 @@ Assets/
 - [프로젝트 목표 (docs/project-goals.md)](docs/project-goals.md)
 - [Phase 5 극한 물리 로드맵 및 TODO (docs/ROADMAP_TODO.md)](docs/ROADMAP_TODO.md)
 - [실증 조사: wgpu Compute XPBD GPU 백엔드 (docs/research/2026-12-29-wgpu-compute-xpbd.md)](docs/research/2026-12-29-wgpu-compute-xpbd.md)
+- [실증 조사: 131k 삼각형 GPU 공간 해시 충돌기 (docs/research/2026-12-29-gpu-spatial-hash-131k.md)](docs/research/2026-12-29-gpu-spatial-hash-131k.md)
+- [실증 조사: 3D 사면체 Neo-Hookean FEM (docs/research/2026-12-29-tet-neo-hookean-fem.md)](docs/research/2026-12-29-tet-neo-hookean-fem.md)
 
 ---
 

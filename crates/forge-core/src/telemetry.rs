@@ -99,6 +99,47 @@ pub struct Phase4Metrics {
     pub phase4_nan_count: u32,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Phase5Metrics {
+    pub tet_fem_zone_count: usize,
+    pub tet_fem_tetra_count: usize,
+    pub tet_fem_bound_skin_vertices: usize,
+    pub tet_fem_inversion_count: u32,
+    pub tet_fem_min_det: f32,
+    pub tet_fem_max_vol_err_pct: f32,
+    pub tet_fem_max_disp_mm: f32,
+    pub tet_fem_min_z_margin_mm: f32,
+    pub tet_fem_shock_3g_pass: bool,
+    pub tet_fem_crush_10g_pass: bool,
+    pub tet_fem_crush_10g_min_det: f32,
+    pub tet_fem_crush_10g_max_vol_err_pct: f32,
+    pub tet_fem_crush_10g_max_disp_mm: f32,
+    pub temporal_jitter_frames: u32,
+    pub temporal_max_bone_step_mm: f32,
+    pub temporal_max_bone_jitter_mm: f32,
+    pub temporal_max_cloth_step_mm: f32,
+    pub temporal_max_hair_step_deg: f32,
+    pub temporal_jitter_ok: bool,
+    pub render_flicker_frames: u32,
+    pub render_max_frame_luma_delta: f32,
+    pub render_median_luma_delta: f32,
+    pub render_min_centered_delta: f32,
+    pub render_max_single_frame_jump_pct: f32,
+    pub render_max_global_luma_strobe: f32,
+    pub render_max_flash_revert_pixel_pct: f32,
+    pub render_min_frame_luma_span: u8,
+    pub render_min_active_pixel_pct: f32,
+    pub render_active_motion_frames: u32,
+    pub render_max_strobe_pixel_pct: f32,
+    pub render_flicker_ok: bool,
+    pub gui_e2e_ok: bool,
+    pub gui_e2e_width: u32,
+    pub gui_e2e_height: u32,
+    pub gui_e2e_actions_verified: u32,
+    pub gui_e2e_luma_span: u8,
+    pub phase5_nan_count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProofReport {
     pub engine: String,
@@ -121,6 +162,8 @@ pub struct ProofReport {
     pub phase2: Phase2Metrics,
     pub phase3: Phase3Metrics,
     pub phase4: Phase4Metrics,
+    #[serde(default)]
+    pub phase5: Phase5Metrics,
     pub session_roundtrip_ok: bool,
     pub mcp_roundtrip_ok: bool,
     pub undo_redo_ok: bool,

@@ -101,6 +101,8 @@ struct HairChainNode {
     pos: Vec3,
     prev_pos: Vec3,
     rest_clearance: Vec<f32>,
+    /// Previous frame's final collision-free local rotation for smooth temporal rate-limiting (zero snapping!).
+    last_local_rot: Option<Quat>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +166,19 @@ impl HairChainSolver {
             .iter()
             .map(|c| c.nodes.iter().filter(|n| n.bone_idx.is_some()).count())
             .sum()
+    }
+
+    /// M2-06: Returns the exact sorted, deduplicated skeleton bone indices actively owned and
+    /// simulated by `HairChainSolver` (automatically excluding `VrmSpringBoneSolver` bones).
+    pub fn active_bone_indices(&self) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .chains
+            .iter()
+            .flat_map(|c| c.nodes.iter().filter_map(|n| n.bone_idx))
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// M-03: Measures exact maximum post-writeback capsule penetration (mm) across ALL real hair bones
@@ -401,6 +416,7 @@ impl HairChainSolver {
                     pos: wp,
                     prev_pos: wp,
                     rest_clearance: clearances,
+                    last_local_rot: None,
                 });
             }
 
@@ -424,11 +440,9 @@ impl HairChainSolver {
             let tip_local_dir = (inv_anchor_rot * tip_dir_world)
                 .try_normalize()
                 .unwrap_or(Vec3::NEG_Y);
-            let tip_parent_rot = skel.bones[last_bi]
-                .parent
-                .map(|p| pose.world_rot(p))
-                .unwrap_or(anchor_rot);
-            let tip_parent_local_dir = (tip_parent_rot.inverse() * tip_dir_world)
+            // M-06: Store virtual tip direction in `last_bi`'s own bone-local frame (matching both
+            // writeback direction reconstruction and final tip sync consistently!).
+            let tip_parent_local_dir = (pose.world_rot(last_bi).inverse() * tip_dir_world)
                 .try_normalize()
                 .unwrap_or(Vec3::NEG_Y);
             let tip_clearances = caps
@@ -443,6 +457,7 @@ impl HairChainSolver {
                 pos: tip_wp,
                 prev_pos: tip_wp,
                 rest_clearance: tip_clearances,
+                last_local_rot: None,
             });
 
             let phase = (self.chains.len() as f32) * 1.137;
@@ -477,6 +492,7 @@ impl HairChainSolver {
             let root_wp = pose.world_pos(chain.root_bone);
             chain.nodes[0].pos = root_wp;
             chain.nodes[0].prev_pos = root_wp;
+            chain.nodes[0].last_local_rot = None;
             for k in 1..chain.nodes.len() {
                 let d = (anchor_rot * chain.nodes[k].rest_local_dir)
                     .try_normalize()
@@ -484,8 +500,20 @@ impl HairChainSolver {
                 let p = chain.nodes[k - 1].pos + d * chain.nodes[k].rest_len;
                 chain.nodes[k].pos = p;
                 chain.nodes[k].prev_pos = p;
+                chain.nodes[k].last_local_rot = None;
             }
         }
+    }
+
+    /// H2-02: Resets solver clock, telemetry counters, and strand state so a pooled engine starts
+    /// identically to a freshly bound `HairChainSolver` with zero wind-gust phase drift.
+    pub fn reset_for_pool_reuse(&mut self, pose: &PoseBuffer) {
+        self.sim_time_s = 0.0;
+        self.total_substeps = 0;
+        self.max_sway_deg = 0.0;
+        self.nan_count = 0;
+        self.head_init = false;
+        self.resync_to_pose(pose);
     }
 
     fn eval_capsules(&self, pose: &PoseBuffer) -> Vec<WorldCapsule> {
@@ -744,7 +772,7 @@ impl HairChainSolver {
                     let len = diff.length().max(1e-4);
                     (len, diff / len)
                 } else {
-                    let d = (parent_world_rot * chain.nodes[k + 1].rest_parent_local_dir)
+                    let d = (cur_bone_world_rot * chain.nodes[k + 1].rest_parent_local_dir)
                         .try_normalize()
                         .unwrap_or(Vec3::NEG_Y);
                     (chain.nodes[k + 1].rest_len, d)
@@ -757,6 +785,17 @@ impl HairChainSolver {
                 let eval_pen = |dir: Vec3| -> f32 {
                     eval_point_pen(p_cur + dir * child_len, &chain.nodes[k + 1].rest_clearance)
                 };
+                // Temporal continuity reference direction: when a capsule forces a cone sweep,
+                // prefer the clearing direction closest to the previous frame's smooth orientation!
+                let prev_ref_dir = chain.nodes[k]
+                    .last_local_rot
+                    .map(|prev_l| {
+                        let prev_wrot = (parent_world_rot * prev_l).normalize();
+                        (prev_wrot * cur_bone_world_rot.inverse() * rest_dir)
+                            .try_normalize()
+                            .unwrap_or(clamped_sd)
+                    })
+                    .unwrap_or(clamped_sd);
 
                 let final_sd = if eval_pen(clamped_sd) <= 1e-6 {
                     clamped_sd
@@ -789,7 +828,7 @@ impl HairChainSolver {
                             let cand = (rest_dir * ang_r.cos() + tang * ang_r.sin()).normalize_or_zero();
                             let p_err = eval_pen(cand);
                             if p_err <= 1e-6 {
-                                let d2 = cand.distance_squared(clamped_sd);
+                                let d2 = cand.distance_squared(prev_ref_dir);
                                 if best_clear.is_none_or(|(_, bd)| d2 < bd) {
                                     best_clear = Some((cand, d2));
                                 }
@@ -803,9 +842,34 @@ impl HairChainSolver {
 
                 let delta_world = Quat::from_rotation_arc(rest_dir, final_sd);
                 let new_world_rot = (delta_world * cur_bone_world_rot).normalize();
-                pose.local_rot[bi] = canonical_quat(parent_world_rot.inverse() * new_world_rot);
+                let mut target_local = canonical_quat(parent_world_rot.inverse() * new_world_rot);
+                // Smooth temporal rate-limiter when collision-free: prevents 1-frame cone-flip snapping
+                // while NEVER sacrificing 0.000 mm capsule clearance (Principle 3)!
+                if !paused
+                    && let Some(prev_l) = chain.nodes[k].last_local_rot
+                {
+                    let max_step_rad = 8.0_f32.to_radians() * (step_dt * 60.0).clamp(0.5, 2.5);
+                    let ang = prev_l.angle_between(target_local);
+                    if ang.is_finite() && ang > max_step_rad {
+                        let limited = canonical_quat(prev_l.slerp(target_local, max_step_rad / ang));
+                        let lim_wrot = (parent_world_rot * limited).normalize();
+                        let lim_dir = (lim_wrot * cur_bone_world_rot.inverse() * rest_dir)
+                            .try_normalize()
+                            .unwrap_or(final_sd);
+                        if limited.angle_between(orig_local_rots[bi]) <= max_rad + 1e-4
+                            && eval_pen(lim_dir) <= 1e-6
+                        {
+                            target_local = limited;
+                        }
+                    }
+                }
+                pose.local_rot[bi] = target_local;
                 pose.recompute_subtree(actor, bi);
-                chain.nodes[k + 1].pos = p_cur + final_sd * child_len;
+                if let Some(child_bi) = chain.nodes[k + 1].bone_idx {
+                    chain.nodes[k + 1].pos = pose.world_pos(child_bi);
+                } else {
+                    chain.nodes[k + 1].pos = p_cur + final_sd * child_len;
+                }
             }
 
             // Sync chain node positions before cross-chain skeleton clearance pass
@@ -884,38 +948,66 @@ impl HairChainSolver {
                 let mut best_local = saved_local;
                 let mut best_score = (cur_bad_pen, global_pen);
 
-                let test_cand = |cand_local: Quat,
-                                 pose_ref: &mut PoseBuffer,
-                                 best_l: &mut Quat,
-                                 best_sc: &mut (f32, f32)|
-                 -> bool {
-                    pose_ref.local_rot[j_bi] = cand_local;
-                    pose_ref.recompute_subtree(actor, j_bi);
+                // 1. Minimal-jump slerp back toward pre-hair `orig_local_rots[j_bi]` (M-05):
+                //    Scan a dense 20-step descending grid `t = 1.0 -> 0.0` so disjoint multi-collider
+                //    clearing intervals NEVER drop the nearest clearing bracket, then refine via
+                //    8-step binary search inside `[t_clear, min(t_clear + 0.05, 1.0)]`!
+                let mut cleared = false;
+                let mut best_clear_dot = -1.0f32;
+                let mut best_clear_local = None;
+                let mut bracket_lo: Option<f32> = None;
+                for k_step in (0..=20).rev() {
+                    let t = k_step as f32 / 20.0;
+                    let cand = canonical_quat(orig_l.slerp(saved_local, t));
+                    pose.local_rot[j_bi] = cand;
+                    pose.recompute_subtree(actor, j_bi);
                     let bp = eval_point_pen(
-                        pose_ref.world_pos(bad_bi),
+                        pose.world_pos(bad_bi),
                         &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
                     );
-                    let (gp, _) = eval_all_hair_max_pen(pose_ref);
-                    // Accept if it strictly reduces the target bone's penetration without worsening global worst!
-                    if bp < best_sc.0 - 1e-7 && gp <= best_sc.1 + 1e-5 {
-                        *best_sc = (bp, gp);
-                        *best_l = cand_local;
-                        return bp <= 1e-6;
-                    }
-                    false
-                };
-
-                // 1. Try slerping back toward pre-hair `orig_local_rots[j_bi]` (always head-capsule safe!)
-                let mut cleared = false;
-                for t in [0.0f32, 0.25, 0.5, 0.75] {
-                    let cand = canonical_quat(orig_l.slerp(saved_local, t));
-                    if test_cand(cand, pose, &mut best_local, &mut best_score) {
-                        cleared = true;
+                    let (gp, _) = eval_all_hair_max_pen(pose);
+                    if bp <= 1e-6 && gp <= global_pen + 1e-5 {
+                        bracket_lo = Some(t);
+                        best_local = cand;
                         break;
+                    } else if bp < best_score.0 - 1e-7 && gp <= best_score.1 + 1e-5 {
+                        best_score = (bp, gp);
+                        best_local = cand;
                     }
                 }
-                // 2. If still penetrating (e.g. moving shoulder/chest capsule), sweep 3-ring x 16-azimuth
-                //    cone strictly within `<= 33.95 deg` of `orig_l`!
+                if let Some(t_ok) = bracket_lo {
+                    let mut lo = t_ok;
+                    let mut hi = (t_ok + 0.05).min(1.0);
+                    let mut best_t_local = best_local;
+                    if hi > lo + 1e-5 {
+                        for _ in 0..8 {
+                            let mid = 0.5 * (lo + hi);
+                            let cand = canonical_quat(orig_l.slerp(saved_local, mid));
+                            pose.local_rot[j_bi] = cand;
+                            pose.recompute_subtree(actor, j_bi);
+                            let bp = eval_point_pen(
+                                pose.world_pos(bad_bi),
+                                &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
+                            );
+                            let (gp, _) = eval_all_hair_max_pen(pose);
+                            if bp <= 1e-6 && gp <= global_pen + 1e-5 {
+                                lo = mid;
+                                best_t_local = cand;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                    }
+                    best_local = best_t_local;
+                    cleared = true;
+                }
+                let prev_ref_local = hair_bones_map
+                    .get(&j_bi)
+                    .and_then(|&(c_i, n_i)| self.chains[c_i].nodes[n_i].last_local_rot)
+                    .unwrap_or(saved_local);
+                // 2. If still penetrating (e.g. moving shoulder/chest capsule), sweep 4-ring x 32-azimuth
+                //    cone strictly within `<= 33.95 deg` of `orig_l` and pick the clearing candidate
+                //    CLOSEST to `prev_ref_local` (maximum `|dot|`) to guarantee zero temporal snapping!
                 if !cleared {
                     let base_wrot = (p_wrot * orig_l).normalize();
                     let j_pos = pose.world_pos(j_bi);
@@ -925,18 +1017,35 @@ impl HairChainSolver {
                     let seed = if ref_axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
                     let t1 = ref_axis.cross(seed).normalize_or_zero();
                     let t2 = ref_axis.cross(t1).normalize_or_zero();
-                    'g_cone: for ring in [0.35f32, 0.70, 1.0] {
+                    for ring in [0.25f32, 0.50, 0.75, 1.0] {
                         let ang_r = max_rad * ring;
-                        for m_az in 0..16 {
-                            let az = (m_az as f32) * (std::f32::consts::TAU / 16.0);
+                        for m_az in 0..32 {
+                            let az = (m_az as f32) * (std::f32::consts::TAU / 32.0);
                             let rot_axis = (t1 * az.cos() + t2 * az.sin()).normalize_or_zero();
                             let cand_wrot =
                                 (Quat::from_axis_angle(rot_axis, ang_r) * base_wrot).normalize();
                             let cand_local = canonical_quat(p_wrot.inverse() * cand_wrot);
-                            if test_cand(cand_local, pose, &mut best_local, &mut best_score) {
-                                break 'g_cone;
+                            pose.local_rot[j_bi] = cand_local;
+                            pose.recompute_subtree(actor, j_bi);
+                            let bp = eval_point_pen(
+                                pose.world_pos(bad_bi),
+                                &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
+                            );
+                            let (gp, _) = eval_all_hair_max_pen(pose);
+                            if bp <= 1e-6 && gp <= global_pen + 1e-5 {
+                                let d = cand_local.dot(prev_ref_local).abs();
+                                if d > best_clear_dot {
+                                    best_clear_dot = d;
+                                    best_clear_local = Some(cand_local);
+                                }
+                            } else if bp < best_score.0 - 1e-7 && gp <= best_score.1 + 1e-5 {
+                                best_score = (bp, gp);
+                                best_local = cand_local;
                             }
                         }
+                    }
+                    if let Some(cl) = best_clear_local {
+                        best_local = cl;
                     }
                 }
 
@@ -947,31 +1056,64 @@ impl HairChainSolver {
                 pose.recompute_subtree(actor, j_bi);
             }
             if !improved_any {
-                // Cooperative simultaneous ancestor relaxation: if moving any single ancestor alone
-                // was blocked by opposing child/sibling deflections, jointly slerp ALL ancestors of
-                // `bad_bi` back toward pre-hair `orig_local_rots` until `bad_bi` clears `0.000 mm`!
+                // Cooperative simultaneous ancestor relaxation (M-05):
+                // Scan a dense 20-step descending grid `t = 1.0 -> 0.0` checking BOTH `bp` AND global
+                // worst hair penetration `gp` so relaxing ancestors NEVER worsens another strand!
                 let saved_anc: Vec<(usize, Quat)> = ancestors
                     .iter()
                     .map(|&a_bi| (a_bi, pose.local_rot[a_bi]))
                     .collect();
                 let mut joint_improved = false;
-                for t in [0.75f32, 0.50, 0.25, 0.0] {
+                let mut best_t = 1.0f32;
+                let mut best_bp = global_pen;
+                let eval_joint = |t_val: f32, pose_ref: &mut PoseBuffer| -> (f32, f32) {
                     for &(a_bi, a_saved) in &saved_anc {
-                        pose.local_rot[a_bi] = canonical_quat(orig_local_rots[a_bi].slerp(a_saved, t));
+                        pose_ref.local_rot[a_bi] =
+                            canonical_quat(orig_local_rots[a_bi].slerp(a_saved, t_val));
                     }
                     if let Some(&(top_bi, _)) = saved_anc.last() {
-                        pose.recompute_subtree(actor, top_bi);
+                        pose_ref.recompute_subtree(actor, top_bi);
                     }
                     let bp = eval_point_pen(
-                        pose.world_pos(bad_bi),
+                        pose_ref.world_pos(bad_bi),
                         &self.chains[bad_chi].nodes[bad_ni].rest_clearance,
                     );
-                    if bp < global_pen - 1e-6 {
+                    let (gp, _) = eval_all_hair_max_pen(pose_ref);
+                    (bp, gp)
+                };
+                let mut joint_bracket: Option<f32> = None;
+                for k_step in (0..=20).rev() {
+                    let t = k_step as f32 / 20.0;
+                    let (bp, gp) = eval_joint(t, pose);
+                    if bp <= 1e-6 && gp <= global_pen + 1e-5 {
+                        joint_bracket = Some(t);
+                        best_t = t;
                         joint_improved = true;
-                        if bp <= 1e-6 {
-                            break;
+                        break;
+                    } else if bp < best_bp - 1e-6 && gp <= global_pen + 1e-5 {
+                        best_bp = bp;
+                        best_t = t;
+                        joint_improved = true;
+                    }
+                }
+                if let Some(t_ok) = joint_bracket {
+                    let mut lo = t_ok;
+                    let mut hi = (t_ok + 0.05).min(1.0);
+                    if hi > lo + 1e-5 {
+                        for _ in 0..8 {
+                            let mid = 0.5 * (lo + hi);
+                            let (bp, gp) = eval_joint(mid, pose);
+                            if bp <= 1e-6 && gp <= global_pen + 1e-5 {
+                                lo = mid;
+                                best_t = mid;
+                            } else {
+                                hi = mid;
+                            }
                         }
                     }
+                    let _ = eval_joint(best_t, pose);
+                } else if joint_improved {
+                    let _ = eval_joint(best_t, pose);
                 }
                 if !joint_improved {
                     for &(a_bi, a_saved) in &saved_anc {
@@ -985,23 +1127,30 @@ impl HairChainSolver {
             }
         }
 
-        // Sync final node positions & record exact final per-joint deflection angle (`<= 34.0 deg`)!
+        // Sync final node positions, clamp Verlet post-writeback velocity (zero artificial kick!),
+        // record `last_local_rot`, and measure exact final per-joint deflection angle (`<= 34.0 deg`)!
         for chain in &mut self.chains {
             let n_nodes = chain.nodes.len();
             for u in 0..n_nodes {
-                if let Some(u_bi) = chain.nodes[u].bone_idx {
-                    chain.nodes[u].pos = pose.world_pos(u_bi);
+                let new_pos = if let Some(u_bi) = chain.nodes[u].bone_idx {
+                    pose.world_pos(u_bi)
                 } else if let Some(prev_bi) = chain.nodes[u - 1].bone_idx {
                     let p_u = pose.world_pos(prev_bi);
                     let u_rot = pose.world_rot(prev_bi);
                     let d = (u_rot * chain.nodes[u].rest_parent_local_dir)
                         .try_normalize()
                         .unwrap_or(Vec3::NEG_Y);
-                    chain.nodes[u].pos = p_u + d * chain.nodes[u].rest_len;
-                }
+                    p_u + d * chain.nodes[u].rest_len
+                } else {
+                    chain.nodes[u].pos
+                };
+                let vel_clamped = (new_pos - chain.nodes[u].prev_pos).clamp_length_max(0.005);
+                chain.nodes[u].pos = new_pos;
+                chain.nodes[u].prev_pos = new_pos - vel_clamped;
             }
             for k in 0..(n_nodes - 1) {
                 if let Some(bi) = chain.nodes[k].bone_idx {
+                    chain.nodes[k].last_local_rot = Some(pose.local_rot[bi]);
                     let ang = pose.local_rot[bi]
                         .angle_between(orig_local_rots[bi])
                         .to_degrees();
@@ -1053,8 +1202,18 @@ fn push_out_tapered_capsule(p: Vec3, cap: &WorldCapsule, rest_clearance: f32, ga
     let eff_r = base_r.min((rest_clearance - gap).max(0.005));
     let diff = p - closest;
     let dist = diff.length();
-    if dist < eff_r && dist > 1e-7 {
-        closest + (diff / dist) * eff_r
+    if dist < eff_r {
+        if dist > 1e-7 {
+            closest + (diff / dist) * eff_r
+        } else {
+            // M-04: Point lies on the capsule centerline (`dist <= 1e-7`) -> push along a
+            // deterministic orthogonal unit normal so both collision push-out AND penetration
+            // measurement report the full radial violation `eff_r`!
+            let axis = ab.try_normalize().unwrap_or(Vec3::Y);
+            let ref_v = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+            let fallback = axis.cross(ref_v).try_normalize().unwrap_or(Vec3::X);
+            closest + fallback * eff_r
+        }
     } else {
         p
     }

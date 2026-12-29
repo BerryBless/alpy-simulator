@@ -6,18 +6,149 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_EXT_MCP_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// RAII child guard guaranteeing every spawned external MCP process is ALWAYS killed & reaped
-/// on every return or error path (zero leaked orphan processes!).
-struct ChildGuard(Child);
+#[cfg(windows)]
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn now_epoch_ms() -> u64 {
+    let _ = (SystemTime::now(), UNIX_EPOCH);
+    0
+}
+
+/// H2-03: Kills orphaned Windows descendants whose parent (`root_pid`) already exited before
+/// cancellation (where `taskkill /PID <root_pid> /T /F` fails with "not found" because the parent
+/// is gone, even though `Win32_Process.ParentProcessId` still records `root_pid`!).
+/// Guards against PID reuse by filtering `CreationDate >= launch_epoch_ms - 2000`.
+#[cfg(windows)]
+fn kill_orphaned_windows_descendants(root_pid: u32, launch_epoch_ms: u64) {
+    let min_start_ms = launch_epoch_ms.saturating_sub(2_000);
+    let script = format!(
+        "$root = [uint32]{root_pid}; \
+         $minStart = [DateTimeOffset]::FromUnixTimeMilliseconds({min_start_ms}).LocalDateTime; \
+         $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue; \
+         $children = @{{}}; \
+         foreach ($p in $procs) {{ \
+           if ($null -ne $p.ParentProcessId) {{ \
+             $pp = [uint32]$p.ParentProcessId; \
+             if (-not $children.ContainsKey($pp)) {{ $children[$pp] = New-Object System.Collections.Generic.List[object] }}; \
+             $children[$pp].Add($p) \
+           }} \
+         }}; \
+         $q = New-Object System.Collections.Generic.Queue[uint32]; \
+         $seen = New-Object System.Collections.Generic.HashSet[uint32]; \
+         $toKill = New-Object System.Collections.Generic.List[uint32]; \
+         $q.Enqueue($root); [void]$seen.Add($root); \
+         while ($q.Count -gt 0) {{ \
+           $cur = $q.Dequeue(); \
+           if ($children.ContainsKey($cur)) {{ \
+             foreach ($c in $children[$cur]) {{ \
+               $cid = [uint32]$c.ProcessId; \
+               if ($seen.Contains($cid)) {{ continue }}; \
+               if ($c.CreationDate -and $c.CreationDate -lt $minStart) {{ continue }}; \
+               [void]$seen.Add($cid); \
+               $toKill.Add($cid); \
+               $q.Enqueue($cid) \
+             }} \
+           }} \
+         }}; \
+         for ($i = $toKill.Count - 1; $i -ge 0; $i--) {{ \
+           $tid = $toKill[$i]; \
+           & taskkill.exe /PID $tid /T /F 2>$null | Out-Null; \
+           Stop-Process -Id $tid -Force -ErrorAction SilentlyContinue \
+         }}"
+    );
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// RAII child guard guaranteeing every spawned external MCP process — AND its entire
+/// descendant process tree on Windows (`taskkill /PID /T /F` + orphaned-descendant `Win32_Process`
+/// BFS fallback when the direct parent already exited, H2-03) — is killed & reaped on every
+/// return or error path so inherited grandchild pipe handles cannot leak or hang `join()`!
+struct ChildGuard {
+    child: Child,
+    #[cfg(windows)]
+    launch_epoch_ms: u64,
+}
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        #[cfg(windows)]
+        {
+            let pid = self.child.id();
+            let tk_ok = Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            // H2-03: If the direct parent already exited before cancel (`!tk_ok`), any spawned
+            // grandchild still has `ParentProcessId == pid` and may still be alive / holding pipes!
+            if !tk_ok {
+                kill_orphaned_windows_descendants(pid, self.launch_epoch_ms);
+            }
+            return;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// P5-5 + H-05 + H2-03: RAII thread-join guard declared BEFORE `ChildGuard` (so `ChildGuard` drops
+/// FIRST, killing the entire process tree and breaking pipes, and THEN both I/O helper threads are
+/// explicitly joined; if a pipe is still held by a late-spawned orphan on Windows, runs one final
+/// `Win32_Process` descendant sweep before joining!).
+struct IoThreadsGuard {
+    writer: Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>,
+    reader: Option<(thread::JoinHandle<()>, mpsc::Receiver<()>)>,
+    #[cfg(windows)]
+    child_pid: Option<u32>,
+    #[cfg(windows)]
+    launch_epoch_ms: u64,
+}
+
+impl Drop for IoThreadsGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        let mut orphan_swept = false;
+        for slot in [&mut self.writer, &mut self.reader] {
+            if let Some((h, done_rx)) = slot.take() {
+                if done_rx.recv_timeout(Duration::from_millis(150)).is_ok() {
+                    let _ = h.join();
+                    continue;
+                }
+                #[cfg(windows)]
+                if !orphan_swept
+                    && let Some(pid) = self.child_pid
+                {
+                    orphan_swept = true;
+                    kill_orphaned_windows_descendants(pid, self.launch_epoch_ms);
+                }
+                if done_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                    let _ = h.join();
+                }
+            }
+        }
     }
 }
 
@@ -83,30 +214,51 @@ impl ExternalMcpHost {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
-        let mut guard = ChildGuard(
-            Command::new(&cfg.command)
-                .args(&cfg.args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .map_err(|e| format!("failed to launch external MCP '{}': {e}", cfg.name))?,
-        );
+        let launch_epoch_ms = now_epoch_ms();
+        // P5-5 + H2-03: Declare `IoThreadsGuard` BEFORE `ChildGuard` and channels so Rust's reverse drop order:
+        // 1) drops `write_tx` & `line_rx`, 2) drops `ChildGuard` (kills & reaps child + orphaned descendants),
+        // 3) drops `IoThreadsGuard` (explicitly `join()`s both writer & reader threads with zero leaks!).
+        let mut io_threads = IoThreadsGuard {
+            writer: None,
+            reader: None,
+            #[cfg(windows)]
+            child_pid: None,
+            #[cfg(windows)]
+            launch_epoch_ms,
+        };
+
+        let child = Command::new(&cfg.command)
+            .args(&cfg.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("failed to launch external MCP '{}': {e}", cfg.name))?;
+        #[cfg(windows)]
+        {
+            io_threads.child_pid = Some(child.id());
+        }
+        let mut guard = ChildGuard {
+            child,
+            #[cfg(windows)]
+            launch_epoch_ms,
+        };
 
         let stdin = guard
-            .0
+            .child
             .stdin
             .take()
             .ok_or_else(|| "failed to open child stdin".to_string())?;
         let stdout = guard
-            .0
+            .child
             .stdout
             .take()
             .ok_or_else(|| "failed to open child stdout".to_string())?;
 
-        // H-04: Dedicated stdin writer thread so writes are strictly bounded by the same overall deadline!
+        // H-04 + H-05: Dedicated stdin writer thread with explicit exit signal for bounded `join()`
         let (write_tx, write_rx) = mpsc::channel::<(String, mpsc::Sender<Result<(), String>>)>();
-        thread::Builder::new()
+        let (writer_done_tx, writer_done_rx) = mpsc::channel::<()>();
+        let writer_handle = thread::Builder::new()
             .name(format!("ext-mcp-write-{}", cfg.name))
             .spawn(move || {
                 let mut stdin = stdin;
@@ -120,12 +272,15 @@ impl ExternalMcpHost {
                         break;
                     }
                 }
+                let _ = writer_done_tx.send(());
             })
             .map_err(|e| format!("failed to spawn MCP writer thread: {e}"))?;
+        io_threads.writer = Some((writer_handle, writer_done_rx));
 
-        // Dedicated non-blocking stdout reader thread so recv_timeout bounds EVERY wait!
+        // Dedicated non-blocking stdout reader thread with explicit exit signal for bounded `join()`
         let (line_tx, line_rx) = mpsc::channel::<Result<String, String>>();
-        thread::Builder::new()
+        let (reader_done_tx, reader_done_rx) = mpsc::channel::<()>();
+        let reader_handle = thread::Builder::new()
             .name(format!("ext-mcp-read-{}", cfg.name))
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -148,8 +303,10 @@ impl ExternalMcpHost {
                         }
                     }
                 }
+                let _ = reader_done_tx.send(());
             })
             .map_err(|e| format!("failed to spawn MCP reader thread: {e}"))?;
+        io_threads.reader = Some((reader_handle, reader_done_rx));
 
         // Single overall deadline bounding BOTH writes and reads across the entire handshake + call.
         let deadline = std::time::Instant::now() + timeout;

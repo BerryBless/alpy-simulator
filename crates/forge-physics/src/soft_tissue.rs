@@ -181,6 +181,16 @@ impl SoftTissue240HzSolver {
         self.refresh_gpu_buffers();
     }
 
+    /// H2-02: Resets waveform history, peaks, counters, and dynamic spring state for pool reuse.
+    pub fn reset_for_pool_reuse(&mut self, actor: &ForgeActor, pose: &mut PoseBuffer) {
+        self.reset_peaks();
+        self.history_head = 0;
+        self.total_substeps = 0;
+        self.telemetry.nan_count = 0;
+        self.last_event_note = "대기 중".to_string();
+        self.resync_to_pose(actor, pose);
+    }
+
     pub fn inject_global_shockwave(&mut self, strength: f32) {
         let s = strength.clamp(0.0, ForgeRanges::MAX_SHOCKWAVE_STRENGTH);
         for n in &mut self.nodes {

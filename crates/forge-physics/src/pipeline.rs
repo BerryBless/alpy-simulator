@@ -6,20 +6,33 @@ use crate::pose::{DeformedSubMesh, PoseBuffer, compute_region_mass_scales};
 use crate::retarget::{RetargetMetrics, evaluate_external_retarget};
 use crate::silk_cloth::{DynamicRenderSurface, SilkClothSolver};
 use crate::soft_tissue::SoftTissue240HzSolver;
+use crate::tet_fem::TetFem240HzSolver;
 use crate::vrm_spring::VrmSpringBoneSolver;
 use crate::vtuber::VtuberSolver;
 use forge_assets::{ExternalMotionClip, ForgeActor};
 use forge_core::{
     ApplyEffects, FootContactMetrics, ForgeDocument, ForgeRanges, JumpTransitionMetrics,
-    MotionClipId, TransientImpulse, VtuberState,
+    MotionClipId, SoftTissueState, TransientImpulse, VtuberState,
 };
 use glam::{Quat, Vec3};
 
 /// Exact tick frequency divisible by 270 (TOTAL_FRAMES), 240 (physics Hz), 120 (cloth/hair Hz), 60 (FPS), and 100 (0.01s)!
 const EXT_TICKS_PER_SEC: f64 = 2_160_000.0;
 
+/// Back-to-back temporal continuity & jitter report across consecutive 60 FPS playback frames.
+#[derive(Debug, Clone, Default)]
+pub struct TemporalJitterMetrics {
+    pub frames_evaluated: u32,
+    pub max_bone_step_mm: f32,
+    pub max_bone_jitter_mm: f32,
+    pub max_cloth_step_mm: f32,
+    pub max_hair_step_deg: f32,
+    pub nan_count: u32,
+    pub ok: bool,
+}
+
 /// Master Simulation Pipeline unifying BodyMorph14 (Stage 10), MotionAndIK (Stage 20),
-/// External Motion playback (`.bvh`/`.anim`), SoftTissue240Hz (Stage 30),
+/// External Motion playback (`.bvh`/`.anim`), SoftTissue240Hz + TetFem240Hz (Stage 30/31),
 /// Hair120Hz + VRM1 SpringBone (Stage 32/34), Silk/Garter XPBD (Stage 36),
 /// Nylon PBD Snag & 180Hz SkinDent (Stage 38), and parallel LBS skinning!
 pub struct SimulationEngine {
@@ -28,6 +41,7 @@ pub struct SimulationEngine {
     pub deformed: Vec<DeformedSubMesh>,
     pub motion_ik: MotionAndIKSolver,
     pub soft_tissue: SoftTissue240HzSolver,
+    pub tet_fem: TetFem240HzSolver,
     pub hair_sim: HairChainSolver,
     pub vrm_spring: VrmSpringBoneSolver,
     pub silk_cloth: SilkClothSolver,
@@ -40,7 +54,10 @@ pub struct SimulationEngine {
     pub external_time_s: f64,
     last_body_enabled: bool,
     last_body_channels: [f32; 14],
+    bound_body_enabled: bool,
+    bound_body_channels: [f32; 14],
     last_vtuber: VtuberState,
+    last_soft_tissue: SoftTissueState,
     pub cached_squat_metrics: FootContactMetrics,
     pub cached_jump_metrics: JumpTransitionMetrics,
     pub sim_clock_s: f32,
@@ -65,14 +82,17 @@ impl SimulationEngine {
         if motion_ik.has_rig {
             motion_ik.calibrate_flat_sole(&actor, &mut pose, &deformed);
             pose.root_y_offset = motion_ik.calibrated_floor_shift_y;
-            motion_ik.set_frame(doc.timeline.frame);
         } else {
             pose.root_y_offset = -actor.bounds_min.y;
             pose.recompute_world(&actor);
         }
+        motion_ik.set_frame(doc.timeline.frame);
 
         let mut soft_tissue = SoftTissue240HzSolver::default();
         soft_tissue.bind(&actor, &pose);
+
+        let mut tet_fem = TetFem240HzSolver::default();
+        tet_fem.bind(&actor, &pose);
 
         let mut vrm_spring = VrmSpringBoneSolver::default();
         vrm_spring.bind(&actor, &pose);
@@ -99,6 +119,7 @@ impl SimulationEngine {
             deformed,
             motion_ik,
             soft_tissue,
+            tet_fem,
             hair_sim,
             vrm_spring,
             silk_cloth,
@@ -110,7 +131,10 @@ impl SimulationEngine {
             external_time_s: 0.0,
             last_body_enabled: doc.body.enabled,
             last_body_channels: doc.body.channels,
+            bound_body_enabled: doc.body.enabled,
+            bound_body_channels: doc.body.channels,
             last_vtuber: doc.vtuber.clone(),
+            last_soft_tissue: doc.soft_tissue.clone(),
             cached_squat_metrics: FootContactMetrics::default(),
             cached_jump_metrics: JumpTransitionMetrics::default(),
             sim_clock_s: 0.0,
@@ -119,13 +143,102 @@ impl SimulationEngine {
         engine.refresh_morphs(doc);
         engine.evaluate_active_motion(doc);
         engine.soft_tissue.resync_to_pose(&engine.actor, &mut engine.pose);
+        engine.tet_fem.reset(&engine.pose);
         engine.hair_sim.resync_to_pose(&engine.pose);
         engine.vrm_spring.resync_to_pose(&engine.pose);
         engine.silk_cloth.resync_to_pose(&engine.pose, doc.cloth.garter_tension);
         engine.nylon_snag.resync_to_pose(&engine.pose);
         engine.last_pin_sync_ok = engine.sync_interactive_state_from_doc(doc);
         engine.skin_and_update_biomech();
+        if doc.cloth.enabled || doc.cloth.nylon_enabled {
+            engine.project_active_garments(doc);
+        }
         engine
+    }
+
+    /// H2-02: Completely wipes all per-actor state (external motion clip, solver clocks, telemetry,
+    /// morph-dependent rest bindings, and secondary solvers) so an engine recycled from
+    /// `CosmeticCrowdWorld`'s archetype pool starts identically to a fresh `SimulationEngine::new(actor, doc)`.
+    pub fn reset_for_pool_reuse(&mut self, doc: &ForgeDocument) {
+        self.set_external_motion(None);
+        self.sim_clock_s = 0.0;
+        self.retarget_metrics = RetargetMetrics::default();
+        self.cached_squat_metrics = FootContactMetrics::default();
+        self.cached_jump_metrics = JumpTransitionMetrics::default();
+        self.last_soft_tissue = doc.soft_tissue.clone();
+        self.vtuber.last_active_morphs = 0;
+        self.vtuber.last_face_vertex_disp_mm = 0.0;
+        self.vtuber.last_blink_weight = 0.0;
+        self.vtuber.last_nan_count = 0;
+
+        self.pose.reset_to_rest(&self.actor);
+        self.motion_ik.loop_wrap_count = 0;
+        self.motion_ik.biomech = Default::default();
+
+        // High 1: If the incoming actor has different body morph channels than the rest-pose
+        // geometry bound into silk/garter/nylon/sole calibration, rebind all rest-pose solvers
+        // against the exact new morphed rest skin so reused engines match `SimulationEngine::new` 1:1!
+        let body_binding_changed = doc.body.enabled != self.bound_body_enabled
+            || doc.body.channels != self.bound_body_channels;
+        if body_binding_changed {
+            for (sm, def) in self.actor.submeshes.iter().zip(self.deformed.iter_mut()) {
+                def.update_morphs(sm, doc.body.enabled, &doc.body.channels, &[]);
+            }
+            if self.motion_ik.has_rig {
+                self.motion_ik
+                    .calibrate_flat_sole(&self.actor, &mut self.pose, &self.deformed);
+                self.pose.root_y_offset = self.motion_ik.calibrated_floor_shift_y;
+            } else {
+                self.pose.root_y_offset = -self.actor.bounds_min.y;
+                self.pose.recompute_world(&self.actor);
+            }
+            self.motion_ik.set_frame(doc.timeline.frame);
+
+            self.soft_tissue.bind(&self.actor, &self.pose);
+            self.tet_fem.bind(&self.actor, &self.pose);
+            self.vrm_spring.bind(&self.actor, &self.pose);
+            self.hair_sim
+                .bind(&self.actor, &self.pose, self.vrm_spring.owned_bones());
+            for (sm, def) in self.actor.submeshes.iter().zip(self.deformed.iter_mut()) {
+                def.skin_parallel(
+                    sm,
+                    &self.pose.world_mats,
+                    &self.pose.skin_mats,
+                    self.pose.root_y_offset,
+                );
+            }
+            self.silk_cloth
+                .bind(&self.actor, &self.pose, &self.deformed);
+            self.nylon_snag
+                .bind(&self.actor, &self.pose, &self.deformed);
+            self.bound_body_enabled = doc.body.enabled;
+            self.bound_body_channels = doc.body.channels;
+        } else {
+            if self.motion_ik.has_rig {
+                self.pose.root_y_offset = self.motion_ik.calibrated_floor_shift_y;
+            } else {
+                self.pose.root_y_offset = -self.actor.bounds_min.y;
+                self.pose.recompute_world(&self.actor);
+            }
+            // Low 1: Always reset `motion_ik` clock even when `has_rig == false` (e.g. Cinder/Beacon)!
+            self.motion_ik.set_frame(doc.timeline.frame);
+        }
+
+        self.refresh_morphs(doc);
+        self.evaluate_active_motion(doc);
+        self.soft_tissue
+            .reset_for_pool_reuse(&self.actor, &mut self.pose);
+        self.tet_fem.reset_for_pool_reuse(&self.pose);
+        self.hair_sim.reset_for_pool_reuse(&self.pose);
+        self.vrm_spring.reset_for_pool_reuse(&self.pose);
+        self.silk_cloth
+            .reset_for_pool_reuse(&self.pose, doc.cloth.garter_tension);
+        self.nylon_snag.reset_for_pool_reuse(&self.pose);
+        self.last_pin_sync_ok = self.sync_interactive_state_from_doc(doc);
+        self.skin_and_update_biomech();
+        if doc.cloth.enabled || doc.cloth.nylon_enabled {
+            self.project_active_garments(doc);
+        }
     }
 
     /// H01: Synchronizes persistent document-backed Phase 2 authoring state (skin dent, nylon snags,
@@ -194,14 +307,54 @@ impl SimulationEngine {
         self.external_time_s = 0.0;
     }
 
+    /// H2-01: Projects ALL active garments (`SilkClothSolver` and `NylonSnagSolver`) against the
+    /// exact unified GPU-matched deformed skin surface (TetFEM dermal displacement + active garter
+    /// groove + active Mexican-hat skin dent) over all 131k+ body/hand/finger/nail triangles.
+    fn project_active_garments(&mut self, doc: &ForgeDocument) {
+        if doc.cloth.nylon_enabled {
+            self.nylon_snag
+                .snap_skin_dent_to_skin(&self.actor, &self.deformed);
+        }
+        let (dent_params, dent_bones_owned) = if doc.cloth.nylon_enabled {
+            let (dp, bones) = self.nylon_snag.active_skin_dent_for_collider();
+            (dp, bones.cloned())
+        } else {
+            (crate::skin_collider::GpuSkinDeformParams::default(), None)
+        };
+        self.silk_cloth.project_against_skin_with_dent(
+            &self.pose,
+            &self.actor,
+            &self.deformed,
+            doc.cloth.enabled,
+            dent_params,
+            dent_bones_owned.as_ref(),
+        );
+        let garter_groove = self
+            .silk_cloth
+            .gpu_garter_groove_uniforms(doc.cloth.enabled);
+        self.nylon_snag.conform_and_project_against_skin(
+            &self.pose,
+            &self.actor,
+            &self.deformed,
+            &doc.cloth,
+            garter_groove,
+        );
+    }
+
     pub fn apply_effects(&mut self, doc: &ForgeDocument, fx: ApplyEffects) -> bool {
         let mut need_skin = false;
         let mut all_synced = true;
+        self.last_soft_tissue = doc.soft_tissue.clone();
         if fx.body_changed || fx.vtuber_changed {
             self.refresh_morphs(doc);
             if fx.vtuber_changed {
                 self.evaluate_active_motion(doc);
             }
+            need_skin = true;
+        }
+        if fx.soft_tissue_changed {
+            self.tet_fem
+                .enforce_config_bounds(&self.pose, &doc.soft_tissue);
             need_skin = true;
         }
         if fx.weapon_reload_requested && !fx.pose_discontinuity {
@@ -227,6 +380,7 @@ impl SimulationEngine {
             }
             self.evaluate_active_motion(doc);
             self.soft_tissue.resync_to_pose(&self.actor, &mut self.pose);
+            self.tet_fem.reset(&self.pose);
             self.hair_sim.resync_to_pose(&self.pose);
             self.vrm_spring.resync_to_pose(&self.pose);
             self.silk_cloth.resync_to_pose(&self.pose, doc.cloth.garter_tension);
@@ -242,6 +396,7 @@ impl SimulationEngine {
             match *imp {
                 TransientImpulse::Shockwave { strength } => {
                     self.soft_tissue.inject_global_shockwave(strength);
+                    self.tet_fem.inject_shockwave(strength);
                 }
                 TransientImpulse::HairWind { impulse } => {
                     let v = Vec3::from(impulse);
@@ -250,19 +405,12 @@ impl SimulationEngine {
                 }
             }
         }
-        // M05: Immediately re-skin vertices and refresh post-morph biomech whenever morphs OR pose changed!
+        // M05 + M2-01: Immediately re-skin vertices (including TetFEM coupling) and refresh post-morph biomech!
         if need_skin {
             self.skin_and_update_biomech();
         }
         if need_skin || fx.cloth_interaction_changed {
-            self.silk_cloth
-                .project_against_skin(&self.pose, &self.actor, &self.deformed, doc.cloth.enabled);
-            self.nylon_snag.conform_and_project_against_skin(
-                &self.pose,
-                &self.actor,
-                &self.deformed,
-                &doc.cloth,
-            );
+            self.project_active_garments(doc);
         }
         all_synced
     }
@@ -536,17 +684,47 @@ impl SimulationEngine {
     }
 
     /// Cleanly resyncs all cosmetic secondary-motion solvers (soft tissue, hair, VRM spring,
-    /// silk cloth, nylon stocking) to the current evaluated skeletal pose with zero residual velocity.
+    /// silk cloth, nylon stocking), motion clock, morphs, deformed skin, and active garments
+    /// to the exact `doc` state with zero residual velocity or stale recycled-pool state.
     /// Used on teleport / network reconciliation snaps and when waking from `CosmeticLodTier::Culled`.
     pub fn resync_cosmetic_solvers(&mut self, doc: &ForgeDocument) {
+        // H2-02: Synchronize timeline clock, morphs, and soft-tissue config so recycled pooled engines
+        // NEVER carry stale frames/morphs from a previous actor or overwrite `doc.timeline.frame`!
+        self.last_soft_tissue = doc.soft_tissue.clone();
+        self.motion_ik.set_frame(doc.timeline.frame);
+        if let Some(ext) = self.external_motion.as_ref() {
+            let dur_ticks = ((ext.duration_sec().max(1e-3) as f64) * EXT_TICKS_PER_SEC)
+                .round()
+                .max(1.0) as u64;
+            let total_f = ForgeRanges::TOTAL_FRAMES.max(1) as u128;
+            self.external_ticks = ((doc.timeline.frame as u128 * dur_ticks as u128
+                + (total_f - 1))
+                / total_f) as u64
+                % dur_ticks;
+            self.external_time_s = self.external_ticks as f64 / EXT_TICKS_PER_SEC;
+        }
+        if doc.body.enabled != self.last_body_enabled
+            || doc.body.channels != self.last_body_channels
+            || doc.vtuber != self.last_vtuber
+        {
+            self.refresh_morphs(doc);
+        }
         self.evaluate_active_motion(doc);
         self.soft_tissue.resync_to_pose(&self.actor, &mut self.pose);
+        self.tet_fem.reset(&self.pose);
         self.hair_sim.resync_to_pose(&self.pose);
         self.vrm_spring.resync_to_pose(&self.pose);
         self.silk_cloth
             .resync_to_pose(&self.pose, doc.cloth.garter_tension);
         self.nylon_snag.resync_to_pose(&self.pose);
         self.sync_interactive_state_from_doc(doc);
+        // H2-02: Immediately skin + project active garments so even if a woken `Mid` actor falls on
+        // an odd-parity frame before its first staggered tick, its rendered skin and garments match
+        // the exact current pose with 0 intersections!
+        self.skin_all();
+        if doc.cloth.enabled || doc.cloth.nylon_enabled {
+            self.project_active_garments(doc);
+        }
     }
 
     fn step_motion_stage(&mut self, doc: &mut ForgeDocument, dt: f32) {
@@ -582,6 +760,7 @@ impl SimulationEngine {
                         doc.timeline.paused,
                     ) {
                         self.soft_tissue.inject_global_shockwave(strength);
+                        self.tet_fem.inject_shockwave(strength);
                     }
                     doc.timeline.frame = self.motion_ik.current_frame();
                 }
@@ -623,6 +802,19 @@ impl SimulationEngine {
             doc.timeline.paused,
         );
 
+        // Stage 31 (P5-1 + H-01 + M2-04): 240 Hz 3D Tetrahedral Neo-Hookean Volume FEM (5 zones, 1,600 tets)
+        // with live posture-driven Active Muscle Stiffening and paused config bound enforcement
+        self.last_soft_tissue = doc.soft_tissue.clone();
+        self.tet_fem
+            .update_active_muscle_stiffness_from_pose(&self.actor, &self.pose);
+        if !doc.timeline.paused {
+            self.tet_fem
+                .step(&self.pose, &doc.soft_tissue, dt, doc.timeline.time_scale);
+        } else {
+            self.tet_fem
+                .enforce_config_bounds(&self.pose, &doc.soft_tissue);
+        }
+
         // Stage 32: 120 Hz Hair Strand Chains (`HairCore.cs` + `HairRig.cs`)
         self.hair_sim.step_and_writeback(
             &self.actor,
@@ -644,9 +836,10 @@ impl SimulationEngine {
             doc.timeline.paused,
         );
 
-        // Parallel LBS Vertex Skinning + Exact Post-Morph/Post-Skinning CoM & Ground Contact Telemetry
-        // BEFORE Stage 36/38 so SilkClothSolver & NylonSnagSolver project against the EXACT live deformed skin!
-        self.skin_and_update_biomech();
+        // Parallel LBS Vertex Skinning + TetFEM Volumetric Dermal Coupling + CoM & Ground Contact Telemetry
+        // BEFORE Stage 36/38 so SilkClothSolver & NylonSnagSolver project against the EXACT live TetFEM-deformed skin!
+        self.skin_all();
+        self.update_biomech_after_skin();
 
         // Stage 36: 120 Hz Serial Gauss-Seidel XPBD Silk & Garter (`Relax.cpp` + `Dynamics.cs`)
         self.silk_cloth.step(
@@ -657,8 +850,6 @@ impl SimulationEngine {
             doc.timeline.time_scale,
             doc.timeline.paused,
         );
-        self.silk_cloth
-            .project_against_skin(&self.pose, &self.actor, &self.deformed, doc.cloth.enabled);
 
         // Stage 38: 180 Hz PBD Nylon Stocking + Mexican-Hat Skin Indentation (`BeaconCloth.cpp` + `Nylon.cs`)
         self.nylon_snag.step(
@@ -668,12 +859,7 @@ impl SimulationEngine {
             doc.timeline.time_scale,
             doc.timeline.paused,
         );
-        self.nylon_snag.conform_and_project_against_skin(
-            &self.pose,
-            &self.actor,
-            &self.deformed,
-            &doc.cloth,
-        );
+        self.project_active_garments(doc);
 
         if !doc.timeline.paused {
             self.sim_clock_s += dt.clamp(0.0, ForgeRanges::MAX_STEP_DT) * doc.timeline.time_scale;
@@ -682,9 +868,9 @@ impl SimulationEngine {
 
     /// Multi-character LOD-aware cosmetic physics step used by `CosmeticCrowdWorld` for
     /// Hero + 10-20 nearby characters (and MO -> MMO scaling).
-    /// - `Hero`: 1:1 identical to `step()` (full 240Hz SoftTissue + 120Hz Hair/VRM/Silk + Skin Projection + 180Hz Nylon/SkinDent).
-    /// - `Near`: Full SoftTissue + Hair/VRM + 120Hz Silk XPBD (capsule collisions every frame, staggered triangle skin projection every `near_skin_project_interval` frames); skips 180Hz Nylon/SkinDent and biomech sole scans.
-    /// - `Mid`: Staggered half-rate (30Hz) Motion + SoftTissue + Hair/VRM SpringBone; skips Silk XPBD, NylonSnag, and CPU vertex skinning (GPU skinning palette remains updated).
+    /// - `Hero`: 1:1 identical to `step()` (full 240Hz SoftTissue/TetFEM + 120Hz Hair/VRM + LBS Skinning + 120Hz Silk XPBD + 180Hz Nylon/SkinDent + unified 131k-tri Skin Projection + biomech sole scans).
+    /// - `Near`: Full 240Hz SoftTissue/TetFEM + 120Hz Hair/VRM + live LBS+TetFEM vertex skinning every frame + active Silk XPBD & Nylon/SkinDent stepping with unified 131k-tri skin projection every `near_skin_project_interval` frames (default `1` for 0-intersection accuracy); skips biomech sole scans.
+    /// - `Mid`: Staggered half-rate (30Hz) Motion + SoftTissue/TetFEM + Hair/VRM SpringBone + live LBS+TetFEM vertex skinning + active Silk XPBD & Nylon/SkinDent stepping and unified 131k-tri skin projection on active frames; skips biomech sole scans.
     /// - `Culled`: Zero cosmetic physics work; advances clock only.
     pub fn step_with_lod(
         &mut self,
@@ -719,6 +905,16 @@ impl SimulationEngine {
                     doc.timeline.time_scale,
                     doc.timeline.paused,
                 );
+                self.last_soft_tissue = doc.soft_tissue.clone();
+                self.tet_fem
+                    .update_active_muscle_stiffness_from_pose(&self.actor, &self.pose);
+                if !doc.timeline.paused {
+                    self.tet_fem
+                        .step(&self.pose, &doc.soft_tissue, dt, doc.timeline.time_scale);
+                } else {
+                    self.tet_fem
+                        .enforce_config_bounds(&self.pose, &doc.soft_tissue);
+                }
                 self.hair_sim.step_and_writeback(
                     &self.actor,
                     &mut self.pose,
@@ -737,6 +933,9 @@ impl SimulationEngine {
                     doc.timeline.paused,
                 );
 
+                // H2-02: Always update deformed skin (LBS + TetFEM) on every Near frame regardless of cloth toggles!
+                self.skin_all();
+
                 self.silk_cloth.step(
                     &self.pose,
                     &doc.cloth,
@@ -745,14 +944,21 @@ impl SimulationEngine {
                     doc.timeline.time_scale,
                     doc.timeline.paused,
                 );
+                self.nylon_snag.step(
+                    &self.pose,
+                    &doc.cloth,
+                    dt,
+                    doc.timeline.time_scale,
+                    doc.timeline.paused,
+                );
 
-                if doc.cloth.enabled
+                // H-08 + H2-01 + H2-02 + Principle 3: Default `near_skin_project_interval == 1`
+                // enforces live unified 131k-tri projection for ALL active garments (silk + nylon)!
+                if (doc.cloth.enabled || doc.cloth.nylon_enabled)
                     && near_skin_project_interval > 0
                     && (frame_index + slot_index as u64) % near_skin_project_interval == 0
                 {
-                    self.skin_all();
-                    self.silk_cloth
-                        .project_against_skin(&self.pose, &self.actor, &self.deformed, true);
+                    self.project_active_garments(doc);
                 }
 
                 if !doc.timeline.paused {
@@ -762,6 +968,12 @@ impl SimulationEngine {
             }
             CosmeticLodTier::Mid => {
                 if (frame_index + slot_index as u64) % 2 == 0 {
+                    if doc.body.enabled != self.last_body_enabled
+                        || doc.body.channels != self.last_body_channels
+                        || doc.vtuber != self.last_vtuber
+                    {
+                        self.refresh_morphs(doc);
+                    }
                     let eff_dt = (dt * 2.0).clamp(0.0, ForgeRanges::MAX_STEP_DT);
                     self.step_motion_stage(doc, eff_dt);
 
@@ -776,6 +988,20 @@ impl SimulationEngine {
                         doc.timeline.time_scale,
                         doc.timeline.paused,
                     );
+                    self.last_soft_tissue = doc.soft_tissue.clone();
+                    self.tet_fem
+                        .update_active_muscle_stiffness_from_pose(&self.actor, &self.pose);
+                    if !doc.timeline.paused {
+                        self.tet_fem.step(
+                            &self.pose,
+                            &doc.soft_tissue,
+                            eff_dt,
+                            doc.timeline.time_scale,
+                        );
+                    } else {
+                        self.tet_fem
+                            .enforce_config_bounds(&self.pose, &doc.soft_tissue);
+                    }
                     self.hair_sim.step_and_writeback(
                         &self.actor,
                         &mut self.pose,
@@ -793,6 +1019,30 @@ impl SimulationEngine {
                         doc.timeline.time_scale,
                         doc.timeline.paused,
                     );
+                    // H2-02 + Principle 3: Always skin + project ALL active garments on Mid active frames!
+                    self.skin_all();
+                    if doc.cloth.enabled {
+                        self.silk_cloth.step(
+                            &self.pose,
+                            &doc.cloth,
+                            &doc.hair,
+                            eff_dt,
+                            doc.timeline.time_scale,
+                            doc.timeline.paused,
+                        );
+                    }
+                    if doc.cloth.nylon_enabled {
+                        self.nylon_snag.step(
+                            &self.pose,
+                            &doc.cloth,
+                            eff_dt,
+                            doc.timeline.time_scale,
+                            doc.timeline.paused,
+                        );
+                    }
+                    if doc.cloth.enabled || doc.cloth.nylon_enabled {
+                        self.project_active_garments(doc);
+                    }
                 }
                 if !doc.timeline.paused {
                     self.sim_clock_s +=
@@ -815,10 +1065,18 @@ impl SimulationEngine {
         for (sm, def) in self.actor.submeshes.iter().zip(self.deformed.iter_mut()) {
             def.skin_parallel(sm, world_mats, skin_mats, root_y);
         }
+        // M2-01: Always apply TetFEM volumetric dermal deformation on every skinning path
+        // (including body-morph edits, paused soft-tissue edits, and Near/Mid LOD frames)!
+        self.tet_fem
+            .apply_to_deformed_skin(&self.pose, &mut self.deformed, &self.last_soft_tissue);
     }
 
     pub fn skin_and_update_biomech(&mut self) {
         self.skin_all();
+        self.update_biomech_after_skin();
+    }
+
+    fn update_biomech_after_skin(&mut self) {
         // M-06 & M-07: ALWAYS refresh CoM, grounding, airborne flag & support polygon from actual deformed vertices!
         self.motion_ik
             .update_biomech_telemetry(&self.actor, &self.pose, Some(&self.deformed));
@@ -959,6 +1217,122 @@ impl SimulationEngine {
         self.cached_squat_metrics = squat.clone();
         self.cached_jump_metrics = jump.clone();
         (squat, jump)
+    }
+
+    /// Evaluates back-to-back 60 FPS temporal continuity and second-difference jitter across
+    /// skeleton bones, silk/garter cloth, hair chains, soft tissue, and 3D tetrahedral FEM.
+    pub fn verify_consecutive_frame_temporal_jitter(
+        &self,
+        base_doc: &ForgeDocument,
+        frames: u32,
+    ) -> TemporalJitterMetrics {
+        let mut doc = base_doc.clone();
+        doc.timeline.paused = false;
+        let mut sim = SimulationEngine::new(self.actor.clone(), &doc);
+        // Settle 6 warmup frames so initial cloth/hair rest-to-motion transition does not skew steady playback
+        for _ in 0..6 {
+            sim.step(&mut doc, 1.0 / 60.0);
+        }
+
+        let mut prev_bones: Vec<Vec3> = (0..sim.pose.world_mats.len())
+            .map(|i| sim.pose.world_pos(i))
+            .collect();
+        let mut prev2_bones = prev_bones.clone();
+        let mut prev_cloth: Vec<Vec3> = sim
+            .silk_cloth
+            .build_render_surfaces(&doc.cloth)
+            .iter()
+            .flat_map(|s| s.positions.iter().copied())
+            .collect();
+        // M2-06: Query exact hair bones owned & simulated by `HairChainSolver` (strictly excluding `VrmSpringBoneSolver` bones!)
+        let hair_bone_indices: Vec<usize> = sim.hair_sim.active_bone_indices();
+        let mut prev_hair_rots: Vec<Quat> = hair_bone_indices
+            .iter()
+            .map(|&bi| sim.pose.local_rot[bi])
+            .collect();
+
+        let mut max_bone_step_mm = 0.0f32;
+        let mut max_bone_jitter_mm = 0.0f32;
+        let mut max_cloth_step_mm = 0.0f32;
+        let mut max_hair_step_deg = 0.0f32;
+        let mut nan_count = 0u32;
+        let mut tet_inversions = 0u32;
+
+        for fi in 0..frames {
+            sim.step(&mut doc, 1.0 / 60.0);
+            nan_count = nan_count
+                .saturating_add(sim.phase3_nan_count())
+                .saturating_add(sim.tet_fem.telemetry.nan_count);
+            tet_inversions = tet_inversions.saturating_add(sim.tet_fem.telemetry.inversion_count);
+
+            let cur_bones: Vec<Vec3> = (0..sim.pose.world_mats.len())
+                .map(|i| sim.pose.world_pos(i))
+                .collect();
+            for i in 0..cur_bones.len().min(prev_bones.len()) {
+                let step_mm = (cur_bones[i] - prev_bones[i]).length() * 1000.0;
+                if step_mm.is_finite() {
+                    max_bone_step_mm = max_bone_step_mm.max(step_mm);
+                }
+                if fi >= 1 {
+                    let jitter_mm =
+                        (cur_bones[i] - prev_bones[i] * 2.0 + prev2_bones[i]).length() * 1000.0;
+                    if jitter_mm.is_finite() {
+                        max_bone_jitter_mm = max_bone_jitter_mm.max(jitter_mm);
+                    }
+                }
+            }
+            prev2_bones = prev_bones;
+            prev_bones = cur_bones;
+
+            let cur_cloth: Vec<Vec3> = sim
+                .silk_cloth
+                .build_render_surfaces(&doc.cloth)
+                .iter()
+                .flat_map(|s| s.positions.iter().copied())
+                .collect();
+            for (c, p) in cur_cloth.iter().zip(prev_cloth.iter()) {
+                let step_mm = (*c - *p).length() * 1000.0;
+                if step_mm.is_finite() {
+                    max_cloth_step_mm = max_cloth_step_mm.max(step_mm);
+                }
+            }
+            prev_cloth = cur_cloth;
+
+            for (idx, &bi) in hair_bone_indices.iter().enumerate() {
+                let cur_r = sim.pose.local_rot[bi];
+                let step_deg = prev_hair_rots[idx].angle_between(cur_r).to_degrees();
+                if step_deg.is_finite() {
+                    max_hair_step_deg = max_hair_step_deg.max(step_deg);
+                }
+                prev_hair_rots[idx] = cur_r;
+            }
+        }
+
+        // M-07 + M2-06: Require non-trivial real motion AND reject empty hair rigs when `doc.hair.enabled` is true!
+        let has_real_bone_motion = max_bone_step_mm > 0.5;
+        let has_real_cloth_motion = !doc.cloth.enabled || (!prev_cloth.is_empty() && max_cloth_step_mm > 0.1);
+        let has_real_hair_motion =
+            !doc.hair.enabled || (!hair_bone_indices.is_empty() && max_hair_step_deg > 0.05);
+        let ok = frames >= 30
+            && nan_count == 0
+            && tet_inversions == 0
+            && has_real_bone_motion
+            && has_real_cloth_motion
+            && has_real_hair_motion
+            && max_bone_step_mm < 25.0
+            && max_bone_jitter_mm < 22.0
+            && max_cloth_step_mm < 25.0
+            && max_hair_step_deg < 20.0;
+
+        TemporalJitterMetrics {
+            frames_evaluated: frames,
+            max_bone_step_mm,
+            max_bone_jitter_mm,
+            max_cloth_step_mm,
+            max_hair_step_deg,
+            nan_count,
+            ok,
+        }
     }
 
     pub fn compute_world_bounds(&self) -> (Vec3, Vec3) {

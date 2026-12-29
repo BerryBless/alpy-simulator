@@ -19,7 +19,7 @@ pub use document::{
 pub use ranges::ForgeRanges;
 pub use telemetry::{
     FootContactMetrics, JumpTransitionMetrics, Phase2Metrics, Phase3Metrics, Phase4Metrics,
-    ProofReport, SoftTissueTelemetry,
+    Phase5Metrics, ProofReport, SoftTissueTelemetry,
 };
 
 #[cfg(test)]
