@@ -574,7 +574,7 @@ fn blend_cache_key(blend_path: &Path) -> Result<String, String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let key_str = format!(
-        "{}|{}|{}",
+        "v4_orm_pose_alpha|{}|{}|{}",
         blend_path.to_string_lossy().to_ascii_lowercase(),
         size,
         mtime
@@ -603,6 +603,7 @@ fn blend_cache_key(blend_path: &Path) -> Result<String, String> {
 
 const STATIC_BLEND_TO_GLB_DRIVER: &str = r#"
 import bpy, json, os, sys
+import numpy as np
 
 argv = sys.argv
 params_path = argv[argv.index("--") + 1]
@@ -611,19 +612,24 @@ with open(params_path, "r", encoding="utf-8") as f:
 
 out_glb = params["out_glb"]
 
-# Keep visible character meshes and their parent armatures; drop cameras, lights, hidden LODs/props
+# 1. Keep visible character meshes and their parent armatures; drop cameras, lights, hidden LODs/props/VFX/shadows
 keep = set()
 for o in bpy.data.objects:
     if o.type in ("MESH", "ARMATURE") and o.visible_get() and not o.hide_render:
         lname = o.name.lower()
-        if "hairshadow" in lname or "eyeshadow" in lname:
+        if any(k in lname for k in ("hairshadow", "eyeshadow", "shadowproxy", "vfxpart", "_skill_")) or lname.startswith("s_wpn_"):
             continue
+        if o.type == "MESH":
+            slot_names = [ms.material.name.lower() for ms in o.material_slots if ms.material]
+            if slot_names and all(sn.startswith("defaulthgmaterial") or sn.startswith("outline_") for sn in slot_names):
+                continue
         keep.add(o)
 
 # Fallback if everything was hidden in viewport: keep all non-shadowProxy MESH/ARMATURE
 if not any(o.type == "MESH" for o in keep):
     for o in bpy.data.objects:
-        if o.type in ("MESH", "ARMATURE") and "shadowproxy" not in o.name.lower():
+        lname = o.name.lower()
+        if o.type in ("MESH", "ARMATURE") and not any(k in lname for k in ("shadowproxy", "hairshadow", "eyeshadow", "vfxpart")):
             keep.add(o)
 
 for o in list(keep):
@@ -636,39 +642,302 @@ for o in list(bpy.data.objects):
     if o not in keep:
         bpy.data.objects.remove(o, do_unlink=True)
 
-# Strip SOLIDIFY outline modifiers & Outline_* material slots (studio NPR handles outlines live)
+# 2. Strip SOLIDIFY outline modifiers, Outline_* material slots, coplanar duplicate combat-overlay slots,
+#    pure-transparent helper slots, VFX-LUT-only blended slots, and non-albedo UE5/Unity vertex colors!
 for o in bpy.data.objects:
-    if o.type == "MESH":
-        for mod in list(o.modifiers):
-            if mod.type == "SOLIDIFY" or "outline" in mod.name.lower():
-                o.modifiers.remove(mod)
-        for idx in range(len(o.material_slots) - 1, -1, -1):
-            m = o.material_slots[idx].material
-            if m and m.name.lower().startswith("outline_"):
+    if o.type != "MESH":
+        continue
+    for mod in list(o.modifiers):
+        if mod.type == "SOLIDIFY" or "outline" in mod.name.lower():
+            o.modifiers.remove(mod)
+
+    me = o.data
+    slot_boxes = {}
+    for p in me.polygons:
+        si = p.material_index
+        if si not in slot_boxes:
+            slot_boxes[si] = [1e9, -1e9, 1e9, -1e9, 1e9, -1e9, 0]
+        b = slot_boxes[si]
+        b[6] += 1
+        for vi in p.vertices:
+            v = me.vertices[vi].co
+            if v.x < b[0]: b[0] = v.x
+            if v.x > b[1]: b[1] = v.x
+            if v.y < b[2]: b[2] = v.y
+            if v.y > b[3]: b[3] = v.y
+            if v.z < b[4]: b[4] = v.z
+            if v.z > b[5]: b[5] = v.z
+
+    drop_slot_indices = set()
+    for si in range(len(o.material_slots)):
+        m = o.material_slots[si].material
+        if not m:
+            continue
+        mn = m.name.lower()
+        if mn.startswith("outline_") or mn.startswith("defaulthgmaterial"):
+            drop_slot_indices.add(si)
+            continue
+        if "equip" in mn and mn.endswith("_b02") and si in slot_boxes:
+            b_eq = slot_boxes[si]
+            for sj, b_bd in slot_boxes.items():
+                if sj == si or b_bd[6] < 200 or b_eq[6] < 200:
+                    continue
+                mj = o.material_slots[sj].material
+                if mj and "body01_a04" in mj.name.lower():
+                    if max(abs(b_eq[k] - b_bd[k]) for k in range(6)) < 0.045:
+                        drop_slot_indices.add(si)
+                        break
+
+    for si in range(len(o.material_slots)):
+        m = o.material_slots[si].material
+        if not m or not m.use_nodes or not m.node_tree:
+            continue
+        nt = m.node_tree
+        nodes = nt.nodes
+        imgs_here = [n.image for n in nodes if n.type == "TEX_IMAGE" and n.image]
+        has_transp = any(n.type == "BSDF_TRANSPARENT" for n in nodes)
+        has_lit = any(n.type in ("BSDF_PRINCIPLED", "EMISSION", "BSDF_DIFFUSE", "BSDF_GLOSSY") for n in nodes)
+        if has_transp and not has_lit and not imgs_here:
+            drop_slot_indices.add(si)
+            continue
+        blend_m = getattr(m, "surface_render_method", getattr(m, "blend_method", ""))
+        if blend_m == "BLENDED" and imgs_here:
+            im_names = [im.name.lower() for im in imgs_here]
+            has_fx_color = any("t_fx_color" in n or "t_fx_" in n for n in im_names)
+            has_real_diffuse = any(
+                (os.path.splitext(n)[0].endswith("_d") or "_albedo" in n or "_basecolor" in n)
+                and "t_fx_" not in n
+                for n in im_names
+            )
+            if has_fx_color and not has_real_diffuse:
+                drop_slot_indices.add(si)
+
+    if drop_slot_indices:
+        import bmesh
+        bm = bmesh.new()
+        bm.from_mesh(me)
+        to_del = [f for f in bm.faces if f.material_index in drop_slot_indices]
+        if to_del:
+            bmesh.ops.delete(bm, geom=to_del, context="FACES")
+            bm.to_mesh(me)
+        bm.free()
+        for idx in sorted(drop_slot_indices, reverse=True):
+            if idx < len(o.material_slots):
                 o.active_material_index = idx
                 bpy.context.view_layer.objects.active = o
                 bpy.ops.object.material_slot_remove()
 
+    # Strip non-albedo UE5/Unity outline/shadow vertex colors (e.g. _UE_COLOR_0) so glTF COLOR_0 never yellows/blotches!
+    while len(me.color_attributes) > 0:
+        me.color_attributes.remove(me.color_attributes[0])
+
+# Reset rogue pose-mode pelvis/root knockdowns (e.g. Endfield NPCs with -1m/90deg Bip001_Pelvis pose offsets)
+# and pair-zero any parent EMPTY axis wrapper (+90deg X) whose descendant meshes are already Z-up (rot_x ~ 0),
+# while preserving clean A-pose arm rotations!
+for o in bpy.data.objects:
+    if o.type == "ARMATURE" and o.pose:
+        pelvis_reset = False
+        for pb in o.pose.bones:
+            bn = pb.name.lower()
+            if any(k in bn for k in ("pelvis", "hips", "root")) or bn == "bip001":
+                if pb.location.length > 0.20 or abs(pb.rotation_quaternion.w) < 0.85:
+                    pb.location = (0.0, 0.0, 0.0)
+                    pb.rotation_quaternion = (1.0, 0.0, 0.0, 0.0)
+                    pb.rotation_euler = (0.0, 0.0, 0.0)
+                    pb.scale = (1.0, 1.0, 1.0)
+                    pelvis_reset = True
+        if pelvis_reset:
+            anc = o.parent
+            while anc is not None:
+                if anc.type == "EMPTY" and abs(anc.rotation_euler[0] - 1.5707963) < 0.08:
+                    child_meshes = [c for c in bpy.data.objects if c.type == "MESH" and c.parent == o]
+                    if child_meshes and all(abs(c.rotation_euler[0]) < 0.15 for c in child_meshes):
+                        anc.rotation_euler = (0.0, 0.0, 0.0)
+                anc = anc.parent
+
 def find_images(mat):
     imgs = []
+    seen = set()
     if mat.use_nodes and mat.node_tree:
         for n in mat.node_tree.nodes:
-            if n.type == "TEX_IMAGE" and n.image:
+            if n.type == "TEX_IMAGE" and n.image and n.image.name not in seen:
+                seen.add(n.image.name)
                 imgs.append(n.image)
             elif n.type == "GROUP" and n.node_tree:
                 for gn in n.node_tree.nodes:
-                    if gn.type == "TEX_IMAGE" and gn.image:
+                    if gn.type == "TEX_IMAGE" and gn.image and gn.image.name not in seen:
+                        seen.add(gn.image.name)
                         imgs.append(gn.image)
     return imgs
 
-def pick_tex(imgs, suffixes):
+def is_excluded_albedo(im_name):
+    n = im_name.lower()
+    stem = os.path.splitext(n)[0]
+    bad_tokens = (
+        "_lut", "_rd", "_rs", "_sdf", "_ao", "_dynao", "_mra", "_hn", "_efmask",
+        "_anisomask", "_wetmask", "_lbmask", "t_fx_", "basemap_black", "basemap_white",
+        "common_face", "common_cloth", "common_hair", "common_body", "eyeshadow", "hairshadow",
+        "hairline",
+    )
+    if any(b in n for b in bad_tokens):
+        return True
+    if any(stem.endswith(s) for s in ("_n", "_normal", "_nrm", "_p", "_e", "_m", "_mc", "_st")):
+        return True
+    return False
+
+def pick_albedo(imgs):
+    for suf in ("_d_srgb", "_d", "_albedo", "_basecolor", "_diff", "_bc", "_col"):
+        for im in imgs:
+            if is_excluded_albedo(im.name):
+                continue
+            stem = os.path.splitext(im.name.lower())[0]
+            if stem.endswith(suf):
+                return im
+    for im in imgs:
+        if not is_excluded_albedo(im.name):
+            return im
+    return None
+
+def pick_normal(imgs):
+    for im in imgs:
+        n = im.name.lower()
+        stem = os.path.splitext(n)[0]
+        if "_hn" in n or "t_fx_" in n or "flag_fabricflow" in n:
+            continue
+        if stem.endswith("_n") or stem.endswith("_normal") or stem.endswith("_nrm"):
+            return im
+    return None
+
+def pick_suffix(imgs, suffixes):
     for suf in suffixes:
         for im in imgs:
-            n = im.name.lower()
-            stem = os.path.splitext(n)[0]
-            if stem.endswith(suf) or (suf in n):
+            stem = os.path.splitext(im.name.lower())[0]
+            if stem.endswith(suf):
                 return im
     return None
+
+def extract_fallback_rgb(mat):
+    if not (mat.use_nodes and mat.node_tree):
+        return (0.75, 0.75, 0.78)
+    for n in mat.node_tree.nodes:
+        if n.type == "RGB":
+            c = n.outputs[0].default_value
+            return (float(c[0]), float(c[1]), float(c[2]))
+    for n in mat.node_tree.nodes:
+        if n.type == "BSDF_PRINCIPLED":
+            c = n.inputs["Base Color"].default_value
+            if abs(c[0] - 0.8) > 0.02 or abs(c[1] - 0.8) > 0.02 or abs(c[2] - 0.8) > 0.02:
+                return (float(c[0]), float(c[1]), float(c[2]))
+    for n in mat.node_tree.nodes:
+        if n.type == "EMISSION":
+            c = n.inputs["Color"].default_value
+            if abs(c[0] - 1.0) > 0.02 or abs(c[1] - 1.0) > 0.02 or abs(c[2] - 1.0) > 0.02:
+                return (float(c[0]), float(c[1]), float(c[2]))
+    return (0.75, 0.75, 0.78)
+
+def make_opengl_xyz_normal(normal_img, flip_green):
+    try:
+        W, H = normal_img.size
+        if W <= 0 or H <= 0:
+            return normal_img
+        px = np.empty(W * H * 4, dtype=np.float32)
+        normal_img.pixels.foreach_get(px)
+        px = px.reshape(H, W, 4)
+        is_bc5 = float(px[..., 2].mean()) < 0.15
+        if not is_bc5 and not flip_green:
+            return normal_img
+        if is_bc5:
+            nx = np.clip(px[..., 0] * px[..., 3], 0.0, 1.0) * 2.0 - 1.0
+            ny = np.clip(px[..., 1], 0.0, 1.0) * 2.0 - 1.0
+            if flip_green:
+                ny = -ny
+            nz = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
+        else:
+            nx = np.clip(px[..., 0], 0.0, 1.0) * 2.0 - 1.0
+            ny = np.clip(px[..., 1], 0.0, 1.0) * 2.0 - 1.0
+            if flip_green:
+                ny = -ny
+            nz = np.clip(px[..., 2], 0.0, 1.0) * 2.0 - 1.0
+        out_n = np.ones((H, W, 4), dtype=np.float32)
+        out_n[..., 0] = nx * 0.5 + 0.5
+        out_n[..., 1] = ny * 0.5 + 0.5
+        out_n[..., 2] = nz * 0.5 + 0.5
+        rec_name = normal_img.name + ("_glN" if flip_green else "_xyzN")
+        rec_im = bpy.data.images.get(rec_name) or bpy.data.images.new(rec_name, W, H, alpha=False, float_buffer=False)
+        rec_im.colorspace_settings.name = "Non-Color"
+        rec_im.pixels.foreach_set(out_n.ravel())
+        rec_im.pack()
+        return rec_im
+    except Exception:
+        return normal_img
+
+def pack_endfield_p_to_orm(p_img):
+    # Endfield HGRP _P.png: R=Metallic, G=Spec, B=AO/ShadowMask, A=Smoothness -> glTF ORM: R=AO, G=Roughness(1-A), B=Metallic(R)
+    try:
+        W, H = p_img.size
+        if W <= 0 or H <= 0:
+            return None
+        rec_name = p_img.name + "_orm"
+        existing = bpy.data.images.get(rec_name)
+        if existing is not None:
+            return existing
+        px = np.empty(W * H * 4, dtype=np.float32)
+        p_img.pixels.foreach_get(px)
+        px = px.reshape(H, W, 4)
+        orm = np.ones((H, W, 4), dtype=np.float32)
+        orm[..., 0] = np.clip(px[..., 2], 0.0, 1.0)         # R = AO
+        orm[..., 1] = np.clip(1.0 - px[..., 3], 0.04, 1.0)  # G = Roughness
+        orm[..., 2] = np.clip(px[..., 0], 0.0, 1.0)         # B = Metallic
+        rec_im = bpy.data.images.new(rec_name, W, H, alpha=False, float_buffer=False)
+        rec_im.colorspace_settings.name = "Non-Color"
+        rec_im.pixels.foreach_set(orm.ravel())
+        rec_im.pack()
+        return rec_im
+    except Exception:
+        return None
+
+def has_meaningful_alpha_cutout(albedo_img, mat):
+    try:
+        W, H = albedo_img.size
+        if W <= 0 or H <= 0:
+            return False
+        px = np.empty(W * H * 4, dtype=np.float32)
+        albedo_img.pixels.foreach_get(px)
+        px = px.reshape(H, W, 4)
+        uv_alphas = []
+        for o in bpy.data.objects:
+            if o.type != "MESH" or not o.data or not o.data.uv_layers.active:
+                continue
+            slot_idxs = {si for si, ms in enumerate(o.material_slots) if ms.material == mat}
+            if not slot_idxs:
+                continue
+            uv_data = o.data.uv_layers.active.data
+            for poly in o.data.polygons:
+                if poly.material_index not in slot_idxs:
+                    continue
+                for li in poly.loop_indices:
+                    u, v = uv_data[li].uv
+                    ix = int(u * W) % W
+                    iy = int(v * H) % H
+                    uv_alphas.append(px[iy, ix, 3])
+        if uv_alphas:
+            a = np.asarray(uv_alphas, dtype=np.float32)
+            frac_cut = float((a < 0.45).mean())
+            frac_opaque = float((a >= 0.50).mean())
+            return (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
+        a = px[..., 3].ravel()
+        frac_cut = float((a < 0.45).mean())
+        frac_opaque = float((a >= 0.50).mean())
+        return (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
+    except Exception:
+        return False
+
+def get_gltf_ao_group():
+    grp = bpy.data.node_groups.get("glTF Material Output")
+    if grp is None:
+        grp = bpy.data.node_groups.new("glTF Material Output", "ShaderNodeTree")
+        grp.interface.new_socket(name="Occlusion", in_out="INPUT", socket_type="NodeSocketFloat")
+    return grp
 
 used_mats = set()
 for o in bpy.data.objects:
@@ -678,7 +947,6 @@ for o in bpy.data.objects:
                 used_mats.add(ms.material)
 
 for mat in used_mats:
-    # If material already has a clean Principled BSDF connected to Material Output with Base Color linked, keep it!
     already_pbr = False
     if mat.use_nodes and mat.node_tree:
         out_n = next((n for n in mat.node_tree.nodes if n.type == "OUTPUT_MATERIAL"), None)
@@ -689,16 +957,29 @@ for mat in used_mats:
     if already_pbr:
         continue
 
+    orig_blend = getattr(mat, "surface_render_method", getattr(mat, "blend_method", "DITHERED"))
+    orig_has_transp = False
+    orig_has_alpha_link = False
+    orig_flips_normal_g = False
+    if mat.use_nodes and mat.node_tree:
+        for n in mat.node_tree.nodes:
+            if n.type == "BSDF_TRANSPARENT":
+                orig_has_transp = True
+            if n.type == "MATH" and n.operation == "SUBTRACT" and abs(n.inputs[0].default_value - 1.0) < 0.05:
+                orig_flips_normal_g = True
+        for l in mat.node_tree.links:
+            if l.from_socket.name == "Alpha" and l.from_node.type == "TEX_IMAGE":
+                orig_has_alpha_link = True
+
     imgs = find_images(mat)
     lname = mat.name.lower()
-    albedo_img = pick_tex(imgs, ["_d", "_albedo", "_basecolor", "_diff", "_bc", "_col"])
-    if albedo_img is None and imgs:
-        for im in imgs:
-            imn = im.name.lower()
-            if not any(k in imn for k in ("_n", "_sdf", "_ao", "_lut", "_mra", "_p.", "_e.", "_st", "_rd", "_rs", "_m.")):
-                albedo_img = im
-                break
-    normal_img = pick_tex(imgs, ["_n", "_normal", "_nrm"])
+    is_silver_palace = lname.startswith("mi_")
+    fallback_rgb = extract_fallback_rgb(mat)
+
+    albedo_img = pick_albedo(imgs)
+    normal_img = pick_normal(imgs)
+    mra_img = pick_suffix(imgs, ["_mra"])
+    ef_p_img = pick_suffix(imgs, ["_p"]) if not is_silver_palace else None
 
     mat.use_nodes = True
     nt = mat.node_tree
@@ -729,38 +1010,41 @@ for mat in used_mats:
         tex_albedo = nt.nodes.new("ShaderNodeTexImage")
         tex_albedo.image = albedo_img
         nt.links.new(tex_albedo.outputs["Color"], bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = (fallback_rgb[0], fallback_rgb[1], fallback_rgb[2], 1.0)
+
+    # Wire TRUE glTF 2.0 ORM (R=AO, G=Roughness, B=Metallic):
+    # - Silver Palace `_MRA` is already in glTF ORM order (empirically verified across all heroes!)
+    # - Endfield `_P` is (R=Metal, G=Spec, B=AO, A=Smoothness) -> packed into ORM (R=B, G=1-A, B=R)
+    orm_img = None
+    if mra_img is not None:
+        orm_img = mra_img
+    elif ef_p_img is not None and "hair" not in lname:
+        orm_img = pack_endfield_p_to_orm(ef_p_img)
+
+    if orm_img is not None:
+        try:
+            orm_img.colorspace_settings.name = "Non-Color"
+        except Exception:
+            pass
+        tex_orm = nt.nodes.new("ShaderNodeTexImage")
+        tex_orm.image = orm_img
+        sep = nt.nodes.new("ShaderNodeSeparateColor")
+        nt.links.new(tex_orm.outputs["Color"], sep.inputs["Color"])
+        nt.links.new(sep.outputs["Green"], bsdf.inputs["Roughness"])
+        nt.links.new(sep.outputs["Blue"], bsdf.inputs["Metallic"])
+        gltf_ao = nt.nodes.new("ShaderNodeGroup")
+        gltf_ao.node_tree = get_gltf_ao_group()
+        nt.links.new(sep.outputs["Red"], gltf_ao.inputs["Occlusion"])
 
     if normal_img is not None:
         try:
             normal_img.colorspace_settings.name = "Non-Color"
         except Exception:
             pass
-        # Reconstruct Z for BC5 / 2-channel RG normal maps (where B ~ 0) so glTF normalTexture is always valid XYZ
-        try:
-            import numpy as np
-            W, H = normal_img.size
-            if W > 0 and H > 0:
-                px = np.empty(W * H * 4, dtype=np.float32)
-                normal_img.pixels.foreach_get(px)
-                px = px.reshape(H, W, 4)
-                if float(px[..., 2].mean()) < 0.15:
-                    nx = np.clip(px[..., 0] * px[..., 3], 0.0, 1.0) * 2.0 - 1.0
-                    ny = np.clip(px[..., 1], 0.0, 1.0) * 2.0 - 1.0
-                    nz = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
-                    out_n = np.ones((H, W, 4), dtype=np.float32)
-                    out_n[..., 0] = nx * 0.5 + 0.5
-                    out_n[..., 1] = ny * 0.5 + 0.5
-                    out_n[..., 2] = nz * 0.5 + 0.5
-                    rec_name = normal_img.name + "_xyzN"
-                    rec_im = bpy.data.images.get(rec_name) or bpy.data.images.new(rec_name, W, H, alpha=False, float_buffer=False)
-                    rec_im.colorspace_settings.name = "Non-Color"
-                    rec_im.pixels.foreach_set(out_n.ravel())
-                    rec_im.pack()
-                    normal_img = rec_im
-        except Exception:
-            pass
+        fixed_n = make_opengl_xyz_normal(normal_img, flip_green=(orig_flips_normal_g or is_silver_palace))
         tex_n = nt.nodes.new("ShaderNodeTexImage")
-        tex_n.image = normal_img
+        tex_n.image = fixed_n
         nmap = nt.nodes.new("ShaderNodeNormalMap")
         nt.links.new(tex_n.outputs["Color"], nmap.inputs["Color"])
         nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
@@ -780,6 +1064,22 @@ for mat in used_mats:
             nt.links.new(tex_albedo.outputs["Alpha"], bsdf.inputs["Alpha"])
         else:
             bsdf.inputs["Alpha"].default_value = 0.0
+    elif orig_blend == "BLENDED" and tex_albedo is not None:
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+        nt.links.new(tex_albedo.outputs["Alpha"], bsdf.inputs["Alpha"])
+    elif (orig_has_transp and orig_has_alpha_link) and tex_albedo is not None and has_meaningful_alpha_cutout(albedo_img, mat):
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "DITHERED"
+        if hasattr(mat, "blend_method"):
+            mat.blend_method = "CLIP"
+        if hasattr(mat, "alpha_threshold"):
+            mat.alpha_threshold = 0.333
+        math_cut = nt.nodes.new("ShaderNodeMath")
+        math_cut.operation = "GREATER_THAN"
+        math_cut.inputs[1].default_value = 0.333
+        nt.links.new(tex_albedo.outputs["Alpha"], math_cut.inputs[0])
+        nt.links.new(math_cut.outputs["Value"], bsdf.inputs["Alpha"])
     else:
         if hasattr(mat, "surface_render_method"):
             mat.surface_render_method = "DITHERED"
@@ -795,6 +1095,7 @@ bpy.ops.export_scene.gltf(
     export_morph=True,
     export_normals=True,
     export_tangents=True,
+    export_vertex_color="NONE",
     export_materials="EXPORT",
     export_image_format="AUTO",
     export_cameras=False,

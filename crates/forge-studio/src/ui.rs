@@ -130,7 +130,11 @@ impl CatalogUiState {
 
 enum BgJobOutcome {
     Message(String),
-    LoadConvertedActor { actor_path: String, message: String },
+    LoadConvertedActor {
+        actor_path: String,
+        message: String,
+        preferred_shading: Option<ShadingMode>,
+    },
 }
 
 struct BgJobHandle {
@@ -622,8 +626,8 @@ fn draw_studio_top_bar(
             );
             ui.separator();
 
-            // 1. File dropdown menu (keeps top bar ultra-clean!)
-            ui.menu_button("파일 ▾", |ui| {
+            // 1. File dropdown menu (keeps top bar ultra-clean; ASCII-safe glyphs for Windows fonts!)
+            ui.menu_button("파일", |ui| {
                 if ui.button("캐릭터 열기 (FBX/VRM/GLB/OBJ)...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
@@ -697,7 +701,7 @@ fn draw_studio_top_bar(
                     pending_cmd.push(ForgeCommand::SetShadingMode { mode });
                 }
             }
-            ui.menu_button("기타 ▾", |ui| {
+            ui.menu_button("기타", |ui| {
                 for (mode, label) in [
                     (ShadingMode::SolidClay, "점토 (스컬프팅)"),
                     (ShadingMode::Wireframe, "와이어프레임"),
@@ -732,7 +736,7 @@ fn draw_studio_top_bar(
             }
 
             ui.separator();
-            ui.menu_button("표시 · 조작 ▾", |ui| {
+            ui.menu_button("표시 · 조작", |ui| {
                 let mut bones = core.doc.viewport.show_bones;
                 let mut nodes = core.doc.viewport.show_soft_nodes;
                 let mut com = core.doc.viewport.show_com_fulcrum;
@@ -1790,11 +1794,23 @@ impl<'a> ForgeTabViewer<'a> {
 
         if let Some(idx) = clicked_load {
             let it = &self.catalog.index.items[idx];
+            let p_low = it.model_path.to_string_lossy().to_ascii_lowercase();
+            let src_low = it.source_label.to_ascii_lowercase();
+            let pref_mode = if p_low.contains("silver_palace") || src_low.contains("실버") {
+                Some(ShadingMode::SilverPalace)
+            } else if p_low.contains("endfield") || src_low.contains("엔드필드") {
+                Some(ShadingMode::EndfieldNpr)
+            } else {
+                None
+            };
             if it.format == ModelFormat::Blend {
                 if let Some(cached) = find_cached_blend_glb(&it.model_path) {
                     self.pending_cmd.push(ForgeCommand::LoadActor {
                         actor_id: cached.to_string_lossy().to_string(),
                     });
+                    if let Some(mode) = pref_mode {
+                        self.pending_cmd.push(ForgeCommand::SetShadingMode { mode });
+                    }
                     self.core.status_banner =
                         format!("카탈로그 캐시 모델 즉시 불러오기: {}", it.name);
                 } else {
@@ -1817,6 +1833,7 @@ impl<'a> ForgeTabViewer<'a> {
                             message: format!(
                                 "카탈로그 '{item_name}' 변환 및 불러오기 완료 (캐시 저장됨)"
                             ),
+                            preferred_shading: pref_mode,
                         });
                         let _ = tx.send(res);
                     });
@@ -1830,6 +1847,9 @@ impl<'a> ForgeTabViewer<'a> {
                 self.pending_cmd.push(ForgeCommand::LoadActor {
                     actor_id: it.model_path.to_string_lossy().to_string(),
                 });
+                if let Some(mode) = pref_mode {
+                    self.pending_cmd.push(ForgeCommand::SetShadingMode { mode });
+                }
                 self.core.status_banner = format!("카탈로그 모델 불러오는 중: {}", it.name);
             }
         }
@@ -2657,10 +2677,14 @@ impl eframe::App for ForgeStudioApp {
                     BgJobOutcome::LoadConvertedActor {
                         actor_path,
                         message,
+                        preferred_shading,
                     } => {
                         self.pending_cmd.push(ForgeCommand::LoadActor {
                             actor_id: actor_path,
                         });
+                        if let Some(mode) = preferred_shading {
+                            self.pending_cmd.push(ForgeCommand::SetShadingMode { mode });
+                        }
                         self.core.status_banner = message;
                     }
                 }
@@ -2730,6 +2754,7 @@ impl eframe::App for ForgeStudioApp {
                             .map(|glb| BgJobOutcome::LoadConvertedActor {
                                 actor_path: glb.to_string_lossy().to_string(),
                                 message: format!("'{fname}' 변환 및 불러오기 완료 (캐시 저장됨)"),
+                                preferred_shading: None,
                             });
                             let _ = tx.send(res);
                         });

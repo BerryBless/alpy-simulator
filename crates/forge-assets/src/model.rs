@@ -40,11 +40,13 @@ impl SurfaceRole {
             || lower.contains("tights")
             || lower.contains("pantyhose")
             || lower.contains("body01_b02")
-            || lower.contains("alfdefault_c_body01_b02")
-            || lower.contains("alfdefault_u_body01_b02")
+            || lower.contains("cynthiadefault_c_body01_a02")
+            || lower.contains("gratiadefault_c_body01_a02")
+            || lower.contains("gratiadefault_c_body01_a04")
+            || lower.contains("gratiadefault_c_equip01_b02")
         {
             Self::Stocking
-        } else if (lower.contains("body") && !lower.contains("alfdefault"))
+        } else if (lower.contains("body") && !lower.starts_with("mi_"))
             || lower.contains("skin")
             || lower.contains("toe")
         {

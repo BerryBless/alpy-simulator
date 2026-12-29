@@ -199,20 +199,27 @@ fn shade_silk_stocking(
     let h = normalize(l_dir + v);
     let nh = clamp(dot(n_knit, h), 0.0, 1.0);
 
-    // 2. Beer-Lambert sheer silk-nylon optical transmission:
-    // Center of thigh (nv -> 1): warm sculpted rosy skin shows naturally through thin 30D knit + micro-pores.
-    // Grazing limb edges (nv -> 0): stacked translucent fibers thicken into pearlescent Silk Color (#BBBFD2).
+    // 2. Physically-based Beer-Lambert sheer silk-nylon optical transmission (works for BOTH white & black stockings!):
+    // - Light/White sheer nylon (Alf, Gratia, Cynthia, Susan): center shows warm skin through thin weave,
+    //   grazing edge thickens into luminous pearlescent #BBBFD2 silk.
+    // - Dark/Black sheer nylon (Bentham, Cordelia, Faessy, Munin, Ashley_World): center shows warm translucent
+    //   skin glow through thin dark mesh, grazing edge thickens into deep velvety jet-black nylon (NEVER bleached white!).
+    let base_luma = dot(base_c, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let is_dark_nylon = 1.0 - smoothstep(0.16, 0.44, base_luma);
     let cyl_lit = smoothstep(-0.28, 0.58, nl_macro * 0.78 + nl * 0.22);
-    let skin_shadow = base_c * vec3<f32>(0.68, 0.59, 0.65);
-    let skin_lit = base_c * vec3<f32>(0.97, 0.94, 0.95);
+
+    let skin_shadow = base_c * mix(vec3<f32>(0.68, 0.59, 0.65), vec3<f32>(0.42, 0.36, 0.44), is_dark_nylon);
+    let skin_lit = base_c * mix(vec3<f32>(0.97, 0.94, 0.95), vec3<f32>(1.10, 0.96, 0.94), is_dark_nylon);
     let skin_core = mix(skin_shadow, skin_lit, cyl_lit);
 
-    // Grazing optical thickness: thin at center (nv=1 -> 0.10), silky pearlescent at edge (nv->0 -> 0.84)
     let fres = pow(1.0 - nv_macro, mix(1.85, 2.55, cyl_lit));
-    let thread_cover = clamp(0.10 + fres * 0.76 + (knit_crown - 0.5) * 0.08 * aa_fine - micro_pore * 0.05, 0.04, 0.88);
-    let silk_col = vec3<f32>(0.78, 0.80, 0.89); // pearlescent #BBBFD2 nylon filament tone
+    let thread_cover = clamp(0.10 + fres * 0.78 + (knit_crown - 0.5) * 0.08 * aa_fine - micro_pore * 0.05, 0.04, 0.90);
+
+    let light_silk_col = vec3<f32>(0.78, 0.80, 0.89); // pearlescent #BBBFD2 white sheer silk
+    let dark_silk_col = max(base_c * vec3<f32>(0.16, 0.15, 0.20), vec3<f32>(0.012, 0.012, 0.018)); // deep jet-black stacked nylon
+    let silk_col = mix(light_silk_col, dark_silk_col, is_dark_nylon);
     let silk_lit = silk_col * mix(vec3<f32>(0.62, 0.61, 0.69), vec3<f32>(1.02, 1.01, 1.05), cyl_lit);
-    let micro_ao = 1.0 - micro_pore * 0.065;
+    let micro_ao = 1.0 - micro_pore * mix(0.065, 0.12, is_dark_nylon);
     let sheer_base = mix(skin_core, silk_lit, thread_cover) * micro_ao * (0.82 + 0.18 * ao);
 
     // 3. Dual-lobe anisotropic nylon filament sheen running cleanly down the cylindrical leg axis
@@ -227,11 +234,12 @@ fn shade_silk_stocking(
     let th2 = dot(normalize(leg_axis - n_knit * 0.20), h);
     let lobe2 = pow(sqrt(max(1.0 - th2 * th2, 0.0001)), 40.0) * pow(nh, 3.2) * (0.20 + 0.80 * nl_sat);
 
-    let hi1_col = vec3<f32>(1.0, 0.740, 0.669); // #FFE0D6 warm skin-transmission sheen
-    let hi2_col = vec3<f32>(0.662, 0.864, 1.0); // #D5F0FF cool pearl fiber glint
+    let hi1_col = mix(vec3<f32>(1.0, 0.740, 0.669), vec3<f32>(0.42, 0.34, 0.36), is_dark_nylon);
+    let hi2_col = mix(vec3<f32>(0.662, 0.864, 1.0), vec3<f32>(0.44, 0.50, 0.64), is_dark_nylon);
     let fiber_sparkle = mix(1.0, 0.80 + 0.45 * knit_crown, aa_fine);
     let aniso_spec = (hi1_col * lobe1 * 0.17 + hi2_col * lobe2 * 0.25) * fiber_sparkle;
-    let rim_fuzz = silk_col * pow(1.0 - nv, 3.4) * (0.14 + 0.07 * knit_crown * aa_fine) * (0.45 + 0.55 * cyl_lit);
+    let rim_col = mix(light_silk_col, vec3<f32>(0.18, 0.19, 0.25), is_dark_nylon);
+    let rim_fuzz = rim_col * pow(1.0 - nv, 3.4) * (0.14 + 0.07 * knit_crown * aa_fine) * (0.45 + 0.55 * cyl_lit);
 
     return sheer_base + aniso_spec + rim_fuzz;
 }
