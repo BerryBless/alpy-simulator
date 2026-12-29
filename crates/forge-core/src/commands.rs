@@ -234,12 +234,14 @@ impl ForgeCommand {
             }
             ForgeCommand::SetCamera { camera } => {
                 if !ForgeRanges::is_finite_vec3(camera.target)
+                    || camera.target.iter().any(|c| c.abs() > 10_000.0)
                     || !camera.yaw_deg.is_finite()
+                    || camera.yaw_deg.abs() > 1_000_000.0
                     || !camera.pitch_deg.is_finite()
                     || !camera.radius.is_finite()
                     || !camera.fov_y_deg.is_finite()
                 {
-                    return Err("non-finite camera state".into());
+                    return Err("non-finite or out-of-range camera state".into());
                 }
                 doc.camera = CameraState {
                     target: camera.target,

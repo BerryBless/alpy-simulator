@@ -654,11 +654,17 @@ impl ForgeDocument {
         ) {
             return Err(DocumentError::Validation("viewport.exposure out of range".into()));
         }
-        if !ForgeRanges::is_finite_vec3(self.camera.target) {
-            return Err(DocumentError::Validation("camera.target non-finite".into()));
+        if !ForgeRanges::is_finite_vec3(self.camera.target)
+            || self.camera.target.iter().any(|c| c.abs() > 10_000.0)
+        {
+            return Err(DocumentError::Validation(
+                "camera.target non-finite or out of range [-10000, 10000]".into(),
+            ));
         }
-        if !self.camera.yaw_deg.is_finite() {
-            return Err(DocumentError::Validation("camera.yaw_deg non-finite".into()));
+        if !self.camera.yaw_deg.is_finite() || self.camera.yaw_deg.abs() > 1_000_000.0 {
+            return Err(DocumentError::Validation(
+                "camera.yaw_deg non-finite or out of range [-1e6, 1e6]".into(),
+            ));
         }
         if !ForgeRanges::is_finite_in_range(
             self.camera.pitch_deg,

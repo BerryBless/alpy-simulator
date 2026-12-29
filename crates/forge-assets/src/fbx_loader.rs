@@ -134,10 +134,16 @@ pub fn load_fbx_actor(
     }
 
     dfs_collect(&scene, &scene.root_node, &mut visited_ids, &mut ordered_node_indices);
-    // Catch any detached nodes
-    for (idx, n) in scene.nodes.iter().enumerate() {
-        if visited_ids.insert(n.element.element_id) {
-            ordered_node_indices.push(idx);
+    // CE-05 fix: Collect detached FBX subtrees topologically (roots first, then DFS) so parent < child
+    // holds universally across all detached nodes too!
+    for n in &scene.nodes {
+        if n.parent.is_none() && !visited_ids.contains(&n.element.element_id) {
+            dfs_collect(&scene, n, &mut visited_ids, &mut ordered_node_indices);
+        }
+    }
+    for n in &scene.nodes {
+        if !visited_ids.contains(&n.element.element_id) {
+            dfs_collect(&scene, n, &mut visited_ids, &mut ordered_node_indices);
         }
     }
 

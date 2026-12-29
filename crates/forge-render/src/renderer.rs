@@ -7,6 +7,7 @@ use forge_physics::{
     collect_leg_bone_sets, compute_rest_leg_uv, vertex_leg_id,
 };
 use glam::{Mat4, Vec3};
+use rayon::prelude::*;
 use std::path::Path;
 use thiserror::Error;
 use wgpu::util::DeviceExt;
@@ -23,20 +24,25 @@ pub enum RenderError {
     Readback(String),
 }
 
+/// Per-frame dynamic geometry stream (40 bytes — 2.2x smaller PCIe upload than interleaved 88B!).
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CharacterVertex {
+struct DynamicVertex {
     pos: [f32; 3],
     normal: [f32; 3],
     tangent: [f32; 4],
+}
+
+/// Static attribute stream uploaded ONCE on `upload_actor` (48 bytes — 0 bytes/frame during playback!).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct StaticVertex {
     uv: [f32; 2],
     bary: [f32; 3],
     color: [f32; 4],
     /// H-04: Per-vertex topological leg ownership (`0.0 = non-leg`, `1.0 = left leg`, `2.0 = right leg`)
-    /// from actual bone weights for 100% pose-invariant GPU skin-dent isolation!
     leg_id: f32,
-    /// Pose-invariant cylindrical stocking UV (`u in [0,0.5)` left leg, `[0.5,1]` right leg, `v in [0,1]`)
-    /// for direct native stocking tearing & ladder runs on clothed characters (`[-1,-1]` outside leg).
+    /// Pose-invariant cylindrical stocking UV (`[-1,-1]` outside leg).
     leg_uv: [f32; 2],
 }
 
@@ -113,11 +119,12 @@ struct GpuMaterial {
 }
 
 struct GpuSubMesh {
-    vertex_buffer: wgpu::Buffer,
+    dyn_buffer: wgpu::Buffer,
+    static_buffer: wgpu::Buffer,
     vertex_count: u32,
     material_index: usize,
-    scratch_verts: Vec<CharacterVertex>,
-    /// L5-01: Exact filtered vertex indices matching `scratch_verts` 1:1 even if malformed triangles were skipped!
+    scratch_dyn: Vec<DynamicVertex>,
+    /// L5-01: Exact filtered vertex indices matching `scratch_dyn` 1:1 even if malformed triangles were skipped!
     valid_indices: Vec<u32>,
 }
 
@@ -220,6 +227,7 @@ pub struct ForgeRenderer {
     fallback_mask_tex: wgpu::Texture,
     nylon_damage_tex: wgpu::Texture,
     nylon_damage_version: u64,
+    uploaded_deformed_generation: u64,
     native_skin_linear: [f32; 3],
 
     gpu_materials: Vec<GpuMaterial>,
@@ -246,87 +254,50 @@ impl ForgeRenderer {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/optics.wgsl").into()),
         });
 
+        let bgl_uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let bgl_tex2d = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let bgl_sampler = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
+
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                bgl_tex2d(1),
+                bgl_sampler(2),
             ],
         });
 
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("mat_bgl"),
             entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                bgl_uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                bgl_tex2d(1),
+                bgl_tex2d(2),
+                bgl_tex2d(3),
+                bgl_sampler(4),
             ],
         });
 
@@ -336,7 +307,7 @@ impl ForgeRenderer {
             immediate_size: 0,
         });
 
-        let v_attrs = [
+        let dyn_attrs = [
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x3,
                 offset: 0,
@@ -352,36 +323,43 @@ impl ForgeRenderer {
                 offset: 24,
                 shader_location: 2,
             },
+        ];
+        let static_attrs = [
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x2,
-                offset: 40,
+                offset: 0,
                 shader_location: 3,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x3,
-                offset: 48,
+                offset: 8,
                 shader_location: 4,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x4,
-                offset: 60,
+                offset: 20,
                 shader_location: 5,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32,
-                offset: 76,
+                offset: 36,
                 shader_location: 6,
             },
             wgpu::VertexAttribute {
                 format: wgpu::VertexFormat::Float32x2,
-                offset: 80,
+                offset: 40,
                 shader_location: 7,
             },
         ];
-        let v_layout = wgpu::VertexBufferLayout {
-            array_stride: std::mem::size_of::<CharacterVertex>() as u64,
+        let dyn_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<DynamicVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &v_attrs,
+            attributes: &dyn_attrs,
+        };
+        let static_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<StaticVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &static_attrs,
         };
 
         let make_char_pipe = |label: &str,
@@ -395,7 +373,7 @@ impl ForgeRenderer {
                 vertex: wgpu::VertexState {
                     module: &char_shader,
                     entry_point: Some("vs_main"),
-                    buffers: &[Some(v_layout.clone())],
+                    buffers: &[Some(dyn_layout.clone()), Some(static_layout.clone())],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
@@ -731,6 +709,7 @@ impl ForgeRenderer {
             fallback_mask_tex,
             nylon_damage_tex,
             nylon_damage_version: 0,
+            uploaded_deformed_generation: 0,
             native_skin_linear: [0.84, 0.62, 0.54],
             gpu_materials: Vec::new(),
             gpu_submeshes: Vec::new(),
@@ -755,8 +734,9 @@ impl ForgeRenderer {
     pub fn upload_actor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, actor: &ForgeActor) {
         self.gpu_materials.clear();
         self.gpu_submeshes.clear();
-        // M10: Force fresh damage-mask GPU upload whenever switching actors so stale masks never persist!
+        // M10: Force fresh damage-mask & deformed-vertex GPU upload whenever switching actors!
         self.nylon_damage_version = 0;
+        self.uploaded_deformed_generation = 0;
 
         let fb_white_view = self
             .fallback_white_tex
@@ -875,7 +855,7 @@ impl ForgeRenderer {
         // per-vertex topological leg IDs, and pose-invariant cylindrical stocking UVs!
         let (l_leg_bones, r_leg_bones) = collect_leg_bone_sets(actor);
         for sm in &actor.submeshes {
-            let (tri_verts, valid_indices) = build_expanded_vertices(
+            let (dyn_verts, static_verts, valid_indices) = build_expanded_vertices(
                 Some(actor),
                 sm,
                 &sm.base_positions,
@@ -883,29 +863,40 @@ impl ForgeRenderer {
                 &l_leg_bones,
                 &r_leg_bones,
             );
-            let vcount = tri_verts.len() as u32;
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let vcount = dyn_verts.len() as u32;
+            let dyn_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&sm.name),
-                contents: bytemuck::cast_slice(&tri_verts),
+                contents: bytemuck::cast_slice(&dyn_verts),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
+            let static_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("static_vb"),
+                contents: bytemuck::cast_slice(&static_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
             self.gpu_submeshes.push(GpuSubMesh {
-                vertex_buffer: vb,
+                dyn_buffer,
+                static_buffer,
                 vertex_count: vcount,
                 material_index: sm.material_index.min(self.gpu_materials.len().saturating_sub(1)),
-                scratch_verts: tri_verts,
+                scratch_dyn: dyn_verts,
                 valid_indices,
             });
         }
     }
 
-    /// Streams newly skinned vertex positions, normals & orthogonalized tangents to GPU buffers in-place (M13).
+    /// Streams ONLY the compact 40-byte dynamic stream (pos/normal/tangent) in parallel with `rayon`
+    /// and skips GPU uploads completely (`0 bytes`) when `deformed_generation` is unchanged!
     pub fn update_deformed_meshes(
         &mut self,
         queue: &wgpu::Queue,
         actor: &ForgeActor,
         deformed: &[DeformedSubMesh],
+        deformed_generation: u64,
     ) {
+        if deformed_generation != 0 && deformed_generation == self.uploaded_deformed_generation {
+            return;
+        }
         for ((_sm, def), gpu_sm) in actor
             .submeshes
             .iter()
@@ -915,22 +906,24 @@ impl ForgeRenderer {
             if gpu_sm.vertex_count == 0 {
                 continue;
             }
-            // L5-01: Zip against `gpu_sm.valid_indices` (exact 1:1 match with `scratch_verts`!)
-            for (out_v, &src_i) in gpu_sm.scratch_verts.iter_mut().zip(gpu_sm.valid_indices.iter()) {
-                let si = src_i as usize;
-                // H4-01: Bounds-checked vertex update (zero panics on malformed meshes!)
-                if let (Some(&p), Some(&n), Some(&t)) = (
-                    def.positions.get(si),
-                    def.normals.get(si),
-                    def.tangents.get(si),
-                ) {
-                    out_v.pos = p.to_array();
-                    out_v.normal = n.to_array();
-                    out_v.tangent = t.to_array();
-                }
-            }
-            queue.write_buffer(&gpu_sm.vertex_buffer, 0, bytemuck::cast_slice(&gpu_sm.scratch_verts));
+            let pos = &def.positions;
+            let nrm = &def.normals;
+            let tan = &def.tangents;
+            gpu_sm
+                .scratch_dyn
+                .par_iter_mut()
+                .zip(gpu_sm.valid_indices.par_iter())
+                .for_each(|(out_v, &src_i)| {
+                    let si = src_i as usize;
+                    if let (Some(&p), Some(&n), Some(&t)) = (pos.get(si), nrm.get(si), tan.get(si)) {
+                        out_v.pos = p.to_array();
+                        out_v.normal = n.to_array();
+                        out_v.tangent = t.to_array();
+                    }
+                });
+            queue.write_buffer(&gpu_sm.dyn_buffer, 0, bytemuck::cast_slice(&gpu_sm.scratch_dyn));
         }
+        self.uploaded_deformed_generation = deformed_generation;
     }
 
     fn sync_dynamic_surfaces(
@@ -986,14 +979,19 @@ impl ForgeRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         for surf in &surfs {
-            let verts = build_dynamic_expanded_vertices(surf);
-            if verts.is_empty() {
+            let (dyn_verts, static_verts) = build_dynamic_expanded_vertices(surf);
+            if dyn_verts.is_empty() {
                 continue;
             }
-            let vcount = verts.len() as u32;
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let vcount = dyn_verts.len() as u32;
+            let dyn_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&surf.name),
-                contents: bytemuck::cast_slice(&verts),
+                contents: bytemuck::cast_slice(&dyn_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let static_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("dyn_static_vb"),
+                contents: bytemuck::cast_slice(&static_verts),
                 usage: wgpu::BufferUsages::VERTEX,
             });
             let mu = MaterialUniforms {
@@ -1050,10 +1048,11 @@ impl ForgeRenderer {
             });
             self.gpu_dynamic_meshes.push((
                 GpuSubMesh {
-                    vertex_buffer: vb,
+                    dyn_buffer,
+                    static_buffer,
                     vertex_count: vcount,
                     material_index: 0,
-                    scratch_verts: Vec::new(),
+                    scratch_dyn: Vec::new(),
                     valid_indices: Vec::new(),
                 },
                 GpuMaterial {
@@ -1181,7 +1180,7 @@ impl ForgeRenderer {
 
         let no_legs = std::collections::HashSet::new();
         for sm in &actor.submeshes {
-            let (tri_verts, valid_indices) = build_expanded_vertices(
+            let (dyn_verts, static_verts, valid_indices) = build_expanded_vertices(
                 None,
                 sm,
                 &sm.base_positions,
@@ -1189,17 +1188,23 @@ impl ForgeRenderer {
                 &no_legs,
                 &no_legs,
             );
-            let vcount = tri_verts.len() as u32;
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            let vcount = dyn_verts.len() as u32;
+            let dyn_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&sm.name),
-                contents: bytemuck::cast_slice(&tri_verts),
+                contents: bytemuck::cast_slice(&dyn_verts),
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
+            let static_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("weapon_static_vb"),
+                contents: bytemuck::cast_slice(&static_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
             self.weapon_submeshes.push(GpuSubMesh {
-                vertex_buffer: vb,
+                dyn_buffer,
+                static_buffer,
                 vertex_count: vcount,
                 material_index: sm.material_index.min(self.weapon_materials.len().saturating_sub(1)),
-                scratch_verts: tri_verts,
+                scratch_dyn: dyn_verts,
                 valid_indices,
             });
         }
@@ -1213,18 +1218,21 @@ impl ForgeRenderer {
         for (sm, gsm) in actor.submeshes.iter().zip(self.weapon_submeshes.iter_mut()) {
             let m = world_mat * sm.static_world_mat;
             let n_mat = glam::Mat3::from_mat4(m);
-            for (dst, &vi_u32) in gsm.scratch_verts.iter_mut().zip(gsm.valid_indices.iter()) {
-                let vi = vi_u32 as usize;
-                let wp = m.transform_point3(sm.base_positions[vi]);
-                let wn = (n_mat * sm.base_normals[vi]).normalize_or_zero();
-                let t = sm.base_tangents[vi];
-                let wt = (n_mat * Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
-                dst.pos = wp.to_array();
-                dst.normal = wn.to_array();
-                dst.tangent = [wt.x, wt.y, wt.z, t.w];
-            }
-            if !gsm.scratch_verts.is_empty() {
-                queue.write_buffer(&gsm.vertex_buffer, 0, bytemuck::cast_slice(&gsm.scratch_verts));
+            gsm.scratch_dyn
+                .par_iter_mut()
+                .zip(gsm.valid_indices.par_iter())
+                .for_each(|(dst, &vi_u32)| {
+                    let vi = vi_u32 as usize;
+                    let wp = m.transform_point3(sm.base_positions[vi]);
+                    let wn = (n_mat * sm.base_normals[vi]).normalize_or_zero();
+                    let t = sm.base_tangents[vi];
+                    let wt = (n_mat * Vec3::new(t.x, t.y, t.z)).normalize_or_zero();
+                    dst.pos = wp.to_array();
+                    dst.normal = wn.to_array();
+                    dst.tangent = [wt.x, wt.y, wt.z, t.w];
+                });
+            if !gsm.scratch_dyn.is_empty() {
+                queue.write_buffer(&gsm.dyn_buffer, 0, bytemuck::cast_slice(&gsm.scratch_dyn));
             }
         }
     }
@@ -1290,7 +1298,7 @@ impl ForgeRenderer {
             return;
         }
 
-        self.update_deformed_meshes(queue, &sim.actor, &sim.deformed);
+        self.update_deformed_meshes(queue, &sim.actor, &sim.deformed, sim.deformed_generation);
         self.sync_dynamic_surfaces(device, queue, doc, sim);
         if sim.retarget_metrics.weapon_active && self.weapon_actor.is_some() {
             self.update_weapon_prop_vertices(queue, sim.retarget_metrics.weapon_world_mat());
@@ -1506,7 +1514,8 @@ impl ForgeRenderer {
                     &self.pipe_opaque_cull
                 });
                 rpass.set_bind_group(1, &mat.bind_group, &[]);
-                rpass.set_vertex_buffer(0, sm.vertex_buffer.slice(..));
+                rpass.set_vertex_buffer(0, sm.dyn_buffer.slice(..));
+                rpass.set_vertex_buffer(1, sm.static_buffer.slice(..));
                 rpass.draw(0..sm.vertex_count, 0..1);
             }
 
@@ -1521,7 +1530,8 @@ impl ForgeRenderer {
                     &self.pipe_opaque_cull
                 });
                 rpass.set_bind_group(1, &dmat.bind_group, &[]);
-                rpass.set_vertex_buffer(0, dsm.vertex_buffer.slice(..));
+                rpass.set_vertex_buffer(0, dsm.dyn_buffer.slice(..));
+                rpass.set_vertex_buffer(1, dsm.static_buffer.slice(..));
                 rpass.draw(0..dsm.vertex_count, 0..1);
             }
 
@@ -1538,7 +1548,8 @@ impl ForgeRenderer {
                         &self.pipe_opaque_cull
                     });
                     rpass.set_bind_group(1, &wmat.bind_group, &[]);
-                    rpass.set_vertex_buffer(0, wsm.vertex_buffer.slice(..));
+                    rpass.set_vertex_buffer(0, wsm.dyn_buffer.slice(..));
+                    rpass.set_vertex_buffer(1, wsm.static_buffer.slice(..));
                     rpass.draw(0..wsm.vertex_count, 0..1);
                 }
             }
@@ -1557,7 +1568,8 @@ impl ForgeRenderer {
                         continue;
                     }
                     rpass.set_bind_group(1, &mat.bind_group, &[]);
-                    rpass.set_vertex_buffer(0, sm.vertex_buffer.slice(..));
+                    rpass.set_vertex_buffer(0, sm.dyn_buffer.slice(..));
+                    rpass.set_vertex_buffer(1, sm.static_buffer.slice(..));
                     rpass.draw(0..sm.vertex_count, 0..1);
                 }
             }
@@ -1599,7 +1611,8 @@ impl ForgeRenderer {
                     &self.pipe_alpha_blend_cull
                 });
                 rpass.set_bind_group(1, &mat.bind_group, &[]);
-                rpass.set_vertex_buffer(0, sm.vertex_buffer.slice(..));
+                rpass.set_vertex_buffer(0, sm.dyn_buffer.slice(..));
+                rpass.set_vertex_buffer(1, sm.static_buffer.slice(..));
                 rpass.draw(0..sm.vertex_count, 0..1);
             }
 
@@ -1614,7 +1627,8 @@ impl ForgeRenderer {
                     &self.pipe_alpha_blend_cull
                 });
                 rpass.set_bind_group(1, &dmat.bind_group, &[]);
-                rpass.set_vertex_buffer(0, dsm.vertex_buffer.slice(..));
+                rpass.set_vertex_buffer(0, dsm.dyn_buffer.slice(..));
+                rpass.set_vertex_buffer(1, dsm.static_buffer.slice(..));
                 rpass.draw(0..dsm.vertex_count, 0..1);
             }
 
@@ -1978,9 +1992,10 @@ fn build_expanded_vertices(
     normals: &[Vec3],
     l_leg_bones: &std::collections::HashSet<usize>,
     r_leg_bones: &std::collections::HashSet<usize>,
-) -> (Vec<CharacterVertex>, Vec<u32>) {
+) -> (Vec<DynamicVertex>, Vec<StaticVertex>, Vec<u32>) {
     let barys = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let mut out = Vec::with_capacity(sm.indices.len());
+    let mut out_dyn = Vec::with_capacity(sm.indices.len());
+    let mut out_static = Vec::with_capacity(sm.indices.len());
     let mut valid_indices = Vec::with_capacity(sm.indices.len());
     // H4-01 + L5-01: Strictly bounds-checked per-triangle expansion returning exact 1:1 filtered indices!
     for tri in sm.indices.chunks_exact(3) {
@@ -2032,10 +2047,12 @@ fn build_expanded_vertices(
                 .get(i)
                 .copied()
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            out.push(CharacterVertex {
+            out_dyn.push(DynamicVertex {
                 pos: positions[i].to_array(),
                 normal: normals[i].to_array(),
                 tangent: sm.base_tangents[i].to_array(),
+            });
+            out_static.push(StaticVertex {
                 uv: sm.uvs[i].to_array(),
                 bary: barys[k],
                 color,
@@ -2045,12 +2062,15 @@ fn build_expanded_vertices(
             valid_indices.push(i as u32);
         }
     }
-    (out, valid_indices)
+    (out_dyn, out_static, valid_indices)
 }
 
-fn build_dynamic_expanded_vertices(surf: &DynamicRenderSurface) -> Vec<CharacterVertex> {
+fn build_dynamic_expanded_vertices(
+    surf: &DynamicRenderSurface,
+) -> (Vec<DynamicVertex>, Vec<StaticVertex>) {
     let barys = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    let mut out = Vec::with_capacity(surf.indices.len());
+    let mut out_dyn = Vec::with_capacity(surf.indices.len());
+    let mut out_static = Vec::with_capacity(surf.indices.len());
     for tri in surf.indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
         let i1 = tri[1] as usize;
@@ -2065,10 +2085,12 @@ fn build_dynamic_expanded_vertices(surf: &DynamicRenderSurface) -> Vec<Character
             continue;
         }
         for (k, i) in [i0, i1, i2].into_iter().enumerate() {
-            out.push(CharacterVertex {
+            out_dyn.push(DynamicVertex {
                 pos: surf.positions[i].to_array(),
                 normal: surf.normals[i].to_array(),
                 tangent: surf.tangents[i].to_array(),
+            });
+            out_static.push(StaticVertex {
                 uv: surf.uvs[i].to_array(),
                 bary: barys[k],
                 color: [1.0, 1.0, 1.0, 1.0],
@@ -2077,7 +2099,7 @@ fn build_dynamic_expanded_vertices(surf: &DynamicRenderSurface) -> Vec<Character
             });
         }
     }
-    out
+    (out_dyn, out_static)
 }
 
 fn create_1x1_texture(

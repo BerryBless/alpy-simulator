@@ -646,49 +646,6 @@ impl HairChainSolver {
         Some(bname)
     }
 
-    pub fn try_grab_pull(
-        &mut self,
-        actor: &ForgeActor,
-        ray_o: Vec3,
-        ray_d: Vec3,
-        pull_world: Vec3,
-    ) -> Option<String> {
-        let dir = ray_d.try_normalize()?;
-        if !pull_world.is_finite() || pull_world.length_squared() < 1e-10 {
-            return None;
-        }
-        let mut best: Option<(usize, usize, f32)> = None;
-        for (ci, chain) in self.chains.iter().enumerate() {
-            for (ni, node) in chain.nodes.iter().enumerate().skip(1) {
-                let to_p = node.pos - ray_o;
-                if to_p.dot(dir) <= 0.0 {
-                    continue;
-                }
-                let d = dir.cross(to_p).length();
-                if d < 0.24 && best.is_none_or(|(_, _, bd)| d < bd) {
-                    best = Some((ci, ni, d));
-                }
-            }
-        }
-        let (ci, ni, _) = best?;
-        let step_pull = pull_world.clamp_length_max(0.06);
-        let chain = &mut self.chains[ci];
-        let n_len = chain.nodes.len();
-        for k in 1..n_len {
-            let dist = (k as i32 - ni as i32).unsigned_abs() as f32;
-            let w = (-0.55 * dist).exp();
-            chain.nodes[k].pos += step_pull * w;
-            chain.nodes[k].prev_pos = chain.nodes[k].pos - step_pull * (0.45 * w);
-        }
-        let bone_name = chain.nodes[ni]
-            .bone_idx
-            .or(chain.nodes.get(ni.saturating_sub(1)).and_then(|n| n.bone_idx))
-            .and_then(|bi| actor.skeleton.bones.get(bi))
-            .map(|b| b.name.clone())
-            .unwrap_or_else(|| format!("chain_{ci}"));
-        Some(bone_name)
-    }
-
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {
         self.accum_ticks = 0;
         self.wind_impulse = Vec3::ZERO;

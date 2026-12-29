@@ -61,6 +61,9 @@ pub struct SimulationEngine {
     pub cached_squat_metrics: FootContactMetrics,
     pub cached_jump_metrics: JumpTransitionMetrics,
     pub sim_clock_s: f32,
+    /// Monotonic generation bumped whenever `self.deformed` is mutated so `ForgeRenderer` skips
+    /// redundant GPU vertex uploads when static/paused (zero bytes uploaded on camera-orbit frames!).
+    pub deformed_generation: u64,
     /// H01: Tracks whether the most recent persistent cloth-pin synchronization succeeded!
     pub last_pin_sync_ok: bool,
 }
@@ -138,6 +141,7 @@ impl SimulationEngine {
             cached_squat_metrics: FootContactMetrics::default(),
             cached_jump_metrics: JumpTransitionMetrics::default(),
             sim_clock_s: 0.0,
+            deformed_generation: 1,
             last_pin_sync_ok: true,
         };
         engine.refresh_morphs(doc);
@@ -1074,6 +1078,7 @@ impl SimulationEngine {
         // (0 ns no-op on Alet where all 20 soft nodes are real bones).
         self.soft_tissue
             .apply_virtual_deform_to_submeshes(&self.actor, &mut self.deformed);
+        self.deformed_generation = self.deformed_generation.wrapping_add(1).max(1);
     }
 
     pub fn skin_and_update_biomech(&mut self) {

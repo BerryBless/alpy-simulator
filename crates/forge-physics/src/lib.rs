@@ -33,7 +33,8 @@ pub use retarget::{RetargetMetrics, is_false_ledger_action_clip};
 pub use rig_resolver::UniversalRigMap;
 pub use silk_cloth::{DynamicRenderSurface, DynamicSurfaceKind, SilkClothSolver};
 pub use skin_collider::{
-    BodySkinMeshCollider, GpuSkinDeformParams, SkinTri, collect_leg_bone_sets, vertex_leg_id,
+    BodySkinMeshCollider, GpuSkinDeformParams, SkinTri, collect_leg_bone_sets,
+    triangles_intersect_3d, vertex_leg_id,
 };
 pub use soft_tissue::{SoftNode, SoftTissue240HzSolver, WAVEFORM_LEN};
 pub use tet_fem::{TetFem240HzSolver, TetFemTelemetry};

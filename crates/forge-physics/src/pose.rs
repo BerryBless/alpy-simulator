@@ -91,8 +91,23 @@ impl PoseBuffer {
     }
 
     pub fn world_rot(&self, bone_idx: usize) -> Quat {
-        let (_, r, _) = self.world_mats[bone_idx].to_scale_rotation_translation();
-        r.normalize()
+        // CE-04 fix: guard against zero-scale matrices where glam::Mat4::to_scale_rotation_translation returns NaN!
+        let m = self.world_mats[bone_idx];
+        let x_len = m.x_axis.truncate().length();
+        let y_len = m.y_axis.truncate().length();
+        let z_len = m.z_axis.truncate().length();
+        if x_len > 1e-6 && y_len > 1e-6 && z_len > 1e-6 {
+            let (_, r, _) = m.to_scale_rotation_translation();
+            if r.is_finite() && r.length_squared() > 1e-8 {
+                return r.normalize();
+            }
+        }
+        let lr = self.local_rot[bone_idx];
+        if lr.is_finite() && lr.length_squared() > 1e-8 {
+            lr.normalize()
+        } else {
+            Quat::IDENTITY
+        }
     }
 }
 
@@ -236,27 +251,39 @@ impl DeformedSubMesh {
                 let j = sm.skin_joints[vi];
                 let w = sm.skin_weights[vi];
 
-                let mut p = Vec3::ZERO;
-                let mut n = Vec3::ZERO;
-                let mut t = Vec3::ZERO;
-                let mut w_sum = 0.0f32;
-                for k in 0..4 {
-                    let wk = w[k];
-                    if wk > 1e-6 {
-                        let m = eff_mats[j[k] as usize];
-                        p += m.transform_point3(mp) * wk;
-                        n += m.transform_vector3(mn) * wk;
-                        t += m.transform_vector3(mt_xyz) * wk;
-                        w_sum += wk;
+                // Fast-path single-bone vertices (~50% of typical humanoid submeshes): skip 3 loop iterations!
+                let (p, n, t) = if w[0] > 1e-6 && w[1] <= 1e-6 && w[2] <= 1e-6 && w[3] <= 1e-6 {
+                    let m = eff_mats[j[0] as usize];
+                    let wk = w[0];
+                    (
+                        m.transform_point3(mp) * wk,
+                        m.transform_vector3(mn) * wk,
+                        m.transform_vector3(mt_xyz) * wk,
+                    )
+                } else {
+                    let mut p = Vec3::ZERO;
+                    let mut n = Vec3::ZERO;
+                    let mut t = Vec3::ZERO;
+                    let mut w_sum = 0.0f32;
+                    for k in 0..4 {
+                        let wk = w[k];
+                        if wk > 1e-6 {
+                            let m = eff_mats[j[k] as usize];
+                            p += m.transform_point3(mp) * wk;
+                            n += m.transform_vector3(mn) * wk;
+                            t += m.transform_vector3(mt_xyz) * wk;
+                            w_sum += wk;
+                        }
                     }
-                }
-                // M5-02: Zero-weight vertices preserve rest position + root_y_offset instead of collapsing to origin!
-                if w_sum <= 1e-6 {
-                    *out_p = mp + Vec3::new(0.0, root_y_offset, 0.0);
-                    *out_n = mn.normalize_or_zero();
-                    *out_t = mt;
-                    return;
-                }
+                    // M5-02: Zero-weight vertices preserve rest position + root_y_offset instead of collapsing to origin!
+                    if w_sum <= 1e-6 {
+                        *out_p = mp + Vec3::new(0.0, root_y_offset, 0.0);
+                        *out_n = mn.normalize_or_zero();
+                        *out_t = mt;
+                        return;
+                    }
+                    (p, n, t)
+                };
                 *out_p = p;
                 let nl = n.length_squared();
                 let n_unit = if nl > 1e-8 { n / nl.sqrt() } else { Vec3::Y };
