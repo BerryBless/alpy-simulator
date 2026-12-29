@@ -336,19 +336,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
         n = -n;
     }
 
-    // Perturb normal via tangent-space normal map
+    // Perturb normal via tangent-space normal map (supports BOTH RGB XYZ and BC5 2-channel RG where B=0!)
     let t_raw = in.world_t.xyz;
     let t_ortho = normalize(t_raw - n * dot(t_raw, n));
     let b_vec = cross(n, t_ortho) * in.world_t.w;
-    let nmap_raw = textureSample(normal_tex, linear_samp, in.uv).xyz * 2.0 - 1.0;
-    if (length(nmap_raw) > 0.25) {
-        var nx = nmap_raw.x;
-        var ny = nmap_raw.y;
-        if (mat.mat_params.w > 0.5) {
-            ny = -ny;
-        }
-        let nz = max(nmap_raw.z, 0.05);
-        n = normalize(t_ortho * nx + b_vec * ny + n * nz);
+    let nmap_s = textureSample(normal_tex, linear_samp, in.uv);
+    let nx_raw = nmap_s.x * 2.0 - 1.0;
+    var ny_raw = nmap_s.y * 2.0 - 1.0;
+    if (mat.mat_params.w > 0.5) {
+        ny_raw = -ny_raw;
+    }
+    let is_bc5_rg = nmap_s.z < 0.12;
+    let nz_recon = sqrt(max(1.0 - nx_raw * nx_raw - ny_raw * ny_raw, 0.001));
+    let nz_raw = select(max(nmap_s.z * 2.0 - 1.0, 0.05), nz_recon, is_bc5_rg);
+    if (length(vec2<f32>(nx_raw, ny_raw)) > 0.004) {
+        let n_strength = select(1.0, 0.35, mat.mat_flags.x == 11u);
+        n = normalize(t_ortho * (nx_raw * n_strength) + b_vec * (ny_raw * n_strength) + n * nz_raw);
     }
 
     let v = normalize(scene.cam_pos.xyz - in.world_pos);

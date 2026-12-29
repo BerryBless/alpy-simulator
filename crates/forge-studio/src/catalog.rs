@@ -735,6 +735,30 @@ for mat in used_mats:
             normal_img.colorspace_settings.name = "Non-Color"
         except Exception:
             pass
+        # Reconstruct Z for BC5 / 2-channel RG normal maps (where B ~ 0) so glTF normalTexture is always valid XYZ
+        try:
+            import numpy as np
+            W, H = normal_img.size
+            if W > 0 and H > 0:
+                px = np.empty(W * H * 4, dtype=np.float32)
+                normal_img.pixels.foreach_get(px)
+                px = px.reshape(H, W, 4)
+                if float(px[..., 2].mean()) < 0.15:
+                    nx = np.clip(px[..., 0] * px[..., 3], 0.0, 1.0) * 2.0 - 1.0
+                    ny = np.clip(px[..., 1], 0.0, 1.0) * 2.0 - 1.0
+                    nz = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
+                    out_n = np.ones((H, W, 4), dtype=np.float32)
+                    out_n[..., 0] = nx * 0.5 + 0.5
+                    out_n[..., 1] = ny * 0.5 + 0.5
+                    out_n[..., 2] = nz * 0.5 + 0.5
+                    rec_name = normal_img.name + "_xyzN"
+                    rec_im = bpy.data.images.get(rec_name) or bpy.data.images.new(rec_name, W, H, alpha=False, float_buffer=False)
+                    rec_im.colorspace_settings.name = "Non-Color"
+                    rec_im.pixels.foreach_set(out_n.ravel())
+                    rec_im.pack()
+                    normal_img = rec_im
+        except Exception:
+            pass
         tex_n = nt.nodes.new("ShaderNodeTexImage")
         tex_n.image = normal_img
         nmap = nt.nodes.new("ShaderNodeNormalMap")
