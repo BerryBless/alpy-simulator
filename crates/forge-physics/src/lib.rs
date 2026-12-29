@@ -4,7 +4,6 @@ pub mod cosmetic_lod;
 pub mod hair_sim;
 pub mod ik_motion;
 pub mod nylon_snag;
-pub mod optics;
 pub mod pipeline;
 pub mod pose;
 pub mod retarget;
@@ -23,10 +22,6 @@ pub use cosmetic_lod::{
 pub use hair_sim::HairChainSolver;
 pub use ik_motion::{BiomechTelemetry, MotionAndIKSolver};
 pub use nylon_snag::{DAMAGE_MASK_SIZE, NylonSnagSolver, SkinDentState, compute_rest_leg_uv};
-pub use optics::{
-    OPTICS_PRESET_SPANS_MM, OpticsFrameParams, ScaleBarInfo, build_optics_frame,
-    compute_scale_bar, format_length_mm, lifted_exponent, specimen_profile,
-};
 pub use pipeline::{SimulationEngine, TemporalJitterMetrics};
 pub use pose::{DeformedSubMesh, PoseBuffer, compute_region_mass_scales};
 pub use retarget::{RetargetMetrics, is_false_ledger_action_clip};
@@ -543,7 +538,7 @@ mod tests {
     }
 
     #[test]
-    fn phase3_retarget_weapons_vtuber_and_lifted_optics_verification() {
+    fn phase3_retarget_weapons_and_vtuber_verification() {
         // 1. All 7 local False Ledger weapons load cleanly with PBR textures & 18 local clips exist!
         let weapons = forge_assets::BuiltinAssetPaths::list_builtin_weapons();
         assert!(weapons.len() >= 7, "expected >=7 weapons, got {}", weapons.len());
@@ -975,33 +970,6 @@ mod tests {
             "H-04: enabling VTuber expression must NOT disturb weapon-gripping arm (moved {:.2}mm)",
             rh_neutral.distance(rh_happy) * 1000.0
         );
-
-        // 4. All 5 optics specimens × all 7 stops (`2000mm -> 0.002mm`) produce finite lifted uniforms!
-        for sp in [
-            forge_core::SpecimenKind::Skin,
-            forge_core::SpecimenKind::Cloth,
-            forge_core::SpecimenKind::Carpet,
-            forge_core::SpecimenKind::Hair,
-            forge_core::SpecimenKind::Iris,
-        ] {
-            for &span_mm in &OPTICS_PRESET_SPANS_MM {
-                let st = forge_core::OpticsState {
-                    enabled: true,
-                    specimen: sp,
-                    span_mm,
-                    split_mode: 2,
-                    split_x: 0.5,
-                    ..Default::default()
-                };
-                let (p, bar) = build_optics_frame(&st, 1600, 960, 0.5);
-                assert!(p.origin_hi.iter().all(|v| v.is_finite()));
-                assert!(p.center_hi.iter().all(|v| v.is_finite()));
-                assert!(p.view_dir.iter().all(|v| v.is_finite()));
-                if span_mm <= 0.0021 {
-                    assert!(bar.lift_exponent >= 18);
-                }
-            }
-        }
     }
 
     #[test]

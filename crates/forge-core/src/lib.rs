@@ -12,9 +12,9 @@ pub use document::{
     BODY_CHANNEL_LABELS_KO, BODY_CHANNEL_NAMES, BODY_PRESET_NAMES, BODY_PRESET_VALUES, BodyState,
     CameraState, ClothPinSpec, ClothState, DocumentError, ExternalMcpConfig, ExternalMcpTransport,
     ForgeDocument, HairPreset, HairState, LightingPreset, MotionClipId, NavPreset, NylonSnagSpec,
-    OpticsState, SOFT_REGION_LABELS_KO, SOFT_REGION_NAMES, ShadingMode, SkinDentSpec,
-    SoftPhysicsPreset, SoftRegionParams, SoftTissueState, SpecimenKind, TextileKind, TimelineState,
-    TrustedMcpRegistry, ViewportSettings, ViewportTool, VtuberState, verify_no_duplicate_json_keys,
+    SOFT_REGION_LABELS_KO, SOFT_REGION_NAMES, ShadingMode, SkinDentSpec, SoftPhysicsPreset,
+    SoftRegionParams, SoftTissueState, TextileKind, TimelineState, TrustedMcpRegistry,
+    ViewportSettings, ViewportTool, VtuberState, verify_no_duplicate_json_keys,
 };
 pub use ranges::ForgeRanges;
 pub use telemetry::{

@@ -99,7 +99,6 @@ pub enum ForgeCommand {
     SetHairState { hair: HairState },
     SetClothState { cloth: ClothState },
     SetVtuberState { vtuber: VtuberState },
-    SetOpticsState { optics: OpticsState },
     TriggerShockwave { strength: f32 },
     ApplySkinDent {
         world_pos: [f32; 3],
@@ -170,7 +169,6 @@ impl ForgeCommand {
             ForgeCommand::SetHairState { .. } => "헤어 물리 설정".to_string(),
             ForgeCommand::SetClothState { .. } => "실크/가터/나일론 설정".to_string(),
             ForgeCommand::SetVtuberState { .. } => "VTuber 표정/시선 설정".to_string(),
-            ForgeCommand::SetOpticsState { .. } => "2m–2µm 현미경 설정".to_string(),
             ForgeCommand::TriggerShockwave { strength } => format!("전신 충격파 ({strength:.2}x)"),
             ForgeCommand::ApplySkinDent { depth_mm, .. } => format!("피부 압입 ({depth_mm:.1}mm)"),
             ForgeCommand::ClearSkinDent => "피부 압입 해제".to_string(),
@@ -462,33 +460,6 @@ impl ForgeCommand {
                 }
                 doc.vtuber = vtuber.clone();
                 fx.vtuber_changed = true;
-            }
-            ForgeCommand::SetOpticsState { optics } => {
-                if !optics.span_mm.is_finite()
-                    || !optics.split_x.is_finite()
-                    || optics.split_mode > 3
-                    || !ForgeRanges::is_finite_in_range(
-                        optics.yaw_rad,
-                        -std::f32::consts::PI,
-                        std::f32::consts::PI,
-                    )
-                    || !ForgeRanges::is_finite_in_range(optics.pitch_rad, -1.4, 1.4)
-                    || !optics
-                        .pan_mm
-                        .iter()
-                        .all(|&v| v.is_finite() && (-500.0..=500.0).contains(&v))
-                    || !ForgeRanges::is_finite_in_range(optics.lamp_deg, -180.0, 180.0)
-                    || !ForgeRanges::is_finite_in_range(optics.exposure, -2.0, 2.0)
-                    || !ForgeRanges::is_finite_in_range(optics.pressure, 0.0, 1.0)
-                {
-                    return Err("invalid optics state".into());
-                }
-                let mut o = optics.clone();
-                o.span_mm = o
-                    .span_mm
-                    .clamp(ForgeRanges::MIN_OPTICS_SPAN_MM, ForgeRanges::MAX_OPTICS_SPAN_MM);
-                o.split_x = o.split_x.clamp(0.0, 1.0);
-                doc.optics = o;
             }
             ForgeCommand::TriggerShockwave { strength } => {
                 if !strength.is_finite() {

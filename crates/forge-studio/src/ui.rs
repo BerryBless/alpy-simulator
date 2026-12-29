@@ -16,16 +16,13 @@ use forge_assets::BuiltinAssetPaths;
 use forge_core::{
     ActionSource, BODY_CHANNEL_LABELS_KO, BODY_PRESET_NAMES, CameraState, ForgeCommand,
     ForgeDocument, ForgeRanges, HairPreset, LightingPreset, MotionClipId, NavPreset,
-    SOFT_REGION_LABELS_KO, ShadingMode, SoftPhysicsPreset, SpecimenKind, TextileKind, ViewportTool,
+    SOFT_REGION_LABELS_KO, ShadingMode, SoftPhysicsPreset, TextileKind, ViewportTool,
 };
 use forge_mcp::{
     ExternalMcpCallArgs, ExternalMcpHost, JsonRpcResponse, LiveHttpBridge, RpcGate,
     dispatch_jsonrpc,
 };
-use forge_physics::{
-    OPTICS_PRESET_SPANS_MM, VTUBER_EXPRESSION_NAMES, VTUBER_VOWEL_NAMES, WAVEFORM_LEN,
-    compute_scale_bar, format_length_mm, specimen_profile,
-};
+use forge_physics::{VTUBER_EXPRESSION_NAMES, VTUBER_VOWEL_NAMES, WAVEFORM_LEN};
 use forge_render::ForgeRenderer;
 use glam::Vec2;
 use std::collections::HashSet;
@@ -42,7 +39,6 @@ pub enum DockTab {
     InspectorBody,
     InspectorMotion,
     InspectorVtuber,
-    InspectorOptics,
     InspectorExt,
     TimelineWaveform,
     AiActionLog,
@@ -59,7 +55,6 @@ impl DockTab {
             DockTab::InspectorBody => "체형",
             DockTab::InspectorMotion => "모션",
             DockTab::InspectorVtuber => "표정",
-            DockTab::InspectorOptics => "현미경",
             DockTab::InspectorExt => "렌더·AI",
             DockTab::TimelineWaveform => "타임라인",
             DockTab::AiActionLog => "AI 로그",
@@ -212,7 +207,6 @@ fn build_default_dock_state() -> DockState<DockTab> {
             DockTab::InspectorBody,
             DockTab::InspectorMotion,
             DockTab::InspectorVtuber,
-            DockTab::InspectorOptics,
             DockTab::InspectorExt,
         ],
     );
@@ -556,17 +550,6 @@ fn apply_global_shortcuts(
             pending_cmd.push(ForgeCommand::SetPaused {
                 paused: !core.doc.timeline.paused,
             });
-        } else if core.doc.optics.enabled {
-            // M-10: In Optical Bench mode, NEVER route `F` or `1`–`6` to hidden character camera/tools!
-            // Pressing `F` cleanly resets the optical bench view instead.
-            if phys_pressed(Key::F) {
-                let mut op = core.doc.optics.clone();
-                op.pan_mm = [0.0, 0.0, 0.0];
-                op.yaw_rad = 0.0;
-                op.pitch_rad = 0.0;
-                op.span_mm = 24.0;
-                pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-            }
         } else if phys_pressed(Key::F) {
             let (bmin, bmax) = core.sim.compute_world_bounds();
             let mut focused = core.camera.clone();
@@ -899,13 +882,13 @@ fn draw_shortcuts_window(
                         key_row(ui, "Alt + 좌클릭 드래그", "캐릭터 중심 궤도 회전", false);
                         key_row(ui, "중클릭(휠) 드래그", "화면 패닝 이동", false);
                         key_row(ui, "마우스 휠", "확대 / 축소", false);
-                        key_row(ui, "F", "캐릭터 전신 포커스 (현미경 모드: 원점 리셋)", false);
+                        key_row(ui, "F", "캐릭터 전신 포커스", false);
                     }
                     NavPreset::Blender => {
                         key_row(ui, "중클릭(휠) 드래그", "캐릭터 중심 궤도 회전", false);
                         key_row(ui, "Shift + 중클릭 드래그", "화면 패닝 이동", false);
                         key_row(ui, "마우스 휠", "확대 / 축소", false);
-                        key_row(ui, "F", "캐릭터 전신 포커스 (현미경 모드: 원점 리셋)", false);
+                        key_row(ui, "F", "캐릭터 전신 포커스", false);
                     }
                 });
 
@@ -1004,7 +987,6 @@ impl<'a> TabViewer for ForgeTabViewer<'a> {
             DockTab::InspectorBody => self.ui_inspector_body(ui),
             DockTab::InspectorMotion => self.ui_inspector_motion(ui),
             DockTab::InspectorVtuber => self.ui_inspector_vtuber(ui),
-            DockTab::InspectorOptics => self.ui_inspector_optics(ui),
             DockTab::InspectorExt => self.ui_inspector_ext(ui),
             DockTab::TimelineWaveform => self.ui_timeline_waveform(ui),
             DockTab::AiActionLog => self.ui_ai_log(ui),
@@ -1046,65 +1028,7 @@ impl<'a> ForgeTabViewer<'a> {
             Color32::WHITE,
         );
 
-        // M-10: Completely isolate Optical Bench viewport input from character camera & character editing tools!
         let inp = ui.input(|i| i.clone());
-        if self.core.doc.optics.enabled {
-            *self.viewport_drag_owner = None;
-            *self.camera_drag_start = None;
-            if resp.hovered() {
-                let scroll = inp.smooth_scroll_delta.y;
-                if scroll.abs() > 0.01 {
-                    let mut op = self.core.doc.optics.clone();
-                    let factor = 0.85_f64.powf(scroll as f64 * 0.08);
-                    op.span_mm = (op.span_mm * factor).clamp(
-                        ForgeRanges::MIN_OPTICS_SPAN_MM,
-                        ForgeRanges::MAX_OPTICS_SPAN_MM,
-                    );
-                    self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-                }
-                if inp.pointer.primary_down() {
-                    let delta = Vec2::new(inp.pointer.delta().x, inp.pointer.delta().y);
-                    if delta.length_squared() > 0.0 {
-                        let mut op = self.core.doc.optics.clone();
-                        let mm_per_px = op.span_mm / rect.height().max(1.0) as f64;
-                        op.pan_mm[0] = (op.pan_mm[0] - delta.x as f64 * mm_per_px).clamp(-500.0, 500.0);
-                        op.pan_mm[1] = (op.pan_mm[1] + delta.y as f64 * mm_per_px).clamp(-500.0, 500.0);
-                        self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-                    }
-                } else if inp.pointer.secondary_down() {
-                    let delta = Vec2::new(inp.pointer.delta().x, inp.pointer.delta().y);
-                    if delta.length_squared() > 0.0 {
-                        let mut op = self.core.doc.optics.clone();
-                        op.yaw_rad = (op.yaw_rad + delta.x * 0.006).clamp(-std::f32::consts::PI, std::f32::consts::PI);
-                        op.pitch_rad = (op.pitch_rad + delta.y * 0.006).clamp(-1.4, 1.4);
-                        self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-                    }
-                }
-            }
-            let bar = compute_scale_bar(
-                self.core.doc.optics.span_mm,
-                rect.width().round().max(1.0) as u32,
-                rect.height().round().max(1.0) as u32,
-            );
-            let prof = specimen_profile(self.core.doc.optics.specimen);
-            let hud_pos = egui::pos2(rect.left() + 36.0, rect.bottom() - 62.0);
-            let scale_str = if bar.label.is_empty() {
-                "숨김".to_string()
-            } else {
-                bar.label
-            };
-            ui.painter().text(
-                hud_pos,
-                egui::Align2::LEFT_BOTTOM,
-                format!(
-                    "{}  |  스케일 {}  |  시야 {}  |  Lift 2^{}",
-                    prof.label_ko, scale_str, bar.span_label, bar.lift_exponent
-                ),
-                egui::FontId::proportional(13.0),
-                Color32::from_rgb(245, 248, 255),
-            );
-            return;
-        }
 
         // Scoped Unity-Easy / Blender Camera & Authoring Controls:
         // - L02: Lock drag ownership ONLY when None (second button never hijacks!)
@@ -2522,86 +2446,6 @@ impl<'a> ForgeTabViewer<'a> {
         });
     }
 
-    fn ui_inspector_optics(&mut self, ui: &mut egui::Ui) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.heading("2 m – 2 µm Lifted-Origin 광학 현미경");
-            let mut op = self.core.doc.optics.clone();
-            let mut changed = false;
-
-            changed |= ui.checkbox(&mut op.enabled, "현미경 광학 뷰포트 활성화").changed();
-
-            ui.separator();
-            ui.label("표본 선택 (5종):");
-            ui.horizontal_wrapped(|ui| {
-                for sp in SpecimenKind::ALL {
-                    let prof = specimen_profile(sp);
-                    if ui.selectable_label(op.specimen == sp, prof.label_ko).clicked() {
-                        op.specimen = sp;
-                        changed = true;
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.label("7단계 줌 프리셋 (2 m -> 2 µm):");
-            ui.horizontal_wrapped(|ui| {
-                for &s in &OPTICS_PRESET_SPANS_MM {
-                    let lbl = format_length_mm(s);
-                    let active = (op.span_mm - s).abs() < s * 0.02;
-                    if ui.selectable_label(active, lbl).clicked() {
-                        op.span_mm = s;
-                        changed = true;
-                    }
-                }
-            });
-            let mut log_span = op.span_mm.log10();
-            if ui
-                .add(
-                    egui::Slider::new(&mut log_span, (0.002f64).log10()..=(2000.0f64).log10())
-                        .text("로그 시야 (mm)"),
-                )
-                .changed()
-            {
-                op.span_mm = 10.0_f64.powf(log_span).clamp(
-                    ForgeRanges::MIN_OPTICS_SPAN_MM,
-                    ForgeRanges::MAX_OPTICS_SPAN_MM,
-                );
-                changed = true;
-            }
-
-            ui.separator();
-            ui.label("A/B 분할 비교 모드:");
-            ui.horizontal_wrapped(|ui| {
-                for (id, lbl) in [
-                    (0u32, "단일 뷰"),
-                    (1, "전체 vs 매크로"),
-                    (2, "단정밀도 f32 vs Lifted hi/lo"),
-                    (3, "AA vs 무필터"),
-                ] {
-                    if ui.selectable_label(op.split_mode == id, lbl).clicked() {
-                        op.split_mode = id;
-                        changed = true;
-                    }
-                }
-            });
-            if op.split_mode != 0 {
-                changed |= ui
-                    .add(egui::Slider::new(&mut op.split_x, 0.05..=0.95).text("분할선 위치"))
-                    .changed();
-            }
-            changed |= ui
-                .add(egui::Slider::new(&mut op.lamp_deg, -180.0..=180.0).text("조명 회전(°)"))
-                .changed();
-            changed |= ui
-                .add(egui::Slider::new(&mut op.exposure, -1.5..=1.5).text("광학 노출(EV)"))
-                .changed();
-
-            if changed {
-                self.pending_cmd.push(ForgeCommand::SetOpticsState { optics: op });
-            }
-        });
-    }
-
     fn ui_inspector_ext(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.heading("Blender 5.3 Cycles 오프라인 패스트레이싱 브리지");
@@ -3028,7 +2872,7 @@ pub struct GuiE2eResult {
 
 /// Drives the REAL 5-dock `ForgeStudioApp` UI (`egui` + `egui_dock` + `egui_plot` + `ForgeRenderer` +
 /// `egui_wgpu::Renderer`) offscreen on actual GPU hardware, exercising real mouse drag orbit,
-/// IME-independent physical keyboard shortcuts, Undo/Redo, Optics 2 µm input guard, and compositing
+/// IME-independent physical keyboard shortcuts, Undo/Redo, `[F]` bounds focus, and compositing
 /// the full `width x height` Korean 5-dock IDE screenshot (`proof_18_gui_ide_e2e.png`).
 pub fn run_interactive_gui_e2e(
     device: &wgpu::Device,
@@ -3372,14 +3216,17 @@ pub fn run_interactive_gui_e2e(
     }
     actions_verified += 1;
 
-    // Action 7: Optics 2 µm input guard (`[F]` resets optical pan without moving character camera)
-    let saved_cam = core.camera.state.clone();
-    let mut op_st = core.doc.optics.clone();
-    op_st.enabled = true;
-    op_st.span_mm = 0.002;
-    op_st.pan_mm = [12.5, -6.0, 0.0];
+    // Action 7: Character bounds focus (`[F]` reframes a displaced camera back onto the character)
     core.execute(
-        ForgeCommand::SetOpticsState { optics: op_st },
+        ForgeCommand::SetCamera {
+            camera: CameraState {
+                yaw_deg: 45.0,
+                pitch_deg: 20.0,
+                radius: 8.5,
+                target: [3.0, 2.5, -2.0],
+                fov_y_deg: 36.0,
+            },
+        },
         ActionSource::Human,
     )?;
     let _ = run_gui_frame(
@@ -3394,19 +3241,19 @@ pub fn run_interactive_gui_e2e(
         core,
         renderer,
     );
-    if core.doc.optics.pan_mm[0].abs() > 1e-4 || core.camera.state != saved_cam {
-        return Err("GUI E2E Optics [F] guard failed".into());
+    if (core.camera.state.radius - 8.5).abs() < 0.5 || core.camera.state.target[0].abs() > 1.5 {
+        return Err(format!(
+            "GUI E2E [F] character focus failed: radius={:.2}, target={:?}",
+            core.camera.state.radius, core.camera.state.target
+        ));
     }
     actions_verified += 1;
 
     // Action 8: Restore PBR showcase pose, settle 2 frames, and GPU-composite the FULL 1600x960 5-dock IDE!
-    let mut op_off = core.doc.optics.clone();
-    op_off.enabled = false;
     core.execute(
         ForgeCommand::Batch {
             label: "GUI E2E Showcase Capture".into(),
             commands: vec![
-                ForgeCommand::SetOpticsState { optics: op_off },
                 ForgeCommand::SetActiveTool {
                     tool: ViewportTool::Select,
                 },

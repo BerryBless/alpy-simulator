@@ -44,9 +44,6 @@ impl ForgeRanges {
 
     pub const MAX_SHOCKWAVE_STRENGTH: f32 = 3.0;
 
-    pub const MIN_OPTICS_SPAN_MM: f64 = 0.002;
-    pub const MAX_OPTICS_SPAN_MM: f64 = 2000.0;
-
     /// Normalizes a finite yaw angle in degrees to `[-180.0, 180.0]`.
     pub fn normalize_yaw_deg(yaw: f32) -> f32 {
         if !yaw.is_finite() {

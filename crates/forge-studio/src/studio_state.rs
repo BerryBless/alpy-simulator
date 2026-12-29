@@ -9,9 +9,9 @@ use forge_assets::{
 };
 use forge_core::{
     ActionSource, BODY_CHANNEL_NAMES, CameraState, ClothState, CommandStack, ForgeCommand,
-    ForgeDocument, HairPreset, HairState, LightingPreset, MotionClipId, OpticsState, Phase2Metrics,
+    ForgeDocument, HairPreset, HairState, LightingPreset, MotionClipId, Phase2Metrics,
     Phase3Metrics, Phase4Metrics, Phase5Metrics, ProofReport, ShadingMode, SoftPhysicsPreset,
-    SpecimenKind, TextileKind, TransientImpulse, TrustedMcpRegistry, VtuberState,
+    TextileKind, TransientImpulse, TrustedMcpRegistry, VtuberState,
 };
 use forge_mcp::{
     CaptureViewportArgs, ExecuteCommandArgs, ExternalMcpCallArgs, ExternalMcpHost, LiveHttpBridge,
@@ -850,13 +850,13 @@ impl<'a> McpBackend for StudioMcpAdapter<'a> {
             &self.core.doc,
             &self.core.sim,
         );
-        let legend_mode = if self.core.doc.optics.enabled {
-            ShadingMode::StandardPbr
-        } else {
-            self.core.doc.viewport.shading_mode
-        };
         self.renderer
-            .save_resolve_to_png_with_legend(self.device, self.queue, &safe_path, legend_mode)
+            .save_resolve_to_png_with_legend(
+                self.device,
+                self.queue,
+                &safe_path,
+                self.core.doc.viewport.shading_mode,
+            )
             .map_err(|e| e.to_string())?;
         Ok(json!({ "saved": safe_path.to_string_lossy(), "width": w, "height": h }))
     }
@@ -974,13 +974,13 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         rendered_frames += 1;
 
         let full = output_dir.join(fname);
-        let legend_mode = if core.doc.optics.enabled {
-            ShadingMode::StandardPbr
-        } else {
-            core.doc.viewport.shading_mode
-        };
         renderer
-            .save_resolve_to_png_with_legend(&device, &queue, &full, legend_mode)
+            .save_resolve_to_png_with_legend(
+                &device,
+                &queue,
+                &full,
+                core.doc.viewport.shading_mode,
+            )
             .map_err(|e| e.to_string())?;
         captured_files.push(fname.to_string());
         Ok(())
@@ -1584,150 +1584,11 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
     phase3.retarget_hand_grip_err_mm = core.sim.retarget_metrics.hand_grip_err_mm;
     capture_shot(&mut core, &mut renderer, "proof_14_retarget_false_ledger_weapon.png")?;
 
-    // Shot 15 (Phase 3): 2 m – 2 µm Lifted-Origin Optical Bench (`Skin` at `span_mm = 0.002` = 2 µm)!
-    let skin_2um = OpticsState {
-        enabled: true,
-        specimen: SpecimenKind::Skin,
-        span_mm: 0.002,
-        split_mode: 0,
-        split_x: 0.5,
-        ..OpticsState::default()
-    };
-    core.execute(
-        ForgeCommand::SetOpticsState { optics: skin_2um.clone() },
-        ActionSource::System,
-    )?;
-    phase3.optics_min_span_mm = skin_2um.span_mm;
-    phase3.optics_max_lift_exp = forge_physics::lifted_exponent(skin_2um.span_mm);
-    capture_shot(&mut core, &mut renderer, "proof_15_optics_skin_2um.png")?;
-
-    // M-11 + M-12: Verify ALL 5 specimens produce finite lifted-origin uniforms AND non-uniform GPU images!
-    let mut specimens_ok = 0usize;
-    for sp in SpecimenKind::ALL {
-        let st = OpticsState {
-            enabled: true,
-            specimen: sp,
-            span_mm: 0.04,
-            ..OpticsState::default()
-        };
-        let (p, _) = forge_physics::build_optics_frame(&st, width, height, 0.0);
-        let all_finite = [
-            p.resolution_time,
-            p.view_right,
-            p.view_up,
-            p.view_dir,
-            p.origin_hi,
-            p.origin_lo,
-            p.center_hi,
-            p.center_lo,
-            p.lod_exposure,
-            p.scale_bar,
-        ]
-        .iter()
-        .all(|arr| arr.iter().all(|v| v.is_finite()));
-        if !all_finite {
-            phase3.phase3_nan_count = phase3.phase3_nan_count.saturating_add(1);
-            continue;
-        }
-        core.doc.optics = st;
-        let rgba = renderer
-            .render_to_rgba(&device, &queue, &core.camera, &core.doc, &core.sim)
-            .map_err(|e| e.to_string())?;
-        // M-11: Sample ONLY the central specimen region (`x in [W/4..3W/4]`, `y in [H/4..3H/4]`),
-        // strictly EXCLUDING the bottom-left scale-bar overlay so a flat/solid specimen ALWAYS fails!
-        let mut lmin = 255u8;
-        let mut lmax = 0u8;
-        for y in (height / 4..(height * 3) / 4).step_by(4) {
-            for x in (width / 4..(width * 3) / 4).step_by(4) {
-                let idx = ((y * width + x) * 4) as usize;
-                let l = ((rgba[idx] as u32 * 77 + rgba[idx + 1] as u32 * 150 + rgba[idx + 2] as u32 * 29) >> 8) as u8;
-                lmin = lmin.min(l);
-                lmax = lmax.max(l);
-            }
-        }
-        if lmax.saturating_sub(lmin) >= 12 {
-            specimens_ok += 1;
-        }
-    }
-    phase3.optics_specimens_verified = specimens_ok;
-
-    // H-05 + M-09: Render IDENTICAL Iris 6 µm (`span_mm = 0.006`) scene TWICE at identical (x, y) pixels:
-    // (A) Pure Lifted Double-Single (`split_mode = 0`) vs (B) Pure Genuine Hardware IEEE-754 f32 (`split_mode = 2, split_x = 1.0`)!
-    // Comparing Lifted vs Lifted yields 0.000000; comparing identical pixels proves real IEEE-754 f32 collapse!
-    let iris_lifted = OpticsState {
-        enabled: true,
-        specimen: SpecimenKind::Iris,
-        span_mm: 0.006,
-        split_mode: 0,
-        split_x: 0.5,
-        ..OpticsState::default()
-    };
-    let iris_naive = OpticsState {
-        enabled: true,
-        specimen: SpecimenKind::Iris,
-        span_mm: 0.006,
-        split_mode: 2,
-        split_x: 1.0, // entire frame uses genuine IEEE-754 f32 world-space arithmetic!
-        ..OpticsState::default()
-    };
-    core.doc.optics = iris_lifted;
-    let rgba_lifted = renderer
-        .render_to_rgba(&device, &queue, &core.camera, &core.doc, &core.sim)
-        .map_err(|e| e.to_string())?;
-    core.doc.optics = iris_naive;
-    let rgba_naive = renderer
-        .render_to_rgba(&device, &queue, &core.camera, &core.doc, &core.sim)
-        .map_err(|e| e.to_string())?;
-    {
-        let mut diff_sum = 0.0f64;
-        let mut count = 0u64;
-        let cy0 = height / 4;
-        let cy1 = (height * 3) / 4;
-        let cx0 = width / 4;
-        let cx1 = (width * 3) / 4;
-        for y in cy0..cy1 {
-            for x in cx0..cx1 {
-                let idx = ((y * width + x) * 4) as usize;
-                let lum_a = (0.299 * rgba_lifted[idx] as f64
-                    + 0.587 * rgba_lifted[idx + 1] as f64
-                    + 0.114 * rgba_lifted[idx + 2] as f64)
-                    / 255.0;
-                let lum_b = (0.299 * rgba_naive[idx] as f64
-                    + 0.587 * rgba_naive[idx + 1] as f64
-                    + 0.114 * rgba_naive[idx + 2] as f64)
-                    / 255.0;
-                diff_sum += (lum_a - lum_b).abs();
-                count += 1;
-            }
-        }
-        if count > 0 {
-            phase3.optics_ab_split_diff_luma = (diff_sum / count as f64) as f32;
-        }
-    }
-
-    // Shot 16 (Phase 3): Iris Collagen Stroma (`span_mm = 0.006` = 6 µm) Side-by-Side A/B Split:
-    // Left = Genuine Hardware IEEE-754 f32 World-Space Arithmetic vs Right = Double-Single Lifted!
-    core.execute(
-        ForgeCommand::SetOpticsState {
-            optics: OpticsState {
-                enabled: true,
-                specimen: SpecimenKind::Iris,
-                span_mm: 0.006,
-                split_mode: 2,
-                split_x: 0.5,
-                ..OpticsState::default()
-            },
-        },
-        ActionSource::System,
-    )?;
-    capture_shot(&mut core, &mut renderer, "proof_16_optics_iris_ab_split.png")?;
-
     // Restore clean Alet default state before biomech & Undo/Redo/Session round-trip verification!
     core.execute(
         ForgeCommand::Batch {
             label: "Restore Clean Default State".into(),
             commands: vec![
-                ForgeCommand::SetOpticsState { optics: OpticsState::default() },
                 ForgeCommand::SetWeaponProp { weapon: None },
                 ForgeCommand::LoadExternalMotion { path: None },
                 ForgeCommand::SetVtuberState { vtuber: VtuberState::default() },
@@ -1852,28 +1713,6 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
             && depth_clean_end
     })();
     let phase3_undo_ok = (|| -> bool {
-        let ok_opt = core
-            .execute(
-                ForgeCommand::SetOpticsState {
-                    optics: OpticsState {
-                        enabled: true,
-                        specimen: SpecimenKind::Cloth,
-                        span_mm: 0.34,
-                        split_mode: 2,
-                        split_x: 0.5,
-                        ..OpticsState::default()
-                    },
-                },
-                ActionSource::System,
-            )
-            .is_ok();
-        let opt_on = core.doc.optics.enabled && core.doc.optics.specimen == SpecimenKind::Cloth;
-        let ok_u1 = core.undo().unwrap_or(false);
-        let opt_off = !core.doc.optics.enabled;
-        let ok_r1 = core.redo().unwrap_or(false);
-        let opt_re = core.doc.optics.enabled && core.doc.optics.specimen == SpecimenKind::Cloth;
-        let ok_u2 = core.undo().unwrap_or(false);
-
         let ok_wep = core
             .execute(
                 ForgeCommand::SetWeaponProp {
@@ -1936,14 +1775,7 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         let ok_mu2 = core.undo().unwrap_or(false);
         let mo_end_clean = core.sim.external_motion.is_none();
 
-        ok_opt
-            && opt_on
-            && ok_u1
-            && opt_off
-            && ok_r1
-            && opt_re
-            && ok_u2
-            && ok_wep
+        ok_wep
             && wep_loaded
             && ok_wu
             && wep_cleared
@@ -2042,17 +1874,6 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
     if let Ok(loaded_verts) = verify_external_mcp_host_roundtrip() {
         phase4.ext_mcp_roundtrip_ok = true;
         phase4.ext_mcp_loaded_vertices = loaded_verts;
-    }
-
-    // Compose 4x4 showcase contact sheet (`3200x1920`) from proof_01..proof_16
-    if let Ok((_sheet_path, sw, sh)) = build_contact_sheet_4x4(
-        output_dir,
-        &captured_files,
-        "physics_forge_studio_contact_sheet.png",
-    ) {
-        phase4.contact_sheet_ok = true;
-        phase4.contact_sheet_width = sw;
-        phase4.contact_sheet_height = sh;
     }
 
     // Phase 5 Verification:
@@ -2237,9 +2058,20 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         }
     }
 
+    // Compose 4x4 showcase contact sheet (`3200x1920`) from all 16 proof shots (`01`..`14`, `17`, `18`)
+    if let Ok((_sheet_path, sw, sh)) = build_contact_sheet_4x4(
+        output_dir,
+        &captured_files,
+        "physics_forge_studio_contact_sheet.png",
+    ) {
+        phase4.contact_sheet_ok = true;
+        phase4.contact_sheet_width = sw;
+        phase4.contact_sheet_height = sh;
+    }
+
     let detected_body_channels = core.detected_body_channel_count();
-    // M-13 + Phase 2 + Phase 3 + Phase 4 + Phase 5 gates: verify ALL 18 proof shots & all solver telemetry!
-    let overall_pass = captured_files.len() == 18
+    // M-13 + Phase 2 + Phase 3 + Phase 4 + Phase 5 gates: verify ALL 16 proof shots & all solver telemetry!
+    let overall_pass = captured_files.len() == 16
         && core.sim.soft_tissue.telemetry.nan_count == 0
         && detected_body_channels == 14
         && squat_contact.measured
@@ -2282,10 +2114,6 @@ pub fn run_headless_proof_suite(output_dir: &Path) -> Result<ProofReport, String
         && phase3.vtuber_expression_count == 9
         && phase3.vtuber_active_morphs > 0
         && phase3.vtuber_face_vertex_disp_mm > 2.0
-        && phase3.optics_min_span_mm <= 0.0021
-        && phase3.optics_max_lift_exp >= 18
-        && phase3.optics_specimens_verified == 5
-        && phase3.optics_ab_split_diff_luma > 0.005
         && phase4.blender_available
         && phase4.blender_version.starts_with("Blender 5.")
         && phase4.cycles_render_ok

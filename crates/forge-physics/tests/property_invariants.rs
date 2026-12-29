@@ -5,13 +5,11 @@
 //! running 2,500+ randomized trials with explicit seed & witness reporting on any failure.
 
 use forge_assets::{BoneNode, ForgeActor, Skeleton, SubMesh, SurfaceRole};
-use forge_core::{
-    CameraState, ClothState, ForgeCommand, ForgeDocument, OpticsState, SpecimenKind,
-};
+use forge_core::{CameraState, ClothState, ForgeCommand, ForgeDocument};
 use forge_physics::{
     ActorNetPose, BodySkinMeshCollider, CosmeticCrowdWorld, CosmeticLodConfig, DAMAGE_MASK_SIZE,
     DeformedSubMesh, GpuSkinDeformParams, HairChainSolver, NylonSnagSolver, PoseBuffer,
-    build_optics_frame, compute_rest_leg_uv, triangles_intersect_3d,
+    compute_rest_leg_uv, triangles_intersect_3d,
 };
 use glam::{Mat4, Quat, Vec2, Vec3, Vec4};
 use std::collections::HashMap;
@@ -342,51 +340,6 @@ fn prop_03_nylon_snag_strict_leg_domain_isolation_and_radial_skirt_guard() {
             [-1.0, -1.0],
             "trial={trial}: flared skirt r={r_skirt:.3}m leaked into stocking tear domain!"
         );
-    }
-}
-
-#[test]
-fn prop_04_optics_double_single_lifted_origin_precision_and_scale_bar() {
-    let mut rng = Rng::new(0xA1E7_0004);
-    let kinds = [
-        SpecimenKind::Skin,
-        SpecimenKind::Cloth,
-        SpecimenKind::Carpet,
-        SpecimenKind::Hair,
-        SpecimenKind::Iris,
-    ];
-    for trial in 0..500usize {
-        let log_span = rng.f64_range(0.002f64.log10(), 2000.0f64.log10());
-        let span_mm = 10.0f64.powf(log_span);
-        let opt = OpticsState {
-            enabled: true,
-            specimen: kinds[trial % kinds.len()],
-            span_mm,
-            pan_mm: [rng.f64_range(-500.0, 500.0), rng.f64_range(-500.0, 500.0), 0.0],
-            pitch_rad: rng.f32_range(-1.2, 1.2),
-            yaw_rad: rng.f32_range(-3.14, 3.14),
-            split_mode: (trial % 3) as u32,
-            split_x: rng.f32_range(0.1, 0.9),
-            ..OpticsState::default()
-        };
-        let w = 640 + ((rng.next_u64() as u32) % 1920);
-        let h = 480 + ((rng.next_u64() as u32) % 1080);
-        let (frame, bar) = build_optics_frame(&opt, w, h, rng.f32_range(0.0, 100.0));
-        assert!(frame.view_right.iter().all(|v| v.is_finite()));
-        assert!(frame.center_hi.iter().all(|v| v.is_finite()));
-        assert!(frame.center_lo.iter().all(|v| v.is_finite()));
-        assert!(frame.scale_bar.iter().all(|v| v.is_finite()));
-        assert!(bar.bar_px > 0.0 && bar.bar_px <= w as f32, "trial={trial}: invalid bar_px={}", bar.bar_px);
-        assert!(bar.bar_mm > 0.0 && bar.bar_mm.is_finite());
-        // Verify double-single split residual precision: lo is strictly sub-ULP of hi
-        for k in 0..3 {
-            let hi = frame.center_hi[k] as f64;
-            let lo = frame.center_lo[k] as f64;
-            assert!(
-                (hi + lo).is_finite() && lo.abs() <= (hi.abs().max(1.0) * 1e-6),
-                "trial={trial} k={k}: malformed double-single pair hi={hi} lo={lo}"
-            );
-        }
     }
 }
 

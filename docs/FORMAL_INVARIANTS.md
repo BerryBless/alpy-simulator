@@ -1,8 +1,8 @@
 # 암묵적 불변 조건 형식 감사 · 증명 및 실증 반례 보고서
 
-**문서 버전**: v1.0  
-**감사 대상**: 얼피 시뮬레이터 (`Alpy Simulator` — Physics Forge Studio Rust Native Edition, 6개 크레이트 41,957 LOC 기준)  
-**실행 검증 테스트**: `crates/forge-physics/tests/property_invariants.rs` (8개 속성 테스트, 2,000+ 무작위 시행)
+**문서 버전**: v1.1  
+**감사 대상**: 얼피 시뮬레이터 (`Alpy Simulator` — Physics Forge Studio Rust Native Edition, 6개 크레이트)  
+**실행 검증 테스트**: `crates/forge-physics/tests/property_invariants.rs` (7개 속성 테스트, 1,500+ 무작위 시행)
 
 ---
 
@@ -45,9 +45,8 @@
 - **명제**: 한쪽 다리에 적용된 멕시칸햇 피부 압입(`target_leg_id = 1.0` 또는 `2.0`)은 반대쪽 다리 정점에 정확히 `0.0 m` 변위를 적용한다.
 - **증명**: 모든 정점은 바인드 포즈 본 가중치(`l_leg_bones` / `r_leg_bones`)로 불변 `leg_id ∈ {0.0, 1.0, 2.0}`을 부여받는다. `character.wgsl` 정점·프래그먼트 셰이더 모두 `abs(v.leg_id - scene.skin_dent_plane.w) < 0.25`를 만족하는 정점에만 변위를 가산하므로 `|1.0 - 2.0| = 1.0 >= 0.25`인 반대쪽 다리는 자세(다리 꼬기 포함)와 무관하게 항등 0이다.
 
-### INV-05 — 2 m부터 2 µm까지 Double-Single 정밀도 보존
-- **명제**: `span_mm ∈ [0.002, 2000.0]`, `pan ∈ [-500, 500] mm`에서 `f64 -> (f32 hi, f32 lo)` 분할 오차는 `1e-11 mm` (`0.01 pm`) 미만이다.
-- **증명**: IEEE-754 단정밀도 가수 24비트로 `hi = v as f32`를 취하면 잔차 `|v - hi| <= 2^-24 |v|`, 이어 `lo = (v - hi as f64) as f32`를 취하면 `|v - (hi + lo)| <= 2^-48 |v| <= 2^-48 × 500 mm ≈ 1.77e-12 mm < 1e-11 mm`. GPU에서는 `guard.x = 0.0` 비트캐스트 XOR 장벽으로 FMA 결합 최적화를 차단한다. `prop_04` 500회 검증 완료.
+### INV-05 — (제거됨) 2 m부터 2 µm까지 광학 현미경 벤치
+- **상태**: 사용자 요청에 따라 덜 쓰이는 `optics.rs` / `optics.wgsl` 광학 현미경 서브시스템을 코드베이스에서 완전히 제거하여 유지·컴파일 대상을 경량화함.
 
 ### INV-06 — 사면체 Neo-Hookean 양정치 부피 보존 (`TetFem240HzSolver`)
 - **명제**: 240 Hz 고정 서브스텝 및 `10G` 압착에서 모든 사면체의 변형 구배 행렬식 `det(F) > 0` (반전 0건).

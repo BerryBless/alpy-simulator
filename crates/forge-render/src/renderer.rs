@@ -93,22 +93,6 @@ struct LineUniforms {
     view_proj: [[f32; 4]; 4],
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct OpticsUniformsGpu {
-    resolution_time: [f32; 4],
-    view_right: [f32; 4],
-    view_up: [f32; 4],
-    view_dir: [f32; 4],
-    origin_hi: [f32; 4],
-    origin_lo: [f32; 4],
-    center_hi: [f32; 4],
-    center_lo: [f32; 4],
-    lod_exposure: [f32; 4],
-    scale_bar: [f32; 4],
-    guard: [f32; 4],
-}
-
 struct GpuMaterial {
     bind_group: wgpu::BindGroup,
     double_sided: bool,
@@ -218,10 +202,6 @@ pub struct ForgeRenderer {
     line_vb: wgpu::Buffer,
     line_vb_cap: usize,
 
-    optics_buf: wgpu::Buffer,
-    optics_bg: wgpu::BindGroup,
-    pipe_optics: wgpu::RenderPipeline,
-
     fallback_white_tex: wgpu::Texture,
     fallback_normal_tex: wgpu::Texture,
     fallback_mask_tex: wgpu::Texture,
@@ -248,10 +228,6 @@ impl ForgeRenderer {
         let line_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("forge_lines_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/lines.wgsl").into()),
-        });
-        let optics_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("forge_optics_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/optics.wgsl").into()),
         });
 
         let bgl_uniform = |binding: u32, visibility: wgpu::ShaderStages| wgpu::BindGroupLayoutEntry {
@@ -617,70 +593,6 @@ impl ForgeRenderer {
             mapped_at_creation: false,
         });
 
-        let optics_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("optics_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
-                },
-                count: None,
-            }],
-        });
-        let optics_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("optics_uniform"),
-            contents: bytemuck::bytes_of(&OpticsUniformsGpu::zeroed()),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let optics_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("optics_bg"),
-            layout: &optics_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: optics_buf.as_entire_binding(),
-            }],
-        });
-        let optics_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("optics_pl"),
-            bind_group_layouts: &[Some(&optics_bgl)],
-            immediate_size: 0,
-        });
-        let pipe_optics = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("pipe_optics"),
-            layout: Some(&optics_pl),
-            vertex: wgpu::VertexState {
-                module: &optics_shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &optics_shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: Default::default(),
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState {
-                count: 4,
-                mask: !0,
-                alpha_to_coverage_enabled: false,
-            },
-            multiview_mask: None,
-            cache: None,
-        });
-
         Self {
             scene_buf,
             outline_scene_buf,
@@ -701,9 +613,6 @@ impl ForgeRenderer {
             pipe_lines_overlay,
             line_vb,
             line_vb_cap,
-            optics_buf,
-            optics_bg,
-            pipe_optics,
             fallback_white_tex,
             fallback_normal_tex,
             fallback_mask_tex,
@@ -1245,59 +1154,6 @@ impl ForgeRenderer {
         doc: &ForgeDocument,
         sim: &SimulationEngine,
     ) {
-        // Phase 3: Fullscreen 2 m – 2 µm Lifted-Origin Optical Bench Pass!
-        if doc.optics.enabled {
-            let (op, _bar) = forge_physics::build_optics_frame(
-                &doc.optics,
-                self.targets.width,
-                self.targets.height,
-                sim.sim_clock_s,
-            );
-            let gpu_op = OpticsUniformsGpu {
-                resolution_time: op.resolution_time,
-                view_right: op.view_right,
-                view_up: op.view_up,
-                view_dir: op.view_dir,
-                origin_hi: op.origin_hi,
-                origin_lo: op.origin_lo,
-                center_hi: op.center_hi,
-                center_lo: op.center_lo,
-                lod_exposure: op.lod_exposure,
-                scale_bar: op.scale_bar,
-                guard: op.guard,
-            };
-            queue.write_buffer(&self.optics_buf, 0, bytemuck::bytes_of(&gpu_op));
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("forge_optics_encoder"),
-            });
-            {
-                let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("forge_optics_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.targets.msaa_view,
-                        depth_slice: None,
-                        resolve_target: Some(&self.targets.resolve_view),
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.04,
-                                g: 0.04,
-                                b: 0.05,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Discard,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    ..Default::default()
-                });
-                rpass.set_pipeline(&self.pipe_optics);
-                rpass.set_bind_group(0, &self.optics_bg, &[]);
-                rpass.draw(0..3, 0..1);
-            }
-            queue.submit(std::iter::once(encoder.finish()));
-            return;
-        }
-
         self.update_deformed_meshes(queue, &sim.actor, &sim.deformed, sim.deformed_generation);
         self.sync_dynamic_surfaces(device, queue, doc, sim);
         if sim.retarget_metrics.weapon_active && self.weapon_actor.is_some() {

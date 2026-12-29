@@ -179,25 +179,6 @@ pub enum TextileKind {
     Velvet,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub enum SpecimenKind {
-    Skin,
-    Cloth,
-    Carpet,
-    Hair,
-    Iris,
-}
-
-impl SpecimenKind {
-    pub const ALL: [SpecimenKind; 5] = [
-        SpecimenKind::Skin,
-        SpecimenKind::Cloth,
-        SpecimenKind::Carpet,
-        SpecimenKind::Hair,
-        SpecimenKind::Iris,
-    ];
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ViewportSettings {
@@ -256,10 +237,6 @@ impl Default for CameraState {
 
 fn default_one_f32() -> f32 {
     1.0
-}
-
-fn default_half_f32() -> f32 {
-    0.5
 }
 
 fn default_true() -> bool {
@@ -485,46 +462,6 @@ impl Default for VtuberState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub struct OpticsState {
-    pub enabled: bool,
-    pub specimen: SpecimenKind,
-    pub span_mm: f64,
-    pub split_mode: u32,
-    pub split_x: f32,
-    #[serde(default)]
-    pub yaw_rad: f32,
-    #[serde(default)]
-    pub pitch_rad: f32,
-    #[serde(default)]
-    pub pan_mm: [f64; 3],
-    #[serde(default)]
-    pub lamp_deg: f32,
-    #[serde(default)]
-    pub exposure: f32,
-    #[serde(default = "default_half_f32")]
-    pub pressure: f32,
-}
-
-impl Default for OpticsState {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            specimen: SpecimenKind::Skin,
-            span_mm: 24.0,
-            split_mode: 0,
-            split_x: 0.5,
-            yaw_rad: 0.0,
-            pitch_rad: 0.0,
-            pan_mm: [0.0, 0.0, 0.0],
-            lamp_deg: 0.0,
-            exposure: 0.0,
-            pressure: 0.5,
-        }
-    }
-}
-
 /// Configuration for an external MCP server stored EXCLUSIVELY in the local trusted host registry
 /// (`trusted_mcp_hosts.json`), NEVER loaded from untrusted `.forge.json` session documents!
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -601,7 +538,6 @@ pub struct ForgeDocument {
     pub hair: HairState,
     pub cloth: ClothState,
     pub vtuber: VtuberState,
-    pub optics: OpticsState,
     pub bone_overrides: BTreeMap<String, [f32; 3]>,
 }
 
@@ -618,7 +554,6 @@ impl Default for ForgeDocument {
             hair: HairState::default(),
             cloth: ClothState::default(),
             vtuber: VtuberState::default(),
-            optics: OpticsState::default(),
             bone_overrides: BTreeMap::new(),
         }
     }
@@ -832,36 +767,6 @@ impl ForgeDocument {
             || !ForgeRanges::is_finite_in_range(self.vtuber.gaze_xy[1], -1.0, 1.0)
         {
             return Err(DocumentError::Validation("vtuber.gaze_xy out of range".into()));
-        }
-        if !self.optics.span_mm.is_finite()
-            || self.optics.span_mm < ForgeRanges::MIN_OPTICS_SPAN_MM
-            || self.optics.span_mm > ForgeRanges::MAX_OPTICS_SPAN_MM
-        {
-            return Err(DocumentError::Validation("optics.span_mm out of range".into()));
-        }
-        if self.optics.split_mode > 3 {
-            return Err(DocumentError::Validation("optics.split_mode out of range".into()));
-        }
-        if !ForgeRanges::is_finite_in_range(self.optics.split_x, 0.0, 1.0) {
-            return Err(DocumentError::Validation("optics.split_x out of range".into()));
-        }
-        if !ForgeRanges::is_finite_in_range(
-            self.optics.yaw_rad,
-            -std::f32::consts::PI,
-            std::f32::consts::PI,
-        ) || !ForgeRanges::is_finite_in_range(self.optics.pitch_rad, -1.4, 1.4)
-            || !self
-                .optics
-                .pan_mm
-                .iter()
-                .all(|&v| v.is_finite() && (-500.0..=500.0).contains(&v))
-            || !ForgeRanges::is_finite_in_range(self.optics.lamp_deg, -180.0, 180.0)
-            || !ForgeRanges::is_finite_in_range(self.optics.exposure, -2.0, 2.0)
-            || !ForgeRanges::is_finite_in_range(self.optics.pressure, 0.0, 1.0)
-        {
-            return Err(DocumentError::Validation(
-                "optics camera/lighting parameters out of range".into(),
-            ));
         }
         for (bone, &euler) in &self.bone_overrides {
             if !ForgeRanges::is_finite_vec3(euler)

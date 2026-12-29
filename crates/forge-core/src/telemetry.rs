@@ -74,10 +74,6 @@ pub struct Phase3Metrics {
     pub vtuber_expression_count: usize,
     pub vtuber_active_morphs: usize,
     pub vtuber_face_vertex_disp_mm: f32,
-    pub optics_min_span_mm: f64,
-    pub optics_max_lift_exp: i32,
-    pub optics_specimens_verified: usize,
-    pub optics_ab_split_diff_luma: f32,
     pub phase3_nan_count: u32,
 }
 
