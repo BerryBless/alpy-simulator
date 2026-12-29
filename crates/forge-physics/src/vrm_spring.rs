@@ -1,4 +1,4 @@
-use crate::pose::PoseBuffer;
+use crate::pose::{DeformedSubMesh, PoseBuffer};
 use crate::soft_tissue::PHYS_TICKS_PER_SEC;
 use forge_assets::{ForgeActor, VrmColliderShape};
 use forge_core::{ForgeRanges, HairState};
@@ -38,6 +38,7 @@ pub struct VrmSpringBoneSolver {
     groups: Vec<SpringGroupRuntime>,
     owned_bones: HashSet<usize>,
     wind_impulse: Vec3,
+    pinned_joint: Option<(usize, usize, Vec3)>,
     accum_ticks: u64,
     pub total_substeps: u64,
     pub max_disp_mm: f32,
@@ -50,6 +51,7 @@ impl Default for VrmSpringBoneSolver {
             groups: Vec::new(),
             owned_bones: HashSet::new(),
             wind_impulse: Vec3::ZERO,
+            pinned_joint: None,
             accum_ticks: 0,
             total_substeps: 0,
             max_disp_mm: 0.0,
@@ -148,8 +150,96 @@ impl VrmSpringBoneSolver {
 
     pub fn push_wind_impulse(&mut self, impulse: Vec3) {
         if impulse.is_finite() {
-            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(8.0);
+            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(12.0);
         }
+    }
+
+    pub fn release_pin(&mut self) {
+        self.pinned_joint = None;
+    }
+
+    /// Interactive Tool `[4]` mesh-skin-aware grab, drag & pin on VRM1 `VRMC_springBone` cape/skirt/hair chains!
+    pub fn try_grab_or_pin_mesh_aware(
+        &mut self,
+        actor: &ForgeActor,
+        deformed: &[DeformedSubMesh],
+        ray_o: Vec3,
+        ray_d: Vec3,
+        pull_world: Vec3,
+        is_new_press: bool,
+    ) -> Option<String> {
+        let dir = ray_d.try_normalize()?;
+        if !pull_world.is_finite() {
+            return None;
+        }
+        if is_new_press || self.pinned_joint.is_none() {
+            let mut picked: Option<(usize, usize)> = None;
+            let mut best_mesh_hit: Option<(usize, usize, f32)> = None;
+            for (si, (_sm, def)) in actor.submeshes.iter().zip(deformed.iter()).enumerate() {
+                for (vi, &vp) in def.positions.iter().enumerate().step_by(4) {
+                    let to_v = vp - ray_o;
+                    let along = to_v.dot(dir);
+                    if along <= 0.0 {
+                        continue;
+                    }
+                    let perp = dir.cross(to_v).length();
+                    if perp < 0.045 && best_mesh_hit.is_none_or(|(_, _, ba)| along < ba) {
+                        best_mesh_hit = Some((si, vi, along));
+                    }
+                }
+            }
+            if let Some((si, vi, _)) = best_mesh_hit {
+                let sm = &actor.submeshes[si];
+                let joints = sm.skin_joints[vi];
+                let weights = sm.skin_weights[vi];
+                let mut best_w = 0.08f32;
+                for k in 0..4 {
+                    if weights[k] <= best_w {
+                        continue;
+                    }
+                    let bi = joints[k] as usize;
+                    for (gi, g) in self.groups.iter().enumerate() {
+                        for (ji, j) in g.joints.iter().enumerate() {
+                            if j.bone_idx == bi {
+                                best_w = weights[k];
+                                picked = Some((gi, ji));
+                            }
+                        }
+                    }
+                }
+            }
+            if picked.is_none() {
+                let mut best_d = 0.28f32;
+                for (gi, g) in self.groups.iter().enumerate() {
+                    for (ji, j) in g.joints.iter().enumerate() {
+                        let to_p = j.current_tail - ray_o;
+                        if to_p.dot(dir) <= 0.0 {
+                            continue;
+                        }
+                        let d = dir.cross(to_p).length();
+                        if d < best_d {
+                            best_d = d;
+                            picked = Some((gi, ji));
+                        }
+                    }
+                }
+            }
+            let (gi, ji) = picked?;
+            let cur_pos = self.groups[gi].joints[ji].current_tail;
+            self.pinned_joint = Some((gi, ji, cur_pos));
+        }
+
+        let (gi, ji, target) = self.pinned_joint.as_mut()?;
+        let g = self.groups.get_mut(*gi)?;
+        let j = g.joints.get(*ji)?;
+        *target += pull_world.clamp_length_max(0.08);
+        let bname = actor
+            .skeleton
+            .bones
+            .get(j.bone_idx)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("vrm_spring_{gi}"));
+        Some(bname)
     }
 
     /// Interactive Tool `[4]` direct grab-and-pull on VRM1 `VRMC_springBone` cape/skirt/ribbon/hair chains!
@@ -198,6 +288,7 @@ impl VrmSpringBoneSolver {
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {
         self.accum_ticks = 0;
         self.wind_impulse = Vec3::ZERO;
+        self.pinned_joint = None;
         for g in &mut self.groups {
             for j in &mut g.joints {
                 let head_pos = pose.world_pos(j.bone_idx);
@@ -257,13 +348,14 @@ impl VrmSpringBoneSolver {
                 substeps += 1;
                 self.total_substeps += 1;
                 // M04: Decay interactive wind impulse at 120 Hz identically to HairChainSolver!
-                let decay = (-4.5 * SPRING_DT).exp();
+                let decay = (-2.4 * SPRING_DT).exp();
                 self.wind_impulse *= decay;
                 let wind_accel = wind_dir * (hair_state.wind_strength * 2.2)
-                    + (self.wind_impulse + wind_impulse) * 1.8;
+                    + (self.wind_impulse + wind_impulse) * 2.8;
+                let pin_copy = self.pinned_joint;
 
-                for g in &mut self.groups {
-                    for j in &mut g.joints {
+                for (gi, g) in self.groups.iter_mut().enumerate() {
+                    for (ji, j) in g.joints.iter_mut().enumerate() {
                         let head_pos = pose.world_pos(j.bone_idx);
                         let parent_rot = j
                             .parent_idx
@@ -278,8 +370,15 @@ impl VrmSpringBoneSolver {
                         // Official VRM 1.0 VRMC_springBone Verlet integration formula
                         let inertia = (j.current_tail - j.prev_tail) * (1.0 - j.drag_force);
                         let stiffness_v = rest_world_dir * (j.stiffness * SPRING_DT);
-                        let external_v = (j.gravity_dir * j.gravity_power + wind_accel)
+                        let mut external_v = (j.gravity_dir * j.gravity_power + wind_accel)
                             * (SPRING_DT * SPRING_DT);
+                        if let Some((pgi, pji, ptarget)) = pin_copy
+                            && pgi == gi
+                        {
+                            let dist = (ji as i32 - pji as i32).unsigned_abs() as f32;
+                            let pw = (-0.65 * dist).exp();
+                            external_v += (ptarget - j.current_tail) * (0.28 * pw);
+                        }
                         let mut next_tail = j.current_tail + inertia + stiffness_v + external_v;
 
                         if !next_tail.is_finite() {

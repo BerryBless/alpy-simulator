@@ -1,4 +1,4 @@
-use crate::pose::PoseBuffer;
+use crate::pose::{DeformedSubMesh, PoseBuffer};
 use crate::soft_tissue::PHYS_TICKS_PER_SEC;
 use forge_assets::ForgeActor;
 use forge_core::{ForgeRanges, HairPreset, HairState};
@@ -124,6 +124,8 @@ pub struct HairChainSolver {
     prev_head_vel: Vec3,
     head_init: bool,
     wind_impulse: Vec3,
+    /// Interactive Tool `[4]` active grab-and-pin `(chain_idx, node_idx, target_world_pos)`
+    pinned_chain: Option<(usize, usize, Vec3)>,
     sim_time_s: f64,
     accum_ticks: u64,
     pub total_substeps: u64,
@@ -141,6 +143,7 @@ impl Default for HairChainSolver {
             prev_head_vel: Vec3::ZERO,
             head_init: false,
             wind_impulse: Vec3::ZERO,
+            pinned_chain: None,
             sim_time_s: 0.0,
             accum_ticks: 0,
             total_substeps: 0,
@@ -284,6 +287,40 @@ impl HairChainSolver {
         }
 
         let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
+        // For non-Alet clothed rigs (Endfield, Silver Palace, Catalog) that simulate skirt/dress/coat
+        // chains alongside hair, also add pelvis & thigh body capsules so wind/pins never clip legs!
+        if !has_alet_hair {
+            if let Some(hips) = rig.hips {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: hips,
+                    bone_b: hips,
+                    offset_a: Vec3::new(0.0, -0.04, 0.0),
+                    offset_b: Vec3::new(0.0, 0.06, 0.0),
+                    radius_a: 0.135,
+                    radius_b: 0.125,
+                });
+            }
+            if let (Some(lt), Some(ls)) = (rig.l_thigh, rig.l_shin) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: lt,
+                    bone_b: ls,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.075,
+                    radius_b: 0.052,
+                });
+            }
+            if let (Some(rt), Some(rs)) = (rig.r_thigh, rig.r_shin) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: rt,
+                    bone_b: rs,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.075,
+                    radius_b: 0.052,
+                });
+            }
+        }
         let is_hair_bone = |idx: usize| -> bool {
             if excluded_bones.contains(&idx) {
                 return false;
@@ -505,11 +542,110 @@ impl HairChainSolver {
 
     pub fn push_wind_impulse(&mut self, impulse: Vec3) {
         if impulse.is_finite() {
-            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(6.0);
+            self.wind_impulse = (self.wind_impulse + impulse).clamp_length_max(12.0);
         }
     }
 
-    /// Interactive Tool `[4]` direct grab-and-pull on native dynamic skirt/dress/cape/ribbon/hair chains!
+    pub fn release_pin(&mut self) {
+        self.pinned_chain = None;
+    }
+
+    /// Interactive Tool `[4]` mesh-skin-aware grab, drag & pin on native skirt/dress/cape/ribbon/hair chains!
+    /// When clicking ANY pixel of a character's skirt/dress/hair, resolves its skinned dynamic bone chain
+    /// directly (falling back to nearest chain node within 28 cm) and smoothly pulls it without ever exploding!
+    pub fn try_grab_or_pin_mesh_aware(
+        &mut self,
+        actor: &ForgeActor,
+        deformed: &[DeformedSubMesh],
+        ray_o: Vec3,
+        ray_d: Vec3,
+        pull_world: Vec3,
+        is_new_press: bool,
+    ) -> Option<String> {
+        let dir = ray_d.try_normalize()?;
+        if !pull_world.is_finite() {
+            return None;
+        }
+        if is_new_press || self.pinned_chain.is_none() {
+            // 1. Try skin-weight lookup from clicked deformed mesh surface vertex
+            let mut picked: Option<(usize, usize)> = None;
+            let mut best_mesh_hit: Option<(usize, usize, f32)> = None;
+            for (si, (_sm, def)) in actor.submeshes.iter().zip(deformed.iter()).enumerate() {
+                for (vi, &vp) in def.positions.iter().enumerate().step_by(4) {
+                    let to_v = vp - ray_o;
+                    let along = to_v.dot(dir);
+                    if along <= 0.0 {
+                        continue;
+                    }
+                    let perp = dir.cross(to_v).length();
+                    if perp < 0.045 && best_mesh_hit.is_none_or(|(_, _, ba)| along < ba) {
+                        best_mesh_hit = Some((si, vi, along));
+                    }
+                }
+            }
+            if let Some((si, vi, _)) = best_mesh_hit {
+                let sm = &actor.submeshes[si];
+                let joints = sm.skin_joints[vi];
+                let weights = sm.skin_weights[vi];
+                let mut best_w = 0.08f32;
+                for k in 0..4 {
+                    if weights[k] <= best_w {
+                        continue;
+                    }
+                    let bi = joints[k] as usize;
+                    for (ci, chain) in self.chains.iter().enumerate() {
+                        for (ni, node) in chain.nodes.iter().enumerate().skip(1) {
+                            if node.bone_idx == Some(bi) {
+                                best_w = weights[k];
+                                picked = Some((ci, ni));
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. Fallback: nearest chain node along ray within 28 cm
+            if picked.is_none() {
+                let mut best_d = 0.28f32;
+                for (ci, chain) in self.chains.iter().enumerate() {
+                    for (ni, node) in chain.nodes.iter().enumerate().skip(1) {
+                        let to_p = node.pos - ray_o;
+                        if to_p.dot(dir) <= 0.0 {
+                            continue;
+                        }
+                        let d = dir.cross(to_p).length();
+                        if d < best_d {
+                            best_d = d;
+                            picked = Some((ci, ni));
+                        }
+                    }
+                }
+            }
+            let (ci, ni) = picked?;
+            let cur_pos = self.chains[ci].nodes[ni].pos;
+            self.pinned_chain = Some((ci, ni, cur_pos));
+        }
+
+        let (ci, ni, target) = self.pinned_chain.as_mut()?;
+        let chain = self.chains.get_mut(*ci)?;
+        let root_p = chain.nodes[0].pos;
+        let max_reach = chain.nodes[1..=*ni]
+            .iter()
+            .map(|n| n.rest_len)
+            .sum::<f32>()
+            .max(0.08);
+        let next_t = *target + pull_world.clamp_length_max(0.08);
+        let from_root = (next_t - root_p).clamp_length_max(max_reach * 1.12);
+        *target = root_p + from_root;
+
+        let bname = chain.nodes[*ni]
+            .bone_idx
+            .or(chain.nodes.get(ni.saturating_sub(1)).and_then(|n| n.bone_idx))
+            .and_then(|bi| actor.skeleton.bones.get(bi))
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("chain_{ci}"));
+        Some(bname)
+    }
+
     pub fn try_grab_pull(
         &mut self,
         actor: &ForgeActor,
@@ -529,7 +665,7 @@ impl HairChainSolver {
                     continue;
                 }
                 let d = dir.cross(to_p).length();
-                if d < 0.16 && best.is_none_or(|(_, _, bd)| d < bd) {
+                if d < 0.24 && best.is_none_or(|(_, _, bd)| d < bd) {
                     best = Some((ci, ni, d));
                 }
             }
@@ -556,6 +692,7 @@ impl HairChainSolver {
     pub fn resync_to_pose(&mut self, pose: &PoseBuffer) {
         self.accum_ticks = 0;
         self.wind_impulse = Vec3::ZERO;
+        self.pinned_chain = None;
         if let Some(h) = self.head_bone {
             self.prev_head_pos = pose.world_pos(h);
             self.prev_head_vel = Vec3::ZERO;
@@ -680,8 +817,9 @@ impl HairChainSolver {
                 self.sim_time_s += HAIR_DT as f64;
                 let t = self.sim_time_s as f32;
 
-                let decay = (-4.5 * HAIR_DT).exp();
+                let decay = (-2.4 * HAIR_DT).exp();
                 self.wind_impulse *= decay;
+                let pin_copy = self.pinned_chain;
 
                 for (ci_chain, chain) in self.chains.iter_mut().enumerate() {
                     let rest_targets = &rest_targets_all[ci_chain];
@@ -694,7 +832,7 @@ impl HairChainSolver {
                         + (4.7 * t + chain.phase * 1.73).sin() * 0.4;
                     let wind_force = wind_dir
                         * (state.wind_strength * (1.0 + state.gust * params.gust_gain * gust_wave))
-                        + self.wind_impulse;
+                        + self.wind_impulse * 2.8;
 
                     for k in 1..n_nodes {
                         let frac = k as f32 / (n_nodes - 1).max(1) as f32;
@@ -703,10 +841,17 @@ impl HairChainSolver {
                         let vel = ((node.pos - node.prev_pos) / HAIR_DT)
                             .clamp_length_max(MAX_HAIR_SPEED);
                         let damp_mul = params.damping.powf(HAIR_DT * 60.0);
-                        let accel = Vec3::new(0.0, -4.5 * params.gravity, 0.0) * (0.20 + 0.80 * frac)
+                        let mut accel = Vec3::new(0.0, -4.5 * params.gravity, 0.0) * (0.20 + 0.80 * frac)
                             + (rest_targets[k] - node.pos) * (stiff * (1.2 + params.shape))
                             - head_acc * (params.inertia * (0.25 + 0.75 * frac))
                             + wind_force * (1.1 * (0.20 + 0.80 * frac));
+                        if let Some((pci, pni, ptarget)) = pin_copy
+                            && pci == ci_chain
+                        {
+                            let dist = (k as i32 - pni as i32).unsigned_abs() as f32;
+                            let pw = (-0.65 * dist).exp();
+                            accel += (ptarget - node.pos) * (240.0 * pw);
+                        }
                         let next_pos = node.pos + vel * damp_mul * HAIR_DT + accel * (HAIR_DT * HAIR_DT);
                         node.prev_pos = node.pos;
                         if next_pos.is_finite() {

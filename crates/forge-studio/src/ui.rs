@@ -722,8 +722,8 @@ fn draw_studio_top_bar(
                 (ViewportTool::Select, "선택[1]", "본 선택 (단축키 1)"),
                 (ViewportTool::Poke, "찌르기[2]", "드래그로 연조직 터치·흔들기 (단축키 2)"),
                 (ViewportTool::SkinDent, "압입[3]", "클릭/드래그로 피부 눌림·올풀림 (단축키 3)"),
-                (ViewportTool::ClothPin, "핀[4]", "의상 고정 및 당기기 (단축키 4)"),
-                (ViewportTool::HairWind, "바람[5]", "드래그로 헤어 돌풍 불기 (단축키 5)"),
+                (ViewportTool::ClothPin, "핀[4]", "캐릭터 의상·헤어 당기기 / 실크 정점 고정 (단축키 4)"),
+                (ViewportTool::HairWind, "바람[5]", "드래그로 머리카락·의상 돌풍 불기 (단축키 5)"),
                 (ViewportTool::BonePose, "포즈[6]", "선택한 본 회전 편집 (단축키 6)"),
             ] {
                 if ui
@@ -923,7 +923,7 @@ fn draw_shortcuts_window(
                     key_row(ui, "1", "선택 — 클릭으로 뼈대(본) 선택", cur_tool == ViewportTool::Select);
                     key_row(ui, "2", "찌르기 — 좌드래그로 연조직 실시간 터치·흔들기", cur_tool == ViewportTool::Poke);
                     key_row(ui, "3", "압입 — 피부 눌림 (Shift+좌클릭: 나일론 올풀림)", cur_tool == ViewportTool::SkinDent);
-                    key_row(ui, "4", "의상 핀 — 실크 의상 정점 고정 및 당기기", cur_tool == ViewportTool::ClothPin);
+                    key_row(ui, "4", "의상 핀 — 캐릭터 의상·헤어 체인 당기기 (실크 ON 시 정점 고정)", cur_tool == ViewportTool::ClothPin);
                     key_row(ui, "5", "바람 — 좌드래그로 머리카락·의상 돌풍", cur_tool == ViewportTool::HairWind);
                     key_row(ui, "6", "본 포즈 — 선택한 본 3축 기즈모 회전", cur_tool == ViewportTool::BonePose);
                 });
@@ -1196,6 +1196,10 @@ impl<'a> ForgeTabViewer<'a> {
                 },
             }
         }
+        if !inp.pointer.primary_down() {
+            self.core.sim.hair_sim.release_pin();
+            self.core.sim.vrm_spring.release_pin();
+        }
 
         draw_viewport_overlays(
             ui.painter(),
@@ -1338,38 +1342,63 @@ impl<'a> ForgeTabViewer<'a> {
             }
             ViewportTool::ClothPin => {
                 // Universal Cloth Pin [4]:
-                // 1) When XPBD silk cloth is enabled, pin & pull free silk vertices (undoable).
-                // 2) Otherwise, directly grab & pull the character's OWN native skirt/dress/cape/ribbon/hair
-                //    dynamic chains, or auto-enable XPBD silk cloth if dragging over the waist/skirt zone!
+                // 1) When XPBD silk cloth is explicitly enabled, pin & pull free silk vertices (undoable).
+                // 2) Otherwise, directly grab, pull & pin the character's OWN skirt/dress/cape/ribbon/hair
+                //    dynamic chains via skin-weight-aware surface picking (NEVER auto-spawning a foreign
+                //    crimson silk skirt on top of clothed characters like Laevat/Alf/Beacon!).
+                // 3) Only on bare-body characters with zero native cloth chains (e.g. base Alet) does
+                //    dragging the waist/skirt zone auto-enable the XPBD silk dress.
+                let pressed = inp.pointer.primary_pressed();
                 let pull = self.core.camera.right() * (delta.x * 0.008)
                     - self.core.camera.up() * (delta.y * 0.008);
-                if pull.length_squared() > 1e-6 {
-                    if self.core.doc.cloth.enabled {
-                        if let Some(hit) = self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
-                        {
-                            self.pending_cmd.push(ForgeCommand::PinClothVertex {
-                                world_pos: hit.to_array(),
-                                pull_delta: pull.to_array(),
-                            });
-                            self.core.status_banner = "실크 의상 정점 고정·당기기".into();
-                        }
-                    } else if let Some(hit_name) = self
+                if self.core.doc.cloth.enabled {
+                    if pull.length_squared() > 1e-6
+                        && let Some(hit) = self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
+                    {
+                        self.pending_cmd.push(ForgeCommand::PinClothVertex {
+                            world_pos: hit.to_array(),
+                            pull_delta: pull.to_array(),
+                        });
+                        self.core.status_banner = "실크 의상 정점 고정·당기기".into();
+                    }
+                } else if pressed || pull.length_squared() > 1e-6 {
+                    let has_native_chains = self.core.sim.hair_sim.chain_count() > 0
+                        || self.core.sim.vrm_spring.group_count() > 0;
+                    if let Some(hit_name) = self
                         .core
                         .sim
                         .hair_sim
-                        .try_grab_pull(&self.core.sim.actor, ray_o, ray_d, pull * 2.5)
+                        .try_grab_or_pin_mesh_aware(
+                            &self.core.sim.actor,
+                            &self.core.sim.deformed,
+                            ray_o,
+                            ray_d,
+                            pull * 2.2,
+                            pressed,
+                        )
                         .or_else(|| {
-                            self.core.sim.vrm_spring.try_grab_pull(
+                            self.core.sim.vrm_spring.try_grab_or_pin_mesh_aware(
                                 &self.core.sim.actor,
+                                &self.core.sim.deformed,
                                 ray_o,
                                 ray_d,
-                                pull * 2.5,
+                                pull * 2.2,
+                                pressed,
                             )
                         })
                     {
-                        self.core.status_banner = format!("의상·체인 당기기: {hit_name}");
-                    } else if let Some(hit) =
-                        self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
+                        if !self.core.doc.hair.enabled {
+                            let mut next_hair = self.core.doc.hair.clone();
+                            next_hair.enabled = true;
+                            self.pending_cmd
+                                .push(ForgeCommand::SetHairState { hair: next_hair });
+                        }
+                        self.core.status_banner =
+                            format!("의상·헤어 체인 당기기: {hit_name} (손 떼면 복귀)");
+                    } else if !has_native_chains
+                        && pull.length_squared() > 1e-6
+                        && let Some(hit) =
+                            self.core.sim.silk_cloth.raycast_free_vertex(ray_o, ray_d)
                     {
                         let mut next_cloth = self.core.doc.cloth.clone();
                         next_cloth.enabled = true;
@@ -1389,25 +1418,19 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
             ViewportTool::HairWind => {
+                // Smooth live drag gust directly into all 3 solvers (zero Undo-stack spam per pixel!)
                 if delta.length_squared() > 0.25 {
-                    let imp = self.core.camera.right() * (delta.x * 0.12)
-                        - self.core.camera.up() * (delta.y * 0.08);
-                    let wind_cmd = ForgeCommand::PushHairWind {
-                        impulse: imp.to_array(),
-                    };
+                    let imp = self.core.camera.right() * (delta.x * 0.14)
+                        - self.core.camera.up() * (delta.y * 0.09);
                     if !self.core.doc.hair.enabled {
                         let mut next_hair = self.core.doc.hair.clone();
                         next_hair.enabled = true;
-                        self.pending_cmd.push(ForgeCommand::Batch {
-                            label: "헤어·의상 물리 자동 활성화 및 돌풍".into(),
-                            commands: vec![
-                                ForgeCommand::SetHairState { hair: next_hair },
-                                wind_cmd,
-                            ],
-                        });
-                    } else {
-                        self.pending_cmd.push(wind_cmd);
+                        self.pending_cmd
+                            .push(ForgeCommand::SetHairState { hair: next_hair });
                     }
+                    self.core.sim.hair_sim.push_wind_impulse(imp);
+                    self.core.sim.vrm_spring.push_wind_impulse(imp);
+                    self.core.sim.silk_cloth.push_wind_impulse(imp);
                     self.core.status_banner = "머리카락·의상 돌풍 적용 중".into();
                 }
             }

@@ -1382,17 +1382,26 @@ impl SilkClothSolver {
         if collider.is_empty() {
             return;
         }
-        // Full-body collider (`(-10.0, 10.0)` includes ALL 131k+ body/hand/finger/nail triangles)
-        // so cloth/lace NEVER intersects swinging fingers/nails or any skin triangle on ANY frame!
-        let all_body_collider = BodySkinMeshCollider::build(
-            actor,
-            deformed,
-            None,
-            0.0,
-            (-10.0, 10.0),
-            deform,
-            dent_leg_bones,
-        );
+        // Clothed rigs (Endfield Laevat, Silver Palace Alf, Beacon VRM1, Catalog models) carry wide
+        // flared dresses, capes, metal rings, and thigh holsters inside `is_body_mesh`. Preserve the
+        // full 131k-tri `all_body_collider` + 160-iter strict escape on bare-skin rigs (Alet) for
+        // exact H2-01 zero-intersection, while projecting clothed rigs strictly against core body
+        // geometry so silk overlays NEVER explode horizontally against outer dresses or props!
+        let is_bare_skin_rig =
+            actor.skeleton.find("M_Hips").is_some() && actor.skeleton.find("L_Thigh").is_some();
+        let all_body_collider = if is_bare_skin_rig {
+            Some(BodySkinMeshCollider::build(
+                actor,
+                deformed,
+                None,
+                0.0,
+                (-10.0, 10.0),
+                deform,
+                dent_leg_bones,
+            ))
+        } else {
+            None
+        };
 
         // 0. Conform VelvetWaist (48 segs x 4 rows) & Garter (g_segs x 3 rows) directly onto
         //    LIVE deformed waist/thigh skin via radial raycast (`+1.8 mm` tight hug, zero waist float!)
@@ -1503,14 +1512,16 @@ impl SilkClothSolver {
 
         let (hips_p_fallback, _) = self.hips_frame(pose);
         for panel in &mut self.panels {
-            // 1. Push clear of deformed core body skin AND any touching hands/fingers/nails
+            // 1. Push clear of deformed core body skin (and touching hands/fingers/nails on bare-skin rigs)
             collider.project_surface_clear(&mut panel.pos, &panel.indices, 0.0026, 16);
-            all_body_collider.project_triangles_only_clear(
-                &mut panel.pos,
-                &panel.indices,
-                0.0010,
-                16,
-            );
+            if let Some(ref all_body_collider) = all_body_collider {
+                all_body_collider.project_triangles_only_clear(
+                    &mut panel.pos,
+                    &panel.indices,
+                    0.0010,
+                    16,
+                );
+            }
             // 2. Re-equalize any local edge stretch introduced by curved skin ridges OR finger nudges
             //    so neighboring free cloth vertices smoothly follow -> stretch stays `< 15%` AND 0 hits!
             for _ in 0..6 {
@@ -1542,12 +1553,10 @@ impl SilkClothSolver {
                     }
                 }
                 let h_core = collider.project_surface_clear(&mut panel.pos, &panel.indices, 0.0024, 6);
-                let h_all = all_body_collider.project_triangles_only_clear(
-                    &mut panel.pos,
-                    &panel.indices,
-                    0.0008,
-                    12,
-                );
+                let h_all = all_body_collider
+                    .as_ref()
+                    .map(|c| c.project_triangles_only_clear(&mut panel.pos, &panel.indices, 0.0008, 12))
+                    .unwrap_or(0);
                 if h_core == 0 && h_all == 0 {
                     let mut st_max = 0.0f32;
                     for c in &panel.constraints {
@@ -1561,20 +1570,22 @@ impl SilkClothSolver {
                     }
                 }
             }
-            // 3. Final strict 0-intersection clearance against BOTH core body AND all hands/fingers/nails!
+            // 3. Final strict 0-intersection clearance (core body always; full-body strict on bare-skin rigs)
             collider.project_surface_clear(&mut panel.pos, &panel.indices, 0.0024, 12);
-            all_body_collider.project_triangles_only_clear(
-                &mut panel.pos,
-                &panel.indices,
-                0.0008,
-                16,
-            );
-            all_body_collider.resolve_remaining_intersections_strict(
-                &mut panel.pos,
-                &panel.indices,
-                hips_p_fallback,
-                160,
-            );
+            if let Some(ref all_body_collider) = all_body_collider {
+                all_body_collider.project_triangles_only_clear(
+                    &mut panel.pos,
+                    &panel.indices,
+                    0.0008,
+                    16,
+                );
+                all_body_collider.resolve_remaining_intersections_strict(
+                    &mut panel.pos,
+                    &panel.indices,
+                    hips_p_fallback,
+                    160,
+                );
+            }
             for i in 0..panel.pos.len() {
                 if panel.inv_mass[i] == 0.0 {
                     panel.prev[i] = panel.pos[i];
@@ -1590,23 +1601,25 @@ impl SilkClothSolver {
                 0.0016,
                 16,
             );
-            all_body_collider.project_triangles_only_clear(
-                &mut self.garter_surface.positions,
-                &self.garter_surface.indices,
-                0.0008,
-                16,
-            );
-            let garter_fallback = if self.garter_ring_active {
-                self.garter_ring_center
-            } else {
-                hips_p
-            };
-            all_body_collider.resolve_remaining_intersections_strict(
-                &mut self.garter_surface.positions,
-                &self.garter_surface.indices,
-                garter_fallback,
-                160,
-            );
+            if let Some(ref all_body_collider) = all_body_collider {
+                all_body_collider.project_triangles_only_clear(
+                    &mut self.garter_surface.positions,
+                    &self.garter_surface.indices,
+                    0.0008,
+                    16,
+                );
+                let garter_fallback = if self.garter_ring_active {
+                    self.garter_ring_center
+                } else {
+                    hips_p
+                };
+                all_body_collider.resolve_remaining_intersections_strict(
+                    &mut self.garter_surface.positions,
+                    &self.garter_surface.indices,
+                    garter_fallback,
+                    160,
+                );
+            }
             // Recompute smooth outward normals on the projected waistband + garter mesh
             let n = self.garter_surface.positions.len();
             let mut nrms = vec![Vec3::ZERO; n];
