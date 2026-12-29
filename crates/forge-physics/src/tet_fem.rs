@@ -867,17 +867,31 @@ impl TetFem240HzSolver {
         ];
 
         // Map each zone's soft-tissue bone indices for direct skin vertex coupling (H-01)
+        let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+        let fallback_anchors: [Option<usize>; 5] = [
+            rig.chest.or(rig.spine),
+            rig.hips,
+            rig.spine.or(rig.hips),
+            rig.l_thigh,
+            rig.l_upper_arm,
+        ];
+        let (_char_left, char_fwd) = rig.char_axes(actor);
+        let fwd_yaw = char_fwd.x.atan2(char_fwd.z);
         let mut bone_to_zone: Vec<Option<usize>> = vec![None; skel.bones.len()];
+        let mut has_alet_soft_bones = false;
         for (zi, (zname, candidates, skin_bones, size, posterior)) in defs.iter().enumerate() {
-            let anchor_idx = candidates.iter().find_map(|&b| skel.find(b));
+            let anchor_idx = candidates
+                .iter()
+                .find_map(|&b| skel.find(b))
+                .or(fallback_anchors[zi]);
             let anchor_pos = anchor_idx.map(|i| pose.world_pos(i)).unwrap_or(Vec3::ZERO);
             let anchor_rest_rot = anchor_idx
                 .map(|i| pose.world_rot(i))
                 .unwrap_or(glam::Quat::IDENTITY);
             let desired_rest_rot = if *posterior {
-                glam::Quat::from_rotation_y(std::f32::consts::PI)
+                glam::Quat::from_rotation_y(fwd_yaw + std::f32::consts::PI)
             } else {
-                glam::Quat::IDENTITY
+                glam::Quat::from_rotation_y(fwd_yaw)
             };
             // M2-03: Align zone local (+X right, +Y up, +Z outward dermal) with anatomy in rest pose
             // while still rotating faithfully with `anchor_bone` during dynamic motion!
@@ -895,12 +909,79 @@ impl TetFem240HzSolver {
             for &sb in *skin_bones {
                 if let Some(bi) = skel.find(sb) {
                     bone_to_zone[bi] = Some(zi);
+                    has_alet_soft_bones = true;
+                }
+            }
+        }
+
+        // Universal non-Alet soft-bone discovery (Endfield `xiong_*`/`breast_*`/`Belly*`,
+        // Silver Palace `breast_*`/`chest_*_l/r`/`dyn_chest*`/`dyn_body_thigh*`/`body_thigh*`)
+        if !has_alet_soft_bones {
+            for (bi, b) in skel.bones.iter().enumerate() {
+                if !b.is_skinned {
+                    continue;
+                }
+                let low = b.name.to_ascii_lowercase();
+                if low.ends_with("_end")
+                    || low.contains("nub")
+                    || low.starts_with("ik_")
+                    || low.starts_with("wp_")
+                    || low.starts_with("cm_")
+                    || low.contains("button")
+                    || low.contains("daizi")
+                    || low.contains("bowknot")
+                    || low.contains("ribbon")
+                    || low.contains("cloth")
+                    || low.contains("strap")
+                    || low.contains("face")
+                    || low.contains("cheek")
+                {
+                    continue;
+                }
+                let zi_opt = if low.contains("breast")
+                    || low.contains("bust")
+                    || low.contains("xiong")
+                    || low.contains("boob")
+                    || low.contains("mune")
+                    || low.contains("oppai")
+                    || low.starts_with("dyn_chest")
+                    || low.starts_with("chestup")
+                    || (low.starts_with("chest_") && (low.ends_with("_l") || low.ends_with("_r")))
+                {
+                    Some(0)
+                } else if low.contains("butt")
+                    || low.contains("glute")
+                    || low.contains("shiri")
+                    || ((low.contains("dyn_body_thigh") || low.contains("body_thigh"))
+                        && low.contains("bck"))
+                {
+                    Some(1)
+                } else if low.contains("belly")
+                    || low.contains("stomach")
+                    || low.contains("abdomen")
+                    || low.contains("dyn_body_spine")
+                {
+                    Some(2)
+                } else if low.contains("dyn_body_thigh")
+                    || low.contains("body_thigh")
+                    || low.contains("thighfat")
+                    || low.contains("thigh_jiggle")
+                {
+                    Some(3)
+                } else if low.contains("armfat") || low.contains("bicep") || low.contains("tricep") {
+                    Some(4)
+                } else {
+                    None
+                };
+                if let Some(zi) = zi_opt {
+                    bone_to_zone[bi] = Some(zi);
                 }
             }
         }
 
         // Precompute skin bindings strictly on anatomical soft-tissue weighted vertices
         // (zero overlap with foot soles or finger vertices!).
+        let mut zone_bound_counts = [0usize; 5];
         for (smi, sm) in actor.submeshes.iter().enumerate() {
             if !sm.is_skinned {
                 continue;
@@ -928,12 +1009,160 @@ impl TetFem240HzSolver {
                     }
                 }
                 if best_w > 0.05 {
+                    zone_bound_counts[best_zi] += 1;
                     self.skin_bindings.push(TetSkinBinding {
                         submesh_idx: smi,
                         vertex_idx: vi,
                         zone_idx: best_zi,
                         weight: best_w.clamp(0.0, 1.0),
                     });
+                }
+            }
+        }
+
+        // Universal anatomical zone binding for any non-Alet rig zones without dedicated jiggle bones:
+        // binds exposed skin AND fitted garment/stocking vertices inside each zone ellipsoid so
+        // clothed Endfield, Silver Palace, VRM, and catalog models deform volumetrically with zero poke-through!
+        if !has_alet_soft_bones && zone_bound_counts.iter().any(|&c| c < 16) {
+            let (char_left, char_fwd) = rig.char_axes(actor);
+            let char_off = |l: f32, u: f32, f: f32| char_left * l + Vec3::Y * u + char_fwd * f;
+            let h = actor.height().clamp(0.8, 2.4);
+            let s = h / 1.62;
+            let cx = 0.5 * (actor.bounds_min.x + actor.bounds_max.x);
+            let cz = 0.5 * (actor.bounds_min.z + actor.bounds_max.z);
+            let y0 = actor.bounds_min.y;
+
+            let chest_p = rig
+                .chest
+                .or(rig.spine)
+                .map(|b| skel.bones[b].rest_world_pos)
+                .unwrap_or(Vec3::new(cx, y0 + 0.72 * h, cz));
+            let hips_p = rig
+                .hips
+                .map(|b| skel.bones[b].rest_world_pos)
+                .unwrap_or(Vec3::new(cx, y0 + 0.54 * h, cz));
+            let spine_p = rig
+                .spine
+                .or(rig.hips)
+                .map(|b| skel.bones[b].rest_world_pos)
+                .unwrap_or(Vec3::new(cx, y0 + 0.62 * h, cz));
+            let l_th_p = rig
+                .l_thigh
+                .map(|b| {
+                    let pt = skel.bones[b].rest_world_pos;
+                    rig.l_shin
+                        .map(|k| pt.lerp(skel.bones[k].rest_world_pos, 0.35))
+                        .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
+                })
+                .unwrap_or(Vec3::new(cx, y0 + 0.42 * h, cz) + char_off(0.095 * s, 0.0, 0.0));
+            let r_th_p = rig
+                .r_thigh
+                .map(|b| {
+                    let pt = skel.bones[b].rest_world_pos;
+                    rig.r_shin
+                        .map(|k| pt.lerp(skel.bones[k].rest_world_pos, 0.35))
+                        .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
+                })
+                .unwrap_or(Vec3::new(cx, y0 + 0.42 * h, cz) + char_off(-0.095 * s, 0.0, 0.0));
+
+            let mut probes: Vec<(usize, Vec3, f32)> = Vec::new();
+            if zone_bound_counts[0] < 16 {
+                probes.push((0, chest_p + char_off(0.085 * s, 0.03 * s, 0.11 * s), 0.125 * s));
+                probes.push((0, chest_p + char_off(-0.085 * s, 0.03 * s, 0.11 * s), 0.125 * s));
+            }
+            if zone_bound_counts[1] < 16 {
+                probes.push((1, hips_p + char_off(0.085 * s, -0.04 * s, -0.11 * s), 0.140 * s));
+                probes.push((1, hips_p + char_off(-0.085 * s, -0.04 * s, -0.11 * s), 0.140 * s));
+            }
+            if zone_bound_counts[2] < 16 {
+                probes.push((2, spine_p + char_off(0.0, 0.01 * s, 0.095 * s), 0.115 * s));
+            }
+            if zone_bound_counts[3] < 16 {
+                probes.push((3, l_th_p + char_off(0.02 * s, 0.0, 0.03 * s), 0.125 * s));
+                probes.push((3, r_th_p + char_off(-0.02 * s, 0.0, 0.03 * s), 0.125 * s));
+            }
+            if zone_bound_counts[4] < 16 {
+                if let Some(la) = rig.l_upper_arm {
+                    probes.push((
+                        4,
+                        skel.bones[la].rest_world_pos + char_off(0.06 * s, -0.04 * s, 0.0),
+                        0.085 * s,
+                    ));
+                }
+                if let Some(ra) = rig.r_upper_arm {
+                    probes.push((
+                        4,
+                        skel.bones[ra].rest_world_pos + char_off(-0.06 * s, -0.04 * s, 0.0),
+                        0.085 * s,
+                    ));
+                }
+            }
+
+            let excluded_bones = crate::rig_resolver::UniversalRigMap::collect_subtree(
+                actor,
+                &[rig.head, rig.l_hand, rig.r_hand, rig.l_foot, rig.r_foot],
+            );
+            let mut already_bound: std::collections::HashSet<(usize, usize)> = self
+                .skin_bindings
+                .iter()
+                .map(|b| (b.submesh_idx, b.vertex_idx))
+                .collect();
+
+            for (smi, sm) in actor.submeshes.iter().enumerate() {
+                if !sm.is_skinned {
+                    continue;
+                }
+                let role = actor
+                    .materials
+                    .get(sm.material_index)
+                    .map(|m| m.surface_role)
+                    .unwrap_or(forge_assets::SurfaceRole::Fabric);
+                if matches!(
+                    role,
+                    forge_assets::SurfaceRole::Hair
+                        | forge_assets::SurfaceRole::Iris
+                        | forge_assets::SurfaceRole::EyeCorneaCatchlight
+                        | forge_assets::SurfaceRole::Detail
+                ) {
+                    continue;
+                }
+                for (vi, &p) in sm.base_positions.iter().enumerate() {
+                    if already_bound.contains(&(smi, vi)) {
+                        continue;
+                    }
+                    // Skip vertices dominated by head, hands, or feet
+                    let joints = sm.skin_joints[vi];
+                    let weights = sm.skin_weights[vi];
+                    let excl_w: f32 = (0..4)
+                        .filter(|&k| excluded_bones.contains(&(joints[k] as usize)))
+                        .map(|k| weights[k])
+                        .sum();
+                    if excl_w > 0.25 {
+                        continue;
+                    }
+                    let mut best_zi = 0usize;
+                    let mut best_w = 0.0f32;
+                    for &(zi, center, rad) in &probes {
+                        let d2 = p.distance_squared(center);
+                        let r2 = rad * rad;
+                        if d2 < r2 {
+                            let u = 1.0 - (d2 / r2);
+                            let w = u * u;
+                            if w > best_w {
+                                best_w = w;
+                                best_zi = zi;
+                            }
+                        }
+                    }
+                    if best_w > 0.08 {
+                        already_bound.insert((smi, vi));
+                        self.skin_bindings.push(TetSkinBinding {
+                            submesh_idx: smi,
+                            vertex_idx: vi,
+                            zone_idx: best_zi,
+                            weight: best_w.clamp(0.0, 1.0),
+                        });
+                    }
                 }
             }
         }
@@ -1030,6 +1259,27 @@ impl TetFem240HzSolver {
         let mut cnt = 0u32;
         for name in sample_names {
             if let Some(bi) = skel.find(name) {
+                let ang = pose.local_rot[bi].angle_between(skel.bones[bi].rest_local_rot);
+                if ang.is_finite() {
+                    sum_rad += ang.abs();
+                    cnt += 1;
+                }
+            }
+        }
+        if cnt == 0 {
+            let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+            for bi in [
+                rig.l_thigh,
+                rig.r_thigh,
+                rig.l_shin,
+                rig.r_shin,
+                rig.l_upper_arm,
+                rig.r_upper_arm,
+                rig.spine,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 let ang = pose.local_rot[bi].angle_between(skel.bones[bi].rest_local_rot);
                 if ang.is_finite() {
                     sum_rad += ang.abs();

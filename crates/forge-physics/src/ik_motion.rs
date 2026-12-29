@@ -1843,6 +1843,434 @@ impl MotionAndIKSolver {
             right_grounded,
         };
     }
+
+    /// Universal rig-agnostic procedural motion evaluator for ALL non-Alet humanoid rigs
+    /// (Endfield `Bip001_*`, Silver Palace UE5 `pelvis`/`spine_01`/`thigh_l`, VRM 1.0, Mixamo,
+    /// and custom catalog characters) so built-in showcase/jog/jump/whip/squat/idle clips drive
+    /// real clothing chains, soft-tissue 240 Hz jiggle, and 3D TetFEM on EVERY character!
+    pub fn evaluate_universal_procedural_pose(
+        &mut self,
+        actor: &ForgeActor,
+        rig: &crate::rig_resolver::UniversalRigMap,
+        pose: &mut PoseBuffer,
+        clip: MotionClipId,
+        t: f32,
+        allow_arm_relax: bool,
+    ) {
+        pose.reset_to_rest(actor);
+        if !rig.is_humanoid() {
+            pose.recompute_world(actor);
+            return;
+        }
+        let skel = &actor.skeleton;
+        let (char_left, char_fwd) = rig.char_axes(actor);
+        let pitch_ax = Vec3::Y.cross(char_fwd).normalize_or_zero();
+        let pitch_ax = if pitch_ax.length_squared() > 1e-6 {
+            pitch_ax
+        } else {
+            char_left
+        };
+        let u_rot = |pitch_deg: f32, roll_deg: f32, yaw_deg: f32| -> Quat {
+            Quat::from_axis_angle(Vec3::Y, yaw_deg.to_radians())
+                * Quat::from_axis_angle(char_fwd, roll_deg.to_radians())
+                * Quat::from_axis_angle(pitch_ax, pitch_deg.to_radians())
+        };
+        let u_vec = |left_m: f32, up_m: f32, fwd_m: f32| -> Vec3 {
+            char_left * left_m + Vec3::Y * up_m + char_fwd * fwd_m
+        };
+        // Exact parent-rest-frame similarity transform: works identically on UE5, Bip001, and VRM!
+        let apply_bone_delta = |pose: &mut PoseBuffer, bi_opt: Option<usize>, world_dq: Quat| {
+            let Some(bi) = bi_opt else {
+                return;
+            };
+            if world_dq.angle_between(Quat::IDENTITY) < 1e-5 {
+                return;
+            }
+            let p_rest_rot = skel.bones[bi]
+                .parent
+                .map(|p| skel.bones[p].rest_world_rot)
+                .unwrap_or(Quat::IDENTITY);
+            let local_dq = (p_rest_rot.inverse() * world_dq * p_rest_rot).normalize();
+            pose.local_rot[bi] = (local_dq * pose.local_rot[bi]).normalize();
+        };
+        let apply_pelvis_shift = |pose: &mut PoseBuffer, hips_bi: usize, world_off: Vec3| {
+            if world_off.length_squared() < 1e-10 {
+                return;
+            }
+            let (p_rest_rot, p_scale) = skel.bones[hips_bi]
+                .parent
+                .map(|p| {
+                    let s = skel.bones[p]
+                        .rest_world_mat
+                        .x_axis
+                        .truncate()
+                        .length()
+                        .max(1e-4);
+                    (skel.bones[p].rest_world_rot, s)
+                })
+                .unwrap_or((Quat::IDENTITY, 1.0));
+            let local_off = (p_rest_rot.inverse() * world_off) / p_scale;
+            if local_off.is_finite() {
+                pose.local_pos[hips_bi] = skel.bones[hips_bi].rest_local_pos + local_off;
+            }
+        };
+
+        let h_scale = (actor.height().clamp(0.9, 2.2) / 1.62).clamp(0.6, 1.35);
+
+        let mut pelvis_off = Vec3::ZERO;
+        let (mut pel_pitch, mut pel_roll, mut pel_yaw) = (0.0f32, 0.0f32, 0.0f32);
+        let (mut sp_pitch, mut sp_roll, mut sp_yaw) = (0.8f32, 0.0f32, 0.0f32);
+        let (mut head_pitch, mut head_yaw) = (0.0f32, 0.0f32);
+        let (mut l_hip_pitch, mut r_hip_pitch) = (0.0f32, 0.0f32);
+        let (mut l_knee_bend, mut r_knee_bend) = (0.0f32, 0.0f32);
+        let (mut l_arm_swing, mut r_arm_swing) = (0.0f32, 0.0f32);
+        let (mut l_elbow_bend, mut r_elbow_bend) = (10.0f32, 10.0f32);
+        let mut air_y = 0.0f32;
+
+        // Subtle breathing baseline on every clip
+        let breath = (2.0 * PI * (2.0 / ForgeRanges::CLIP_DURATION_SEC) * t).sin();
+        sp_pitch += -1.0 * breath;
+        pelvis_off += u_vec(0.0, 0.0025 * h_scale * breath, 0.0);
+
+        let add_jog = |w: f32,
+                       tj: f32,
+                       pelvis_off: &mut Vec3,
+                       pel_roll: &mut f32,
+                       pel_yaw: &mut f32,
+                       sp_pitch: &mut f32,
+                       sp_yaw: &mut f32,
+                       head_pitch: &mut f32,
+                       l_hip_pitch: &mut f32,
+                       r_hip_pitch: &mut f32,
+                       l_knee_bend: &mut f32,
+                       r_knee_bend: &mut f32,
+                       l_arm_swing: &mut f32,
+                       r_arm_swing: &mut f32,
+                       l_elbow_bend: &mut f32,
+                       r_elbow_bend: &mut f32| {
+            let ph = 2.0 * PI * (6.0 / ForgeRanges::CLIP_DURATION_SEC) * tj;
+            let bounce = (-0.018 + 0.028 * (2.0 * ph - 0.55).sin()) * h_scale;
+            *pelvis_off += u_vec(0.018 * h_scale * ph.sin(), bounce, 0.010 * h_scale) * w;
+            *pel_roll += w * 4.5 * ph.sin();
+            *pel_yaw += w * 8.0 * ph.cos();
+            *sp_yaw += w * (-12.0 * ph.cos());
+            *sp_pitch += w * (5.5 + 1.8 * (2.0 * ph).sin());
+            *head_pitch += w * (-3.0);
+
+            let s_l = ph.sin();
+            let s_r = -s_l;
+            // Negative thigh pitch swings thigh forward; positive knee bend flexes calf backward!
+            *l_hip_pitch += w * (-28.0 * s_l);
+            *r_hip_pitch += w * (-28.0 * s_r);
+            *l_knee_bend += w * (10.0 + 38.0 * s_l.max(0.0) + 12.0 * (-s_l).max(0.0));
+            *r_knee_bend += w * (10.0 + 38.0 * s_r.max(0.0) + 12.0 * (-s_r).max(0.0));
+            // Counter-swing arms
+            *l_arm_swing += w * (-26.0 * s_r);
+            *r_arm_swing += w * (-26.0 * s_l);
+            *l_elbow_bend += w * 38.0;
+            *r_elbow_bend += w * 38.0;
+        };
+
+        let add_jump = |tj: f32,
+                        pelvis_off: &mut Vec3,
+                        pel_pitch: &mut f32,
+                        sp_pitch: &mut f32,
+                        head_pitch: &mut f32,
+                        l_hip_pitch: &mut f32,
+                        r_hip_pitch: &mut f32,
+                        l_knee_bend: &mut f32,
+                        r_knee_bend: &mut f32,
+                        l_arm_swing: &mut f32,
+                        r_arm_swing: &mut f32,
+                        l_elbow_bend: &mut f32,
+                        r_elbow_bend: &mut f32,
+                        air_y: &mut f32| {
+            let cyc = tj.rem_euclid(1.50);
+            const T_CROUCH: f32 = 0.36;
+            const T_AIR: f32 = 0.38;
+            const T_LAND: f32 = 0.76;
+            const G: f32 = 9.81;
+            let v0 = 0.5 * G * T_AIR;
+            if cyc < T_CROUCH {
+                let u = cyc / T_CROUCH;
+                let zj = (T_CROUCH * v0 * (u * u * u - u * u) - 0.045 * (PI * u).sin().powi(2))
+                    * h_scale;
+                let cr2 = ((-zj / (0.145 * h_scale)).max(0.0)).powi(2).min(1.0);
+                *pelvis_off += u_vec(0.0, zj, -0.055 * h_scale * cr2);
+                *pel_pitch += 12.0 * cr2;
+                *sp_pitch += 14.0 * cr2;
+                *head_pitch += -8.0 * cr2;
+                *l_hip_pitch += -34.0 * cr2;
+                *r_hip_pitch += -34.0 * cr2;
+                *l_knee_bend += 58.0 * cr2;
+                *r_knee_bend += 58.0 * cr2;
+                *l_arm_swing += 18.0 * cr2;
+                *r_arm_swing += 18.0 * cr2;
+            } else if cyc < T_CROUCH + T_AIR {
+                let tau = cyc - T_CROUCH;
+                let u_air = (tau / T_AIR).clamp(0.0, 1.0);
+                let zj = (v0 * tau - 0.5 * G * tau * tau) * h_scale;
+                let arc = (PI * u_air).sin().powi(2);
+                *air_y = zj.max(0.0);
+                *pelvis_off += u_vec(0.0, zj, 0.0);
+                *pel_pitch += -4.0 * arc;
+                *sp_pitch += -6.0 * arc;
+                *l_hip_pitch += -22.0 * arc;
+                *r_hip_pitch += -22.0 * arc;
+                *l_knee_bend += 46.0 * arc;
+                *r_knee_bend += 46.0 * arc;
+                *l_arm_swing += -36.0 * arc;
+                *r_arm_swing += -36.0 * arc;
+                *l_elbow_bend += 24.0 * arc;
+                *r_elbow_bend += 24.0 * arc;
+            } else {
+                let u = ((cyc - (T_CROUCH + T_AIR)) / T_LAND).clamp(0.0, 1.0);
+                let om = 1.0 - u;
+                let zj = (-v0 * T_LAND * u * (om * om * om)) * h_scale;
+                let imp2 = ((-zj / (0.150 * h_scale)).max(0.0)).powi(2).min(1.0);
+                *pelvis_off += u_vec(0.0, zj, -0.055 * h_scale * imp2);
+                *pel_pitch += 12.0 * imp2;
+                *sp_pitch += 14.0 * imp2;
+                *head_pitch += -7.0 * imp2;
+                *l_hip_pitch += -34.0 * imp2;
+                *r_hip_pitch += -34.0 * imp2;
+                *l_knee_bend += 58.0 * imp2;
+                *r_knee_bend += 58.0 * imp2;
+            }
+        };
+
+        let add_whip = |w: f32,
+                        tw: f32,
+                        pelvis_off: &mut Vec3,
+                        pel_roll: &mut f32,
+                        pel_yaw: &mut f32,
+                        sp_roll: &mut f32,
+                        sp_yaw: &mut f32,
+                        head_yaw: &mut f32,
+                        l_hip_pitch: &mut f32,
+                        r_hip_pitch: &mut f32,
+                        l_knee_bend: &mut f32,
+                        r_knee_bend: &mut f32| {
+            let ph = 2.0 * PI * (9.0 / ForgeRanges::CLIP_DURATION_SEC) * tw;
+            let sw = ph.sin();
+            *pelvis_off +=
+                u_vec(0.058 * h_scale * sw, (-0.014 + 0.010 * (2.0 * ph).cos()) * h_scale, 0.0) * w;
+            *pel_roll += w * 9.0 * sw;
+            *pel_yaw += w * 18.0 * (ph + 0.30).sin();
+            *sp_yaw += w * (-22.0 * (ph + 0.08).sin());
+            *sp_roll += w * (-7.0 * sw);
+            *head_yaw += w * (10.0 * (ph + 0.08).sin());
+            *l_hip_pitch += w * (-6.0 * sw);
+            *r_hip_pitch += w * (6.0 * sw);
+            *l_knee_bend += w * (8.0 + 6.0 * sw.max(0.0));
+            *r_knee_bend += w * (8.0 + 6.0 * (-sw).max(0.0));
+        };
+
+        match clip {
+            MotionClipId::IdleBreath | MotionClipId::ImpulseStress => {
+                let sway = (2.0 * PI * (1.0 / ForgeRanges::CLIP_DURATION_SEC) * t).sin();
+                pelvis_off += u_vec(0.012 * h_scale * sway, 0.0, 0.0);
+                pel_roll += 1.6 * sway;
+                sp_roll += -1.4 * sway;
+                head_yaw += 2.2 * sway;
+            }
+            MotionClipId::Jogging => add_jog(
+                1.0,
+                t,
+                &mut pelvis_off,
+                &mut pel_roll,
+                &mut pel_yaw,
+                &mut sp_pitch,
+                &mut sp_yaw,
+                &mut head_pitch,
+                &mut l_hip_pitch,
+                &mut r_hip_pitch,
+                &mut l_knee_bend,
+                &mut r_knee_bend,
+                &mut l_arm_swing,
+                &mut r_arm_swing,
+                &mut l_elbow_bend,
+                &mut r_elbow_bend,
+            ),
+            MotionClipId::JumpLand => add_jump(
+                t,
+                &mut pelvis_off,
+                &mut pel_pitch,
+                &mut sp_pitch,
+                &mut head_pitch,
+                &mut l_hip_pitch,
+                &mut r_hip_pitch,
+                &mut l_knee_bend,
+                &mut r_knee_bend,
+                &mut l_arm_swing,
+                &mut r_arm_swing,
+                &mut l_elbow_bend,
+                &mut r_elbow_bend,
+                &mut air_y,
+            ),
+            MotionClipId::HipWhip => add_whip(
+                1.0,
+                t,
+                &mut pelvis_off,
+                &mut pel_roll,
+                &mut pel_yaw,
+                &mut sp_roll,
+                &mut sp_yaw,
+                &mut head_yaw,
+                &mut l_hip_pitch,
+                &mut r_hip_pitch,
+                &mut l_knee_bend,
+                &mut r_knee_bend,
+            ),
+            MotionClipId::DeepSquat => {
+                let s = (0.5 - 0.5 * (2.0 * PI * (3.0 / ForgeRanges::CLIP_DURATION_SEC) * t).cos())
+                    .powf(1.25);
+                pelvis_off += u_vec(0.0, -0.18 * h_scale * s, -0.06 * h_scale * s);
+                pel_pitch += 12.0 * s;
+                sp_pitch += 14.0 * s;
+                head_pitch += -9.0 * s;
+                l_hip_pitch += -48.0 * s;
+                r_hip_pitch += -48.0 * s;
+                l_knee_bend += 82.0 * s;
+                r_knee_bend += 82.0 * s;
+                l_arm_swing += -40.0 * s;
+                r_arm_swing += -40.0 * s;
+            }
+            MotionClipId::FullShowcase => {
+                let lt = t.rem_euclid(ForgeRanges::CLIP_DURATION_SEC);
+                let w_j = smoothstep01(0.36, 0.56, lt) * (1.0 - smoothstep01(1.52, 1.72, lt));
+                if w_j > 1e-4 {
+                    add_jog(
+                        w_j,
+                        lt - 0.38,
+                        &mut pelvis_off,
+                        &mut pel_roll,
+                        &mut pel_yaw,
+                        &mut sp_pitch,
+                        &mut sp_yaw,
+                        &mut head_pitch,
+                        &mut l_hip_pitch,
+                        &mut r_hip_pitch,
+                        &mut l_knee_bend,
+                        &mut r_knee_bend,
+                        &mut l_arm_swing,
+                        &mut r_arm_swing,
+                        &mut l_elbow_bend,
+                        &mut r_elbow_bend,
+                    );
+                }
+                if (1.72..3.22).contains(&lt) {
+                    add_jump(
+                        lt - 1.72,
+                        &mut pelvis_off,
+                        &mut pel_pitch,
+                        &mut sp_pitch,
+                        &mut head_pitch,
+                        &mut l_hip_pitch,
+                        &mut r_hip_pitch,
+                        &mut l_knee_bend,
+                        &mut r_knee_bend,
+                        &mut l_arm_swing,
+                        &mut r_arm_swing,
+                        &mut l_elbow_bend,
+                        &mut r_elbow_bend,
+                        &mut air_y,
+                    );
+                }
+                let w_w = smoothstep01(3.22, 3.40, lt) * (1.0 - smoothstep01(3.90, 4.10, lt));
+                if w_w > 1e-4 {
+                    add_whip(
+                        w_w,
+                        lt - 3.22,
+                        &mut pelvis_off,
+                        &mut pel_roll,
+                        &mut pel_yaw,
+                        &mut sp_roll,
+                        &mut sp_yaw,
+                        &mut head_yaw,
+                        &mut l_hip_pitch,
+                        &mut r_hip_pitch,
+                        &mut l_knee_bend,
+                        &mut r_knee_bend,
+                    );
+                }
+            }
+        }
+
+        // 1. Pelvis, Spine, Chest, Neck, Head
+        if let Some(hips_bi) = rig.hips {
+            apply_pelvis_shift(pose, hips_bi, pelvis_off);
+            apply_bone_delta(pose, Some(hips_bi), u_rot(pel_pitch, pel_roll, pel_yaw));
+        }
+        let has_distinct_chest = rig.chest.is_some() && rig.chest != rig.spine;
+        if has_distinct_chest {
+            apply_bone_delta(pose, rig.spine, u_rot(sp_pitch * 0.45, sp_roll * 0.45, sp_yaw * 0.45));
+            apply_bone_delta(pose, rig.chest, u_rot(sp_pitch * 0.55, sp_roll * 0.55, sp_yaw * 0.55));
+        } else {
+            apply_bone_delta(pose, rig.spine.or(rig.chest), u_rot(sp_pitch, sp_roll, sp_yaw));
+        }
+        apply_bone_delta(pose, rig.neck, u_rot(head_pitch * 0.4, 0.0, head_yaw * 0.4));
+        apply_bone_delta(pose, rig.head, u_rot(head_pitch * 0.6, 0.0, head_yaw * 0.6));
+
+        // 2. Legs (counter-rotate thighs against pelvis pitch/roll so stance stays upright)
+        apply_bone_delta(
+            pose,
+            rig.l_thigh,
+            u_rot(l_hip_pitch - pel_pitch * 0.75, -pel_roll * 0.65, -pel_yaw * 0.45),
+        );
+        apply_bone_delta(
+            pose,
+            rig.r_thigh,
+            u_rot(r_hip_pitch - pel_pitch * 0.75, -pel_roll * 0.65, -pel_yaw * 0.45),
+        );
+        apply_bone_delta(pose, rig.l_shin, u_rot(l_knee_bend, 0.0, 0.0));
+        apply_bone_delta(pose, rig.r_shin, u_rot(r_knee_bend, 0.0, 0.0));
+        apply_bone_delta(pose, rig.l_foot, u_rot(-(l_hip_pitch + l_knee_bend) * 0.65, 0.0, 0.0));
+        apply_bone_delta(pose, rig.r_foot, u_rot(-(r_hip_pitch + r_knee_bend) * 0.65, 0.0, 0.0));
+
+        // 3. Arms (natural T-pose/A-pose relaxation + dynamic swing)
+        if allow_arm_relax {
+            for (ua_opt, fa_opt, swing_deg, elbow_deg) in [
+                (rig.l_upper_arm, rig.l_forearm, l_arm_swing, l_elbow_bend),
+                (rig.r_upper_arm, rig.r_forearm, r_arm_swing, r_elbow_bend),
+            ] {
+                if let (Some(ua), Some(fa)) = (ua_opt, fa_opt) {
+                    let arm_dir = (skel.bones[fa].rest_world_pos - skel.bones[ua].rest_world_pos)
+                        .normalize_or_zero();
+                    let mut q_ua = u_rot(swing_deg, 0.0, 0.0);
+                    if arm_dir.length_squared() > 0.5 && arm_dir.y > -0.58 {
+                        let down_ax = arm_dir.cross(Vec3::NEG_Y).normalize_or_zero();
+                        if down_ax.length_squared() > 0.25 {
+                            let relax_deg = ((-0.68 - arm_dir.y).clamp(0.0, 0.75) * 48.0).min(38.0);
+                            q_ua = (q_ua * Quat::from_axis_angle(down_ax, relax_deg.to_radians()))
+                                .normalize();
+                        }
+                    }
+                    apply_bone_delta(pose, Some(ua), q_ua);
+                    // Bend elbow naturally forward (`-pitch` lifts forearm forward/up)
+                    apply_bone_delta(pose, Some(fa), u_rot(-elbow_deg, 0.0, 0.0));
+                }
+            }
+        }
+
+        // 4. Floor contact compensation: keep feet above floor on crouch/squat/jog while preserving jump arc!
+        pose.recompute_world(actor);
+        if let (Some(hips_bi), Some(lf), Some(rf)) = (rig.hips, rig.l_foot, rig.r_foot) {
+            let rest_min_y = skel.bones[lf]
+                .rest_world_pos
+                .y
+                .min(skel.bones[rf].rest_world_pos.y);
+            let cur_min_y =
+                (pose.world_pos(lf).y - pose.root_y_offset).min(pose.world_pos(rf).y - pose.root_y_offset);
+            let desired_min_y = rest_min_y + air_y;
+            let corr_y = desired_min_y - cur_min_y;
+            if corr_y.abs() > 1e-4 && corr_y.is_finite() {
+                let adj = pelvis_off + Vec3::Y * corr_y.clamp(-0.35 * h_scale, 0.45 * h_scale);
+                apply_pelvis_shift(pose, hips_bi, adj);
+                pose.recompute_world(actor);
+            }
+        }
+    }
 }
 
 /// Andrew's monotone chain 2D convex hull (CCW order) for exact ground support polygon.

@@ -39,6 +39,7 @@ pub struct SimulationEngine {
     pub actor: ForgeActor,
     pub pose: PoseBuffer,
     pub deformed: Vec<DeformedSubMesh>,
+    pub universal_rig: crate::rig_resolver::UniversalRigMap,
     pub motion_ik: MotionAndIKSolver,
     pub soft_tissue: SoftTissue240HzSolver,
     pub tet_fem: TetFem240HzSolver,
@@ -80,6 +81,7 @@ impl SimulationEngine {
             def.update_morphs(sm, doc.body.enabled, &doc.body.channels, &[]);
         }
 
+        let universal_rig = crate::rig_resolver::UniversalRigMap::resolve(&actor);
         let mut motion_ik = MotionAndIKSolver::default();
         motion_ik.bind(&actor);
         if motion_ik.has_rig {
@@ -120,6 +122,7 @@ impl SimulationEngine {
             actor,
             pose,
             deformed,
+            universal_rig,
             motion_ik,
             soft_tissue,
             tet_fem,
@@ -647,6 +650,24 @@ impl SimulationEngine {
             pose.recompute_world(&self.actor);
             self.retarget_metrics =
                 self.compute_builtin_weapon_socket(pose, doc.timeline.weapon_prop.as_deref());
+        } else if self.universal_rig.is_humanoid() {
+            let allow_arm_relax = doc.timeline.weapon_prop.is_none() && doc.bone_overrides.is_empty();
+            self.motion_ik.evaluate_universal_procedural_pose(
+                &self.actor,
+                &self.universal_rig,
+                pose,
+                doc.timeline.clip,
+                clip_time,
+                allow_arm_relax,
+            );
+            if !doc.bone_overrides.is_empty() {
+                self.apply_bone_overrides_into(doc, pose);
+            }
+            self.vtuber
+                .apply_eye_bone_gaze(&self.actor, pose, &doc.vtuber, false);
+            pose.recompute_world(&self.actor);
+            self.retarget_metrics =
+                self.compute_builtin_weapon_socket(pose, doc.timeline.weapon_prop.as_deref());
         } else {
             pose.reset_to_rest(&self.actor);
             self.apply_bone_overrides_into(doc, pose);
@@ -787,7 +808,7 @@ impl SimulationEngine {
                         % ForgeRanges::TOTAL_FRAMES;
                 }
                 self.evaluate_active_motion(doc);
-            } else if self.motion_ik.has_rig {
+            } else if self.motion_ik.has_rig || self.universal_rig.is_humanoid() {
                 if !doc.timeline.paused {
                     if let Some(strength) = self.motion_ik.step_time(
                         dt,

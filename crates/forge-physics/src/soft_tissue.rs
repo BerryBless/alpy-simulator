@@ -141,7 +141,9 @@ impl SoftTissue240HzSolver {
         // Universal Tier 1 + Tier 2 soft-tissue binding for ALL non-Alet rigs (Silver Palace UE5,
         // Endfield Bip001, VRM 1.0, Mixamo, Catalog GLB/FBX/Blend) without altering Alet's exact 20 nodes!
         if self.nodes.is_empty() {
-            // Tier 1: Auto-discover real anatomical jiggle/soft bones on the skeleton
+            // Tier 1: Auto-discover real anatomical jiggle/soft bones on the skeleton (max 4 per zone
+            // so rich breast/thigh chains never starve the remaining anatomical zones out of 24 slots!)
+            let mut tier1_per_reg = [0usize; 5];
             for (bi, b) in skel.bones.iter().enumerate() {
                 if self.nodes.len() >= 16 || !b.is_skinned {
                     continue;
@@ -152,8 +154,20 @@ impl SoftTissue240HzSolver {
                     || low.starts_with("ik_")
                     || low.starts_with("wp_")
                     || low.starts_with("cm_")
+                    || low.starts_with("fixed_")
+                    || low.starts_with("rbf_")
                     || low.contains("face")
                     || low.contains("cheek")
+                    || low.contains("button")
+                    || low.contains("daizi")
+                    || low.contains("bowknot")
+                    || low.contains("ribbon")
+                    || low.contains("cloth")
+                    || low.contains("strap")
+                    || low.contains("chain")
+                    || low.contains("lace")
+                    || low.contains("frill")
+                    || low.contains("tassel")
                 {
                     continue;
                 }
@@ -164,6 +178,8 @@ impl SoftTissue240HzSolver {
                         || low.contains("boob")
                         || low.contains("mune")
                         || low.contains("oppai")
+                        || low.starts_with("dyn_chest")
+                        || low.starts_with("chestup")
                         || (low.starts_with("chest_")
                             && (low.ends_with("_l") || low.ends_with("_r")))
                     {
@@ -171,7 +187,8 @@ impl SoftTissue240HzSolver {
                     } else if low.contains("butt")
                         || low.contains("glute")
                         || low.contains("shiri")
-                        || (low.contains("dyn_body_thigh") && low.contains("bck"))
+                        || ((low.contains("dyn_body_thigh") || low.contains("body_thigh"))
+                            && low.contains("bck"))
                     {
                         Some((1, 5.8, 0.27, [0.011, 0.018, 0.014], 0.0030, 0.06, 0.130))
                     } else if low.contains("belly")
@@ -181,6 +198,7 @@ impl SoftTissue240HzSolver {
                     {
                         Some((2, 6.0, 0.34, [0.007, 0.012, 0.011], 0.0018, 0.04, 0.110))
                     } else if low.contains("dyn_body_thigh")
+                        || low.contains("body_thigh")
                         || low.contains("thighfat")
                         || low.contains("thigh_jiggle")
                     {
@@ -194,6 +212,10 @@ impl SoftTissue240HzSolver {
                         None
                     };
                 if let Some((reg, freq, damp, max_d, sag, sq, rad)) = reg_params {
+                    if tier1_per_reg[reg] >= 4 {
+                        continue;
+                    }
+                    tier1_per_reg[reg] += 1;
                     let wp = pose.world_pos(bi);
                     self.nodes.push(SoftNode {
                         bone_name: b.name.clone(),
@@ -221,9 +243,14 @@ impl SoftTissue240HzSolver {
             }
 
             // Tier 2: Synthesize lightweight surface-anchored virtual soft nodes for any uncovered
-            // anatomical zone (0=breast, 1=butt, 2=belly, 3=thigh, 4=arm) so EVERY character
-            // (including VRM/Endfield/Mixamo/unskinned catalog models) responds to `[2] 찌르기`!
+            // anatomical zone (0=breast, 1=butt, 2=belly, 3=thigh, 4=arm) oriented cleanly by the
+            // rig's true `(char_left, char_forward)` heading so EVERY character (facing +Z or -Z!)
+            // responds to live motion inertia, shockwaves, and `[2] 찌르기`!
             let rig = UniversalRigMap::resolve(actor);
+            let (char_left, char_fwd) = rig.char_axes(actor);
+            let char_off = |left_m: f32, up_m: f32, fwd_m: f32| -> Vec3 {
+                char_left * left_m + Vec3::Y * up_m + char_fwd * fwd_m
+            };
             let h = actor.height().clamp(0.8, 2.4);
             let s = h / 1.62;
             let cx = 0.5 * (actor.bounds_min.x + actor.bounds_max.x);
@@ -283,7 +310,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Breast_L",
                     anchor,
-                    base + Vec3::new(0.085 * s, 0.03 * s, 0.115 * s),
+                    base + char_off(0.085 * s, 0.03 * s, 0.115 * s),
                     0,
                     4.4,
                     0.23,
@@ -295,7 +322,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Breast_R",
                     anchor,
-                    base + Vec3::new(-0.085 * s, 0.03 * s, 0.115 * s),
+                    base + char_off(-0.085 * s, 0.03 * s, 0.115 * s),
                     0,
                     4.4,
                     0.23,
@@ -313,7 +340,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Butt_L",
                     anchor,
-                    base + Vec3::new(0.090 * s, -0.04 * s, -0.115 * s),
+                    base + char_off(0.090 * s, -0.04 * s, -0.115 * s),
                     1,
                     5.6,
                     0.26,
@@ -325,7 +352,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Butt_R",
                     anchor,
-                    base + Vec3::new(-0.090 * s, -0.04 * s, -0.115 * s),
+                    base + char_off(-0.090 * s, -0.04 * s, -0.115 * s),
                     1,
                     5.6,
                     0.26,
@@ -343,7 +370,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Belly",
                     anchor,
-                    base + Vec3::new(0.0, 0.01 * s, 0.095 * s),
+                    base + char_off(0.0, 0.01 * s, 0.095 * s),
                     2,
                     6.0,
                     0.34,
@@ -361,7 +388,7 @@ impl SoftTissue240HzSolver {
                             .map(|k| pt.lerp(pose.world_pos(k), 0.35))
                             .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
                     })
-                    .unwrap_or(Vec3::new(cx + 0.095 * s, y0 + 0.42 * h, cz));
+                    .unwrap_or(Vec3::new(cx, y0 + 0.42 * h, cz) + char_off(0.095 * s, 0.0, 0.0));
                 let r_base = rig
                     .r_thigh
                     .map(|b| {
@@ -370,12 +397,12 @@ impl SoftTissue240HzSolver {
                             .map(|k| pt.lerp(pose.world_pos(k), 0.35))
                             .unwrap_or(pt + Vec3::new(0.0, -0.15 * s, 0.0))
                     })
-                    .unwrap_or(Vec3::new(cx - 0.095 * s, y0 + 0.42 * h, cz));
+                    .unwrap_or(Vec3::new(cx, y0 + 0.42 * h, cz) + char_off(-0.095 * s, 0.0, 0.0));
                 push_virtual(
                     &mut self.nodes,
                     "Virtual_Thigh_L",
                     rig.l_thigh,
-                    l_base + Vec3::new(0.03 * s, 0.0, 0.045 * s),
+                    l_base + char_off(0.03 * s, 0.0, 0.045 * s),
                     3,
                     7.0,
                     0.33,
@@ -387,7 +414,7 @@ impl SoftTissue240HzSolver {
                     &mut self.nodes,
                     "Virtual_Thigh_R",
                     rig.r_thigh,
-                    r_base + Vec3::new(-0.03 * s, 0.0, 0.045 * s),
+                    r_base + char_off(-0.03 * s, 0.0, 0.045 * s),
                     3,
                     7.0,
                     0.33,
@@ -402,7 +429,7 @@ impl SoftTissue240HzSolver {
                         &mut self.nodes,
                         "Virtual_Arm_L",
                         Some(la),
-                        pose.world_pos(la) + Vec3::new(0.06 * s, -0.04 * s, 0.0),
+                        pose.world_pos(la) + char_off(0.06 * s, -0.04 * s, 0.0),
                         4,
                         8.2,
                         0.38,
@@ -416,7 +443,7 @@ impl SoftTissue240HzSolver {
                         &mut self.nodes,
                         "Virtual_Arm_R",
                         Some(ra),
-                        pose.world_pos(ra) + Vec3::new(-0.06 * s, -0.04 * s, 0.0),
+                        pose.world_pos(ra) + char_off(-0.06 * s, -0.04 * s, 0.0),
                         4,
                         8.2,
                         0.38,
@@ -529,7 +556,7 @@ impl SoftTissue240HzSolver {
                     }
                 }
                 if total_d.length_squared() > 1e-12 && total_d.is_finite() {
-                    *vp += total_d;
+                    *vp += total_d.clamp_length_max(0.025);
                 }
             }
         }

@@ -2237,4 +2237,105 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn universal_cloth_and_body_physics_across_all_rigs() {
+        let presets = [
+            ("alet_default", "Alet FBX", false),
+            ("endfield_xaihi", "Endfield Xaihi", true),
+            ("endfield_laevat", "Endfield Laevat", true),
+            ("silver_palace_faessy", "Silver Palace Faessy", true),
+            ("silver_palace_alf", "Silver Palace Alf", true),
+            ("beacon_vrm", "Beacon VRM1", false),
+        ];
+
+        for (id, label, expect_cloth_chains) in presets {
+            let actor = load_actor_by_id_or_path(id)
+                .unwrap_or_else(|e| panic!("failed to load {label} ({id}): {e}"));
+            let mut doc = ForgeDocument::default();
+            doc.timeline.motion_enabled = true;
+            doc.timeline.paused = false;
+            doc.timeline.clip = MotionClipId::Jogging;
+            doc.soft_tissue.apply_preset(SoftPhysicsPreset::Realistic);
+            doc.hair.enabled = true;
+            doc.hair.wind_strength = 1.6;
+            let mut eng = SimulationEngine::new(actor, &doc);
+
+            // 1. Body soft-tissue & 3D TetFEM bindings must cover ALL 5 zones & bind real mesh vertices!
+            assert!(
+                eng.soft_tissue.nodes.len() >= 7,
+                "{label}: expected >= 7 soft-tissue nodes, got {}",
+                eng.soft_tissue.nodes.len()
+            );
+            assert_eq!(eng.tet_fem.telemetry.zone_count, 5, "{label}: 5 TetFEM zones");
+            assert_eq!(eng.tet_fem.telemetry.tetra_count, 1600, "{label}: 1600 tets");
+            assert!(
+                eng.tet_fem.telemetry.bound_skin_vertex_count >= 500,
+                "{label}: expected >= 500 TetFEM bound skin+cloth vertices, got {}",
+                eng.tet_fem.telemetry.bound_skin_vertex_count
+            );
+
+            // 2. Clothed Endfield & Silver Palace rigs must bind real dynamic cloth chains (skirt/cape/ribbon/sleeve)!
+            if expect_cloth_chains {
+                assert!(
+                    eng.hair_sim.cloth_chain_count() >= 4,
+                    "{label}: expected >= 4 dynamic cloth chains, got {} (hair={})",
+                    eng.hair_sim.cloth_chain_count(),
+                    eng.hair_sim.hair_chain_count()
+                );
+            }
+
+            let hips_bi = eng.universal_rig.hips.expect("hips bone");
+            let hips_y0 = eng.pose.world_pos(hips_bi).y;
+            let mut hips_y_span = 0.0f32;
+            let mut hips_y_min = hips_y0;
+            let mut hips_y_max = hips_y0;
+
+            for _ in 0..45 {
+                eng.step(&mut doc, 1.0 / 60.0);
+                let hy = eng.pose.world_pos(hips_bi).y;
+                hips_y_min = hips_y_min.min(hy);
+                hips_y_max = hips_y_max.max(hy);
+                hips_y_span = hips_y_max - hips_y_min;
+            }
+
+            // 3. Universal procedural Jogging must actually animate hips, driving body + cloth inertia!
+            assert!(
+                hips_y_span > 0.010,
+                "{label}: procedural Jogging barely moved hips ({:.2} mm)",
+                hips_y_span * 1000.0
+            );
+            let soft_peak = eng
+                .soft_tissue
+                .telemetry
+                .peak_disp_mm
+                .iter()
+                .copied()
+                .fold(0.0f32, f32::max);
+            assert!(
+                soft_peak > 1.5,
+                "{label}: 240 Hz soft-tissue barely jiggled during Jogging ({soft_peak:.2} mm)"
+            );
+            assert_eq!(eng.tet_fem.telemetry.inversion_count, 0, "{label}: TetFEM inversion!");
+            assert!(
+                eng.tet_fem.telemetry.max_vol_err_pct < 2.0,
+                "{label}: TetFEM volume err {:.3}%",
+                eng.tet_fem.telemetry.max_vol_err_pct
+            );
+            assert!(
+                eng.tet_fem.telemetry.max_disp_mm > 0.5,
+                "{label}: TetFEM dermal disp too small ({:.2} mm)",
+                eng.tet_fem.telemetry.max_disp_mm
+            );
+            if eng.hair_sim.chain_count() > 0 {
+                assert!(
+                    eng.hair_sim.max_sway_deg > 1.0,
+                    "{label}: hair/cloth chains barely swayed ({:.2} deg)",
+                    eng.hair_sim.max_sway_deg
+                );
+            }
+            assert_eq!(eng.phase3_nan_count(), 0, "{label}: NaN in universal cloth+body physics");
+            assert_eq!(eng.tet_fem.telemetry.nan_count, 0, "{label}: TetFEM NaN");
+        }
+    }
 }

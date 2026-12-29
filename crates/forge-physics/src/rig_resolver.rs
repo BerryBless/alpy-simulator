@@ -14,12 +14,18 @@ pub struct UniversalRigMap {
     pub r_clavicle: Option<usize>,
     pub l_upper_arm: Option<usize>,
     pub r_upper_arm: Option<usize>,
+    pub l_forearm: Option<usize>,
+    pub r_forearm: Option<usize>,
+    pub l_hand: Option<usize>,
+    pub r_hand: Option<usize>,
     pub l_thigh: Option<usize>,
     pub r_thigh: Option<usize>,
     pub l_shin: Option<usize>,
     pub r_shin: Option<usize>,
     pub l_foot: Option<usize>,
     pub r_foot: Option<usize>,
+    pub l_toe: Option<usize>,
+    pub r_toe: Option<usize>,
 }
 
 fn is_helper_or_secondary_bone(low: &str) -> bool {
@@ -216,6 +222,54 @@ impl UniversalRigMap {
             ],
             &["rightUpperArm"],
         );
+        let l_forearm = find_exact_or_vrm(
+            &[
+                "L_Forearm",
+                "lowerarm_l",
+                "Bip001_L_Forearm",
+                "LeftLowerArm",
+                "leftLowerArm",
+                "LeftForeArm",
+                "Forearm_L",
+                "LowerArm_L",
+            ],
+            &["leftLowerArm"],
+        );
+        let r_forearm = find_exact_or_vrm(
+            &[
+                "R_Forearm",
+                "lowerarm_r",
+                "Bip001_R_Forearm",
+                "RightLowerArm",
+                "rightLowerArm",
+                "RightForeArm",
+                "Forearm_R",
+                "LowerArm_R",
+            ],
+            &["rightLowerArm"],
+        );
+        let l_hand = find_exact_or_vrm(
+            &[
+                "L_Hand",
+                "hand_l",
+                "Bip001_L_Hand",
+                "LeftHand",
+                "leftHand",
+                "Hand_L",
+            ],
+            &["leftHand"],
+        );
+        let r_hand = find_exact_or_vrm(
+            &[
+                "R_Hand",
+                "hand_r",
+                "Bip001_R_Hand",
+                "RightHand",
+                "rightHand",
+                "Hand_R",
+            ],
+            &["rightHand"],
+        );
         let l_thigh = find_exact_or_vrm(
             &[
                 "L_Thigh",
@@ -294,6 +348,30 @@ impl UniversalRigMap {
             ],
             &["rightFoot"],
         );
+        let l_toe = find_exact_or_vrm(
+            &[
+                "L_Toe",
+                "ball_l",
+                "Bip001_L_Toe0",
+                "LeftToes",
+                "leftToes",
+                "LeftToeBase",
+                "Toe_L",
+            ],
+            &["leftToes"],
+        );
+        let r_toe = find_exact_or_vrm(
+            &[
+                "R_Toe",
+                "ball_r",
+                "Bip001_R_Toe0",
+                "RightToes",
+                "rightToes",
+                "RightToeBase",
+                "Toe_R",
+            ],
+            &["rightToes"],
+        );
 
         Self {
             hips,
@@ -305,13 +383,66 @@ impl UniversalRigMap {
             r_clavicle,
             l_upper_arm,
             r_upper_arm,
+            l_forearm,
+            r_forearm,
+            l_hand,
+            r_hand,
             l_thigh,
             r_thigh,
             l_shin,
             r_shin,
             l_foot,
             r_foot,
+            l_toe,
+            r_toe,
         }
+    }
+
+    /// True when the skeleton exposes core humanoid pelvis, spine/chest, and both upper legs.
+    pub fn is_humanoid(&self) -> bool {
+        self.hips.is_some()
+            && (self.spine.is_some() || self.chest.is_some())
+            && self.l_thigh.is_some()
+            && self.r_thigh.is_some()
+            && self.l_shin.is_some()
+            && self.r_shin.is_some()
+    }
+
+    /// Returns strictly orthonormal `(char_left, char_forward)` horizontal rest axes for ANY rig
+    /// (facing `+Z`, `-Z`, `+X`, or `-X`) using hip/shoulder span and foot-toe heading.
+    pub fn char_axes(&self, actor: &ForgeActor) -> (glam::Vec3, glam::Vec3) {
+        let skel = &actor.skeleton;
+        let mut char_left = glam::Vec3::X;
+        if let (Some(lt), Some(rt)) = (self.l_thigh, self.r_thigh) {
+            let mut lr = skel.bones[lt].rest_world_pos - skel.bones[rt].rest_world_pos;
+            lr.y = 0.0;
+            if lr.length_squared() > 1e-6 {
+                char_left = lr.normalize();
+            }
+        } else if let (Some(la), Some(ra)) = (self.l_upper_arm, self.r_upper_arm) {
+            let mut lr = skel.bones[la].rest_world_pos - skel.bones[ra].rest_world_pos;
+            lr.y = 0.0;
+            if lr.length_squared() > 1e-6 {
+                char_left = lr.normalize();
+            }
+        }
+        let mut ortho_fwd = glam::Vec3::Y.cross(char_left).normalize_or_zero();
+        if ortho_fwd.length_squared() < 1e-6 {
+            ortho_fwd = glam::Vec3::Z;
+        }
+        let mut foot_fwd = glam::Vec3::ZERO;
+        if let (Some(lf), Some(lt)) = (self.l_foot, self.l_toe) {
+            foot_fwd += skel.bones[lt].rest_world_pos - skel.bones[lf].rest_world_pos;
+        }
+        if let (Some(rf), Some(rt)) = (self.r_foot, self.r_toe) {
+            foot_fwd += skel.bones[rt].rest_world_pos - skel.bones[rf].rest_world_pos;
+        }
+        foot_fwd.y = 0.0;
+        if foot_fwd.length_squared() > 1e-6 && ortho_fwd.dot(foot_fwd) < 0.0 {
+            ortho_fwd = -ortho_fwd;
+            char_left = ortho_fwd.cross(glam::Vec3::Y).normalize_or_zero();
+        }
+        (char_left, ortho_fwd)
     }
 
     /// Collects all descendant bone indices rooted at any of `roots` (including `roots` themselves).

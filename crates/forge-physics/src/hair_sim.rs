@@ -107,9 +107,15 @@ struct HairChainNode {
 
 #[derive(Debug, Clone)]
 struct HairChain {
-    /// Non-hair anchor bone (e.g. `M_Head` or hair-root container) that drives the strand root frame
+    /// Non-hair anchor bone (e.g. `M_Head`, `pelvis`, `spine_03`, `upperarm_l`) driving the chain root frame
     anchor_bone: Option<usize>,
     root_bone: usize,
+    /// True for clothing/accessory dynamic chains (skirt, dress, coat, cape, ribbon, sleeve, belt, tail)
+    is_cloth: bool,
+    /// Per-chain anchor kinematics so skirts/coats/sleeves feel pelvis/spine/arm inertia (not just head!)
+    prev_anchor_pos: Vec3,
+    prev_anchor_vel: Vec3,
+    anchor_init: bool,
     phase: f32,
     nodes: Vec<HairChainNode>,
 }
@@ -162,6 +168,14 @@ fn canonical_quat(q: Quat) -> Quat {
 impl HairChainSolver {
     pub fn chain_count(&self) -> usize {
         self.chains.len()
+    }
+
+    pub fn hair_chain_count(&self) -> usize {
+        self.chains.iter().filter(|c| !c.is_cloth).count()
+    }
+
+    pub fn cloth_chain_count(&self) -> usize {
+        self.chains.iter().filter(|c| c.is_cloth).count()
     }
 
     pub fn joint_count(&self) -> usize {
@@ -287,8 +301,9 @@ impl HairChainSolver {
         }
 
         let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
-        // For non-Alet clothed rigs (Endfield, Silver Palace, Catalog) that simulate skirt/dress/coat
-        // chains alongside hair, also add pelvis & thigh body capsules so wind/pins never clip legs!
+        // For non-Alet clothed rigs (Endfield, Silver Palace, Catalog) that simulate skirt/dress/coat/
+        // sleeve/ribbon chains alongside hair, add full torso/pelvis/thigh/shin/arm body capsules so
+        // dynamic garments and ribbons glide cleanly around the body with zero penetration!
         if !has_alet_hair {
             if let Some(hips) = rig.hips {
                 self.body_specs.push(BodyCapsuleSpec {
@@ -298,6 +313,16 @@ impl HairChainSolver {
                     offset_b: Vec3::new(0.0, 0.06, 0.0),
                     radius_a: 0.135,
                     radius_b: 0.125,
+                });
+            }
+            if let (Some(hips), Some(c)) = (rig.hips, chest.or(rig.spine)) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: hips,
+                    bone_b: c,
+                    offset_a: Vec3::new(0.0, 0.02, 0.0),
+                    offset_b: Vec3::new(0.0, -0.02, 0.0),
+                    radius_a: 0.118,
+                    radius_b: 0.112,
                 });
             }
             if let (Some(lt), Some(ls)) = (rig.l_thigh, rig.l_shin) {
@@ -320,7 +345,96 @@ impl HairChainSolver {
                     radius_b: 0.052,
                 });
             }
+            if let (Some(ls), Some(lf)) = (rig.l_shin, rig.l_foot) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: ls,
+                    bone_b: lf,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.048,
+                    radius_b: 0.036,
+                });
+            }
+            if let (Some(rs), Some(rf)) = (rig.r_shin, rig.r_foot) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: rs,
+                    bone_b: rf,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.048,
+                    radius_b: 0.036,
+                });
+            }
+            if let (Some(la), Some(lf)) = (rig.l_upper_arm, rig.l_forearm) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: la,
+                    bone_b: lf,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.044,
+                    radius_b: 0.036,
+                });
+            }
+            if let (Some(ra), Some(rf)) = (rig.r_upper_arm, rig.r_forearm) {
+                self.body_specs.push(BodyCapsuleSpec {
+                    bone_a: ra,
+                    bone_b: rf,
+                    offset_a: Vec3::ZERO,
+                    offset_b: Vec3::ZERO,
+                    radius_a: 0.044,
+                    radius_b: 0.036,
+                });
+            }
         }
+        let is_cloth_token = |low: &str| -> bool {
+            low.contains("skirt")
+                || low.contains("dress")
+                || low.contains("cloth")
+                || low.contains("clotch")
+                || low.contains("qunzi")
+                || low.contains("qunbai")
+                || low.contains("pifeng")
+                || low.contains("piaodai")
+                || low.contains("daizi")
+                || low.contains("xiuzi")
+                || low.contains("xiuko")
+                || low.contains("waixiu")
+                || low.contains("jiake")
+                || low.contains("yifu")
+                || low.contains("touming")
+                || low.contains("ribbon")
+                || low.contains("cape")
+                || low.contains("cloak")
+                || low.contains("coat")
+                || low.contains("shawl")
+                || low.contains("scarf")
+                || low.contains("sleeve")
+                || low.contains("cuff")
+                || low.contains("apron")
+                || low.contains("frill")
+                || low.contains("bowknot")
+                || low.contains("bowtail")
+                || low.contains("tie_base")
+                || low.contains("tail_base")
+                || low.contains("tail_m")
+                || low.contains("dyn_tail")
+                || low.contains("dyn_belt")
+                || low.contains("dyn_chain")
+                || low.contains("dyn_collar")
+                || low.contains("dyn_hood")
+                || low.contains("dyn_hat")
+                || low.contains("dyn_suit")
+                || low.contains("dyn_wing")
+                || low.contains("dyn_arm_lace")
+                || low.contains("dyn_embroidery")
+                || low.contains("dyn_shouldergirdle")
+                || low.contains("dyn_thighfeather")
+                || low.contains("ear_base")
+                || low.contains("earring")
+                || low.contains("tassel")
+                || low.contains("pendant")
+                || low.contains("spring_base")
+        };
         let is_hair_bone = |idx: usize| -> bool {
             if excluded_bones.contains(&idx) {
                 return false;
@@ -343,10 +457,17 @@ impl HairChainSolver {
                 || low.starts_with("cm_")
                 || low.starts_with("wep_")
                 || low.starts_with("slot_")
+                || low.starts_with("fixed_")
+                || low.starts_with("rbf_")
+                || low.starts_with("ex_")
+                || low.starts_with("horse_")
+                || low.starts_with("bip001")
+                || low.contains("corrective")
                 || low.contains("twist")
                 || low.contains("elbow")
                 || low.contains("detail")
                 || low.contains("weapon")
+                || low.contains("shield")
                 || low.contains("pipe")
                 || low.contains("stick")
                 || low.contains("vfx")
@@ -356,6 +477,23 @@ impl HairChainSolver {
                 || low.contains("lip")
                 || low.contains("tongue")
                 || low.contains("cheek")
+                || low.contains("jaw")
+                || low.contains("mouth")
+                || low.contains("pupil")
+                || low.contains("highlight")
+                || low.contains("teeth")
+                || low.contains("button")
+            {
+                return false;
+            }
+            let cloth_hit = is_cloth_token(&low);
+            // Keep dedicated breast soft-tissue bones strictly in SoftTissue240HzSolver (unless
+            // explicitly a cloth accessory like `dyn_chest_bowknot` or `xiongqian_daizi`)!
+            if !cloth_hit
+                && (low.contains("breast")
+                    || low.contains("xiong")
+                    || low.starts_with("dyn_chest")
+                    || low.starts_with("chest_"))
             {
                 return false;
             }
@@ -366,22 +504,7 @@ impl HairChainSolver {
                 || low.contains("braid")
                 || low.contains("ahoge")
                 || low.contains("fringe")
-                || low.contains("skirt")
-                || low.contains("dress")
-                || low.contains("ribbon")
-                || low.contains("cape")
-                || low.contains("cloak")
-                || low.contains("coat")
-                || low.contains("shawl")
-                || low.contains("scarf")
-                || low.contains("sleeve")
-                || low.contains("tie_base")
-                || low.contains("tail_base")
-                || low.contains("bowtail")
-                || low.contains("tassel")
-                || low.contains("pendant")
-                || low.contains("spring_base")
-                || low.contains("dyn_chain")
+                || cloth_hit
         };
 
         let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); skel.bones.len()];
@@ -531,9 +654,20 @@ impl HairChainSolver {
             });
 
             let phase = (self.chains.len() as f32) * 1.137;
+            let root_low = skel.bones[start_bi].name.to_ascii_lowercase();
+            let is_cloth = !has_alet_hair
+                && is_cloth_token(&root_low)
+                && !root_low.contains("hair");
+            let init_anchor_pos = anchor_bone
+                .map(|ab| pose.world_pos(ab))
+                .unwrap_or_else(|| pose.world_pos(start_bi));
             self.chains.push(HairChain {
                 anchor_bone,
                 root_bone: start_bi,
+                is_cloth,
+                prev_anchor_pos: init_anchor_pos,
+                prev_anchor_vel: Vec3::ZERO,
+                anchor_init: true,
                 phase,
                 nodes,
             });
@@ -661,6 +795,12 @@ impl HairChainSolver {
                 .map(|p| pose.world_rot(p))
                 .unwrap_or(Quat::IDENTITY);
             let root_wp = pose.world_pos(chain.root_bone);
+            chain.prev_anchor_pos = chain
+                .anchor_bone
+                .map(|ab| pose.world_pos(ab))
+                .unwrap_or(root_wp);
+            chain.prev_anchor_vel = Vec3::ZERO;
+            chain.anchor_init = true;
             chain.nodes[0].pos = root_wp;
             chain.nodes[0].prev_pos = root_wp;
             chain.nodes[0].last_local_rot = None;
@@ -734,6 +874,33 @@ impl HairChainSolver {
             }
         }
 
+        // Per-chain anchor acceleration so skirts/dresses/coats/sleeves/ribbons feel their OWN
+        // anchor bone inertia (pelvis, spine, thigh, forearm) rather than only `head_bone`!
+        let chain_accs: Vec<Vec3> = self
+            .chains
+            .iter_mut()
+            .map(|chain| {
+                let ap = chain
+                    .anchor_bone
+                    .map(|ab| pose.world_pos(ab))
+                    .unwrap_or_else(|| pose.world_pos(chain.root_bone));
+                if !chain.anchor_init {
+                    chain.prev_anchor_pos = ap;
+                    chain.prev_anchor_vel = Vec3::ZERO;
+                    chain.anchor_init = true;
+                    head_acc
+                } else if !paused && step_dt > 1e-5 {
+                    let vel = ((ap - chain.prev_anchor_pos) / step_dt).clamp_length_max(6.0);
+                    let acc = ((vel - chain.prev_anchor_vel) / step_dt).clamp_length_max(18.0);
+                    chain.prev_anchor_vel = vel;
+                    chain.prev_anchor_pos = ap;
+                    acc
+                } else {
+                    Vec3::ZERO
+                }
+            })
+            .collect();
+
         let params = HairParams::from_preset(state.preset);
         let wind_dir = Vec3::from(state.wind_dir)
             .try_normalize()
@@ -790,17 +957,24 @@ impl HairChainSolver {
                     let wind_force = wind_dir
                         * (state.wind_strength * (1.0 + state.gust * params.gust_gain * gust_wave))
                         + self.wind_impulse * 2.8;
+                    let chain_acc = chain_accs[ci_chain];
+                    let (stiff_mul, grav_mul, inertia_mul) = if chain.is_cloth {
+                        (0.82f32, 1.15f32, 1.18f32)
+                    } else {
+                        (1.0f32, 1.0f32, 1.0f32)
+                    };
 
                     for k in 1..n_nodes {
                         let frac = k as f32 / (n_nodes - 1).max(1) as f32;
-                        let stiff = params.stiffness * (1.0 - params.tip_soft * frac);
+                        let stiff = params.stiffness * stiff_mul * (1.0 - params.tip_soft * frac);
                         let node = &mut chain.nodes[k];
                         let vel = ((node.pos - node.prev_pos) / HAIR_DT)
                             .clamp_length_max(MAX_HAIR_SPEED);
                         let damp_mul = params.damping.powf(HAIR_DT * 60.0);
-                        let mut accel = Vec3::new(0.0, -4.5 * params.gravity, 0.0) * (0.20 + 0.80 * frac)
+                        let mut accel = Vec3::new(0.0, -4.5 * params.gravity * grav_mul, 0.0)
+                            * (0.20 + 0.80 * frac)
                             + (rest_targets[k] - node.pos) * (stiff * (1.2 + params.shape))
-                            - head_acc * (params.inertia * (0.25 + 0.75 * frac))
+                            - chain_acc * (params.inertia * inertia_mul * (0.25 + 0.75 * frac))
                             + wind_force * (1.1 * (0.20 + 0.80 * frac));
                         if let Some((pci, pni, ptarget)) = pin_copy
                             && pci == ci_chain

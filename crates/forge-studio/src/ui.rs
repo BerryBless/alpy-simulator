@@ -2170,8 +2170,9 @@ impl<'a> ForgeTabViewer<'a> {
             );
             ui.label(
                 RichText::new(format!(
-                    "체적 TetFEM: {}사면체 (반전 {}건)",
+                    "체적 TetFEM: {}사면체 · 바인딩 {}정점 (반전 {}건)",
                     self.core.sim.tet_fem.telemetry.tetra_count,
+                    self.core.sim.tet_fem.telemetry.bound_skin_vertex_count,
                     self.core.sim.tet_fem.telemetry.inversion_count
                 ))
                 .small()
@@ -2347,8 +2348,9 @@ impl<'a> ForgeTabViewer<'a> {
                 });
             }
             ui.label(format!(
-                "헤어 체인: {}개 ({}본) · 최대 흔들림 {:.1}°",
-                self.core.sim.hair_sim.chain_count(),
+                "헤어 {}체인 · 의상 {}체인 ({}본) · 최대 흔들림 {:.1}°",
+                self.core.sim.hair_sim.hair_chain_count(),
+                self.core.sim.hair_sim.cloth_chain_count(),
                 self.core.sim.hair_sim.joint_count(),
                 self.core.sim.hair_sim.max_sway_deg
             ));
