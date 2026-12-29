@@ -1,6 +1,7 @@
 use crate::catalog::{
-    CatalogConfig, CatalogIndex, CatalogPresetGroup, CatalogSourceEntry, ModelFormat,
-    convert_blend_to_cached_glb_cancellable, find_cached_blend_glb,
+    CatalogConfig, CatalogIndex, CatalogMotionClip, CatalogMotionIndex, CatalogPresetGroup,
+    CatalogSourceEntry, ModelFormat, MotionSourceKind, convert_blend_to_cached_glb_cancellable,
+    find_cached_blend_glb,
 };
 use crate::cycles_bridge::{
     PosedSceneSnapshot, find_blender_executable, query_blender_version_cancellable,
@@ -72,6 +73,12 @@ enum CatalogFormatFilter {
 
 struct CatalogUiState {
     index: CatalogIndex,
+    motion_index: CatalogMotionIndex,
+    motion_source_tab: MotionSourceKind,
+    selected_motion_group: Option<usize>,
+    cached_motion_group_idx: Option<usize>,
+    cached_motion_clips: Vec<CatalogMotionClip>,
+    motion_search: String,
     search: String,
     preset_search: String,
     source_filter: Option<String>,
@@ -82,8 +89,30 @@ struct CatalogUiState {
 impl CatalogUiState {
     fn load_default() -> Self {
         let cfg = CatalogConfig::load_default();
+        let motion_index = CatalogMotionIndex::discover_from_config(&cfg);
+        let first_sp = motion_index
+            .group_indices(MotionSourceKind::SilverPalacePsa)
+            .first()
+            .copied();
+        let first_ef = motion_index
+            .group_indices(MotionSourceKind::EndfieldBin)
+            .first()
+            .copied();
+        let (motion_source_tab, selected_motion_group) = if let Some(i) = first_sp {
+            (MotionSourceKind::SilverPalacePsa, Some(i))
+        } else if let Some(i) = first_ef {
+            (MotionSourceKind::EndfieldBin, Some(i))
+        } else {
+            (MotionSourceKind::CatalogOther, None)
+        };
         Self {
             index: CatalogIndex::load_from_config(cfg),
+            motion_index,
+            motion_source_tab,
+            selected_motion_group,
+            cached_motion_group_idx: None,
+            cached_motion_clips: Vec::new(),
+            motion_search: String::new(),
             search: String::new(),
             preset_search: String::new(),
             source_filter: None,
@@ -93,13 +122,33 @@ impl CatalogUiState {
     }
 
     fn reload(&mut self, cfg: CatalogConfig) {
+        self.motion_index = CatalogMotionIndex::discover_from_config(&cfg);
         self.index = CatalogIndex::load_from_config(cfg);
+        self.selected_motion_group = self
+            .motion_index
+            .group_indices(self.motion_source_tab)
+            .first()
+            .copied();
+        self.cached_motion_group_idx = None;
+        self.cached_motion_clips.clear();
         if let Some(ref sf) = self.source_filter
             && !self.index.source_labels.contains(sf)
         {
             self.source_filter = None;
         }
         self.thumb_cache.clear();
+    }
+
+    fn ensure_motion_group_loaded(&mut self) {
+        if self.selected_motion_group == self.cached_motion_group_idx {
+            return;
+        }
+        self.cached_motion_group_idx = self.selected_motion_group;
+        self.cached_motion_clips = self
+            .selected_motion_group
+            .and_then(|idx| self.motion_index.groups.get(idx))
+            .map(CatalogMotionIndex::scan_group_clips)
+            .unwrap_or_default();
     }
 
     fn thumb_for(&mut self, ctx: &egui::Context, path: &PathBuf) -> Option<egui::TextureId> {
@@ -926,7 +975,7 @@ fn draw_shortcuts_window(
                     key_row(ui, "Space", "모션 재생 / 일시정지", false);
                     key_row(ui, "Ctrl + Z", "실행취소 (Undo)", false);
                     key_row(ui, "Ctrl + Y / Ctrl+Shift+Z", "다시실행 (Redo)", false);
-                    key_row(ui, "파일 드래그 앤 드롭", "FBX / VRM / GLB / OBJ / BLEND / BVH / ANIM 즉시 열기", false);
+                    key_row(ui, "파일 드래그 앤 드롭", "FBX / VRM / GLB / OBJ / BLEND / BVH / ANIM / PSA / BIN 즉시 열기", false);
                     key_row(ui, "H / F1 / Esc", "이 단축키 안내 창 열기 · 닫기", false);
                 });
         });
@@ -2429,11 +2478,22 @@ impl<'a> ForgeTabViewer<'a> {
         }
         // L4-05: Only highlight a built-in clip when no external motion clip is overriding playback!
         if let Some(ext_path) = self.core.doc.timeline.external_motion_path.as_deref() {
-            ui.label(
-                RichText::new(format!("외부 모션 활성: {ext_path}"))
-                    .small()
-                    .color(Color32::from_rgb(130, 210, 255)),
-            );
+            let short = std::path::Path::new(ext_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(ext_path);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("외부 모션 활성: {short}"))
+                        .small()
+                        .color(Color32::from_rgb(130, 210, 255)),
+                )
+                .on_hover_text(ext_path);
+                if ui.small_button("해제").clicked() {
+                    self.pending_cmd
+                        .push(ForgeCommand::LoadExternalMotion { path: None });
+                }
+            });
         }
         let ext_active = self.core.doc.timeline.external_motion_path.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -2446,6 +2506,182 @@ impl<'a> ForgeTabViewer<'a> {
                 }
             }
         });
+        ui.add_space(4.0);
+        if ui
+            .button("+ 모션 파일 직접 열기 (.psa / .bin / .bvh / .anim / .glb / .fbx)")
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("3D 모션", &["psa", "bin", "bvh", "anim", "glb", "gltf", "fbx"])
+                .pick_file()
+        {
+            self.pending_cmd.push(ForgeCommand::LoadExternalMotion {
+                path: Some(path.to_string_lossy().to_string()),
+            });
+        }
+
+        ui.separator();
+        ui.heading("카탈로그 모션 브라우저 (PSA · 엔드필드 BIN · BVH/GLB/FBX)");
+        let sp_groups = self
+            .catalog
+            .motion_index
+            .group_indices(MotionSourceKind::SilverPalacePsa);
+        let ef_groups = self
+            .catalog
+            .motion_index
+            .group_indices(MotionSourceKind::EndfieldBin);
+        let other_cnt = self.catalog.motion_index.other_clips.len();
+
+        if sp_groups.is_empty() && ef_groups.is_empty() && other_cnt == 0 {
+            ui.label(
+                RichText::new(
+                    "카탈로그 탭에서 로컬 폴더를 연결하면 실버 팰리스(.psa)·엔드필드(.bin)·기타 3D 모션을 여기서 바로 재생할 수 있습니다.",
+                )
+                .small()
+                .color(Color32::from_rgb(142, 160, 186)),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                for (kind, lbl) in [
+                    (
+                        MotionSourceKind::SilverPalacePsa,
+                        format!("실버 팰리스 PSA ({}폴더)", sp_groups.len()),
+                    ),
+                    (
+                        MotionSourceKind::EndfieldBin,
+                        format!("엔드필드 BIN ({}폴더)", ef_groups.len()),
+                    ),
+                    (
+                        MotionSourceKind::CatalogOther,
+                        format!("기타 3D ({}건)", other_cnt),
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(self.catalog.motion_source_tab == kind, lbl)
+                        .clicked()
+                    {
+                        self.catalog.motion_source_tab = kind;
+                        self.catalog.selected_motion_group =
+                            self.catalog.motion_index.group_indices(kind).first().copied();
+                    }
+                }
+            });
+
+            if let Some(match_idx) = self.catalog.motion_index.find_matching_group_for_actor(
+                &self.core.doc.actor_id,
+                &self.core.sim.actor.name,
+            ) {
+                let match_lbl = self.catalog.motion_index.groups[match_idx].label.clone();
+                let match_kind = self.catalog.motion_index.groups[match_idx].kind;
+                if ui
+                    .small_button(format!("현재 캐릭터 전용 모션 자동 선택 ({match_lbl})"))
+                    .clicked()
+                {
+                    self.catalog.motion_source_tab = match_kind;
+                    self.catalog.selected_motion_group = Some(match_idx);
+                }
+            }
+
+            let active_group_list: Vec<usize> = match self.catalog.motion_source_tab {
+                MotionSourceKind::SilverPalacePsa => sp_groups,
+                MotionSourceKind::EndfieldBin => ef_groups,
+                MotionSourceKind::CatalogOther => Vec::new(),
+            };
+            if self.catalog.motion_source_tab != MotionSourceKind::CatalogOther {
+                if self
+                    .catalog
+                    .selected_motion_group
+                    .is_none_or(|g| !active_group_list.contains(&g))
+                {
+                    self.catalog.selected_motion_group = active_group_list.first().copied();
+                }
+                let cur_lbl = self
+                    .catalog
+                    .selected_motion_group
+                    .and_then(|i| self.catalog.motion_index.groups.get(i))
+                    .map(|g| g.label.as_str())
+                    .unwrap_or("폴더 선택");
+                egui::ComboBox::from_id_salt("catalog_motion_group_combo")
+                    .selected_text(cur_lbl)
+                    .width(ui.available_width().max(180.0) - 8.0)
+                    .show_ui(ui, |ui| {
+                        for &gi in &active_group_list {
+                            let lbl = self.catalog.motion_index.groups[gi].label.clone();
+                            ui.selectable_value(
+                                &mut self.catalog.selected_motion_group,
+                                Some(gi),
+                                lbl,
+                            );
+                        }
+                    });
+                self.catalog.ensure_motion_group_loaded();
+            }
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("검색:").small());
+                ui.text_edit_singleline(&mut self.catalog.motion_search);
+                if !self.catalog.motion_search.is_empty() && ui.small_button("×").clicked() {
+                    self.catalog.motion_search.clear();
+                }
+            });
+
+            let mterms: Vec<String> = self
+                .catalog
+                .motion_search
+                .split_whitespace()
+                .map(|s| s.to_ascii_lowercase())
+                .collect();
+            let clips_slice: &[CatalogMotionClip] =
+                if self.catalog.motion_source_tab == MotionSourceKind::CatalogOther {
+                    &self.catalog.motion_index.other_clips
+                } else {
+                    &self.catalog.cached_motion_clips
+                };
+            let matched_rows: Vec<usize> = clips_slice
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| mterms.iter().all(|q| c.search_blob.contains(q)))
+                .map(|(i, _)| i)
+                .collect();
+            ui.label(
+                RichText::new(format!(
+                    "표시 중: {} / {}개 모션 클립",
+                    matched_rows.len(),
+                    clips_slice.len()
+                ))
+                .small()
+                .color(Color32::from_rgb(154, 176, 204)),
+            );
+
+            let mut clicked_motion_path: Option<(String, String)> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("catalog_motion_clips_scroll")
+                .max_height(220.0)
+                .show_rows(ui, 22.0, matched_rows.len(), |ui, row_range| {
+                    for row in row_range {
+                        let c = &clips_slice[matched_rows[row]];
+                        let pstr = c.path.to_string_lossy().to_string();
+                        let active =
+                            self.core.doc.timeline.external_motion_path.as_deref() == Some(pstr.as_str());
+                        let label = if c.rel_category.is_empty() {
+                            format!("[{}] {}", c.format_badge, c.name)
+                        } else {
+                            format!("[{}] {}  ({})", c.format_badge, c.name, c.rel_category)
+                        };
+                        if ui
+                            .selectable_label(active, label)
+                            .on_hover_text(&pstr)
+                            .clicked()
+                        {
+                            clicked_motion_path = Some((pstr, c.name.clone()));
+                        }
+                    }
+                });
+            if let Some((path, cname)) = clicked_motion_path {
+                self.pending_cmd
+                    .push(ForgeCommand::LoadExternalMotion { path: Some(path) });
+                self.core.status_banner = format!("카탈로그 모션 재생 중: {cname}");
+            }
+        }
         ui.separator();
         ui.heading("False Ledger 액션 클립 (18종) · 무기 소품 (7종)");
         let cur_wep = self.core.doc.timeline.weapon_prop.as_deref();
@@ -2947,7 +3183,7 @@ impl eframe::App for ForgeStudioApp {
                     }
                     break;
                 }
-                "bvh" | "anim" => {
+                "bvh" | "anim" | "psa" | "bin" => {
                     self.pending_cmd.push(ForgeCommand::LoadExternalMotion {
                         path: Some(path.to_string_lossy().to_string()),
                     });
@@ -2961,7 +3197,7 @@ impl eframe::App for ForgeStudioApp {
                 }
                 _ => {
                     self.core.status_banner = format!(
-                        "지원하지 않는 파일 형식(.{ext})입니다 — FBX/VRM/GLB/GLTF/OBJ 또는 BVH/ANIM을 놓아 주세요."
+                        "지원하지 않는 파일 형식(.{ext})입니다 — FBX/VRM/GLB/GLTF/OBJ/BLEND 또는 PSA/BIN/BVH/ANIM을 놓아 주세요."
                     );
                 }
             }
@@ -3069,6 +3305,12 @@ pub fn run_interactive_gui_e2e(
     let mut bg_job: Option<BgJobHandle> = None;
     let mut catalog = CatalogUiState {
         index: CatalogIndex::load_from_config(CatalogConfig::default()),
+        motion_index: CatalogMotionIndex::default(),
+        motion_source_tab: MotionSourceKind::SilverPalacePsa,
+        selected_motion_group: None,
+        cached_motion_group_idx: None,
+        cached_motion_clips: Vec::new(),
+        motion_search: String::new(),
         search: String::new(),
         preset_search: String::new(),
         source_filter: None,

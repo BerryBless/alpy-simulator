@@ -430,58 +430,89 @@ impl SimulationEngine {
         let low = leaf.to_ascii_lowercase();
         let stripped = low
             .strip_prefix("mixamorig:")
+            .or_else(|| low.strip_prefix("mixamorig_"))
+            .or_else(|| low.strip_prefix("bip001_"))
             .or_else(|| low.strip_prefix("bip001 "))
+            .or_else(|| low.strip_prefix("bip01_"))
             .or_else(|| low.strip_prefix("bip01 "))
             .unwrap_or(&low);
 
-        // Canonical humanoid key -> (Alet rig name, VRM1 humanoid key)
+        // Canonical humanoid key -> (Alet, VRM1, Endfield Bip001, Silver Palace UE5)
         // M4-02: Consistent anatomical spine/chest/upperChest hierarchy across exact & alias lookups!
-        let canonical: Option<(&str, &str)> = match stripped {
-            "hips" | "pelvis" | "root" | "m_hips" => Some(("M_Hips", "hips")),
-            "spine" | "m_spine1" | "m_spine2" => Some(("M_Spine2", "spine")),
-            "spine1" | "chest" | "m_spine3" => Some(("M_Spine3", "chest")),
-            "spine2" | "upperchest" | "m_spine4" => Some(("M_Spine4", "upperChest")),
-            "neck" | "neck_01" | "m_neck" => Some(("M_Neck", "neck")),
-            "head" | "m_head" => Some(("M_Head", "head")),
-            "leftshoulder" | "l_clavicle" | "clavicle_l" => Some(("L_Clavicle", "leftShoulder")),
-            "rightshoulder" | "r_clavicle" | "clavicle_r" => Some(("R_Clavicle", "rightShoulder")),
+        let canonical: Option<(&str, &str, &str, &str)> = match stripped {
+            "hips" | "pelvis" | "root" | "m_hips" => {
+                Some(("M_Hips", "hips", "Bip001_Pelvis", "pelvis"))
+            }
+            "spine" | "spine_01" | "m_spine1" | "m_spine2" => {
+                Some(("M_Spine2", "spine", "Bip001_Spine", "spine_01"))
+            }
+            "spine1" | "spine_02" | "chest" | "m_spine3" => {
+                Some(("M_Spine3", "chest", "Bip001_Spine1", "spine_02"))
+            }
+            "spine2" | "spine_03" | "upperchest" | "m_spine4" => {
+                Some(("M_Spine4", "upperChest", "Bip001_Spine2", "spine_03"))
+            }
+            "neck" | "neck_01" | "m_neck" => Some(("M_Neck", "neck", "Bip001_Neck", "neck_01")),
+            "head" | "m_head" => Some(("M_Head", "head", "Bip001_Head", "head")),
+            "leftshoulder" | "l_clavicle" | "clavicle_l" => {
+                Some(("L_Clavicle", "leftShoulder", "Bip001_L_Clavicle", "clavicle_l"))
+            }
+            "rightshoulder" | "r_clavicle" | "clavicle_r" => {
+                Some(("R_Clavicle", "rightShoulder", "Bip001_R_Clavicle", "clavicle_r"))
+            }
             "leftupperarm" | "leftarm" | "upperarm_l" | "l_upperarm" => {
-                Some(("L_UpperArm", "leftUpperArm"))
+                Some(("L_UpperArm", "leftUpperArm", "Bip001_L_UpperArm", "upperarm_l"))
             }
             "rightupperarm" | "rightarm" | "upperarm_r" | "r_upperarm" => {
-                Some(("R_UpperArm", "rightUpperArm"))
+                Some(("R_UpperArm", "rightUpperArm", "Bip001_R_UpperArm", "upperarm_r"))
             }
             "leftlowerarm" | "leftforearm" | "lowerarm_l" | "l_forearm" => {
-                Some(("L_Forearm", "leftLowerArm"))
+                Some(("L_Forearm", "leftLowerArm", "Bip001_L_Forearm", "lowerarm_l"))
             }
             "rightlowerarm" | "rightforearm" | "lowerarm_r" | "r_forearm" => {
-                Some(("R_Forearm", "rightLowerArm"))
+                Some(("R_Forearm", "rightLowerArm", "Bip001_R_Forearm", "lowerarm_r"))
             }
-            "lefthand" | "hand_l" | "l_hand" => Some(("L_Hand", "leftHand")),
-            "righthand" | "hand_r" | "r_hand" | "gun" => Some(("R_Hand", "rightHand")),
+            "lefthand" | "hand_l" | "l_hand" => {
+                Some(("L_Hand", "leftHand", "Bip001_L_Hand", "hand_l"))
+            }
+            "righthand" | "hand_r" | "r_hand" | "gun" => {
+                Some(("R_Hand", "rightHand", "Bip001_R_Hand", "hand_r"))
+            }
             "leftupperleg" | "leftupleg" | "thigh_l" | "l_thigh" => {
-                Some(("L_Thigh", "leftUpperLeg"))
+                Some(("L_Thigh", "leftUpperLeg", "Bip001_L_Thigh", "thigh_l"))
             }
             "rightupperleg" | "rightupleg" | "thigh_r" | "r_thigh" => {
-                Some(("R_Thigh", "rightUpperLeg"))
+                Some(("R_Thigh", "rightUpperLeg", "Bip001_R_Thigh", "thigh_r"))
             }
-            "leftlowerleg" | "leftleg" | "calf_l" | "l_shin" => Some(("L_Shin", "leftLowerLeg")),
-            "rightlowerleg" | "rightleg" | "calf_r" | "r_shin" => {
-                Some(("R_Shin", "rightLowerLeg"))
+            "leftlowerleg" | "leftleg" | "calf_l" | "l_calf" | "l_shin" => {
+                Some(("L_Shin", "leftLowerLeg", "Bip001_L_Calf", "calf_l"))
             }
-            "leftfoot" | "foot_l" | "l_foot" => Some(("L_Foot", "leftFoot")),
-            "rightfoot" | "foot_r" | "r_foot" => Some(("R_Foot", "rightFoot")),
-            "lefttoes" | "lefttoebase" | "l_toe" => Some(("L_Toe", "leftToes")),
-            "righttoes" | "righttoebase" | "r_toe" => Some(("R_Toe", "rightToes")),
+            "rightlowerleg" | "rightleg" | "calf_r" | "r_calf" | "r_shin" => {
+                Some(("R_Shin", "rightLowerLeg", "Bip001_R_Calf", "calf_r"))
+            }
+            "leftfoot" | "foot_l" | "l_foot" => {
+                Some(("L_Foot", "leftFoot", "Bip001_L_Foot", "foot_l"))
+            }
+            "rightfoot" | "foot_r" | "r_foot" => {
+                Some(("R_Foot", "rightFoot", "Bip001_R_Foot", "foot_r"))
+            }
+            "lefttoes" | "lefttoebase" | "l_toe" | "l_toe0" | "ball_l" => {
+                Some(("L_Toe", "leftToes", "Bip001_L_Toe0", "ball_l"))
+            }
+            "righttoes" | "righttoebase" | "r_toe" | "r_toe0" | "ball_r" => {
+                Some(("R_Toe", "rightToes", "Bip001_R_Toe0", "ball_r"))
+            }
             _ => None,
         };
 
-        if let Some((alet_name, vrm_name)) = canonical {
+        if let Some((alet_name, vrm_name, ef_name, sp_name)) = canonical {
             if let Some(&bi) = self.motion_ik.bone_map.get(alet_name) {
                 return Some(bi);
             }
-            if let Some(bi) = self.actor.skeleton.find(alet_name) {
-                return Some(bi);
+            for cand in [alet_name, ef_name, sp_name] {
+                if let Some(bi) = self.actor.skeleton.find(cand) {
+                    return Some(bi);
+                }
             }
             if let Some(vrm) = self.actor.vrm_meta.as_ref() {
                 if let Some(&bi) = vrm.humanoid_bones.get(vrm_name) {

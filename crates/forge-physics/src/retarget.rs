@@ -988,6 +988,163 @@ pub fn evaluate_external_retarget(
                 metrics.foot_penetration_mm = pen;
             }
         }
+        ExternalMotionClip::Keyframed(clip) => {
+            // Build bone-path CRC32 lookup when clip tracks carry Unity path hashes (Endfield .bin)
+            let has_hashes = clip.tracks.iter().any(|tr| tr.path_hash.is_some());
+            let mut hash_to_bone: std::collections::HashMap<u32, usize> =
+                std::collections::HashMap::new();
+            if has_hashes {
+                for bi in 0..actor.skeleton.bones.len() {
+                    let mut parts = Vec::new();
+                    let mut cur = Some(bi);
+                    let mut guard = 0usize;
+                    while let Some(ci) = cur {
+                        parts.push(actor.skeleton.bones[ci].name.as_str());
+                        cur = actor.skeleton.bones[ci].parent;
+                        guard += 1;
+                        if guard > 128 {
+                            break;
+                        }
+                    }
+                    parts.reverse();
+                    for start in 0..parts.len() {
+                        let path_s = parts[start..].join("/");
+                        let h = forge_assets::unity_crc32(&path_s);
+                        hash_to_bone.entry(h).or_insert(bi);
+                    }
+                }
+            }
+
+            // First pass: resolve direct same-rig bone matches (exact CRC32 hash or exact bone name)
+            let mut direct_map: Vec<Option<usize>> = Vec::with_capacity(clip.tracks.len());
+            let mut direct_matches = 0usize;
+            for tr in &clip.tracks {
+                let bi = tr
+                    .path_hash
+                    .and_then(|h| hash_to_bone.get(&h).copied())
+                    .or_else(|| actor.skeleton.find(&tr.bone_name))
+                    .or_else(|| {
+                        actor
+                            .skeleton
+                            .bones
+                            .iter()
+                            .position(|b| b.name.eq_ignore_ascii_case(&tr.bone_name))
+                    });
+                if bi.is_some() {
+                    direct_matches += 1;
+                }
+                direct_map.push(bi);
+            }
+
+            let is_same_rig = direct_matches >= 12;
+            if is_same_rig {
+                for (tr, maybe_bi) in clip.tracks.iter().zip(direct_map.into_iter()) {
+                    if tr.is_delta {
+                        if let Some(bi) = resolve_bone(&tr.bone_name) {
+                            if let Some(dq) = tr.sample_rot(t, clip.fps) {
+                                apply_normalized_delta_rot(actor, pose, bi, dq);
+                            }
+                            if Some(bi) == hips_b
+                                && let (Some(p), Some(p0)) = (tr.sample_pos(t, clip.fps), tr.rest_pos)
+                                && p.is_finite()
+                                && p0.is_finite()
+                            {
+                                let dp = p - p0;
+                                pose.local_pos[bi] = actor.skeleton.bones[bi].rest_local_pos + dp;
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(bi) = maybe_bi else {
+                        continue;
+                    };
+                    if let Some(q) = tr.sample_rot(t, clip.fps) {
+                        if q.is_finite() {
+                            pose.local_rot[bi] = q.normalize();
+                        } else {
+                            metrics.nan_count = metrics.nan_count.saturating_add(1);
+                        }
+                    }
+                    let is_root_or_pelvis = Some(bi) == hips_b
+                        || tr.bone_name.eq_ignore_ascii_case("pelvis")
+                        || tr.bone_name.eq_ignore_ascii_case("bip001_pelvis")
+                        || tr.bone_name.eq_ignore_ascii_case("m_hips")
+                        || tr.bone_name.eq_ignore_ascii_case("hips");
+                    if is_root_or_pelvis
+                        && let Some(p) = tr.sample_pos(t, clip.fps)
+                        && p.is_finite()
+                    {
+                        let rest_p = actor.skeleton.bones[bi].rest_local_pos;
+                        if let Some(clip_rest) = tr.rest_pos {
+                            pose.local_pos[bi] = rest_p + (p - clip_rest);
+                        } else if p.distance(rest_p) < 0.45 {
+                            pose.local_pos[bi] = p;
+                        }
+                    }
+                }
+                pose.recompute_world(actor);
+                // Anti-penetration floor guard only (preserves jump arcs without gluing airborne feet)
+                let support: Vec<usize> = [l_foot, r_foot, l_toe, r_toe]
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                if !support.is_empty() {
+                    let mut rest_min_y = f32::INFINITY;
+                    let mut cur_min_y = f32::INFINITY;
+                    for &b in &support {
+                        rest_min_y = rest_min_y
+                            .min(actor.skeleton.bones[b].rest_world_pos.y + pose.root_y_offset);
+                        cur_min_y = cur_min_y.min(pose.world_pos(b).y);
+                    }
+                    if rest_min_y.is_finite() && cur_min_y.is_finite() {
+                        if cur_min_y < rest_min_y
+                            && let Some(hb) = hips_b
+                        {
+                            let dy = rest_min_y - cur_min_y;
+                            let parent_w = actor.skeleton.bones[hb]
+                                .parent
+                                .map(|p| pose.world_mats[p])
+                                .unwrap_or(Mat4::IDENTITY);
+                            let inv_parent_rot = parent_w.to_scale_rotation_translation().1.inverse();
+                            pose.local_pos[hb] += inv_parent_rot * Vec3::new(0.0, dy, 0.0);
+                            pose.recompute_world(actor);
+                        }
+                        let post_min_y = support
+                            .iter()
+                            .map(|&b| pose.world_pos(b).y)
+                            .fold(f32::INFINITY, f32::min);
+                        let diff = post_min_y - rest_min_y;
+                        metrics.foot_measured = true;
+                        metrics.foot_floor_err_mm = (diff.max(0.0) * 1000.0).min(500.0);
+                        metrics.foot_penetration_mm = ((-diff).max(0.0) * 1000.0).min(100.0);
+                    }
+                }
+            } else {
+                // Cross-rig humanoid retargeting: apply clip rest-relative delta rotations via `resolve_bone`
+                for tr in &clip.tracks {
+                    if tr.bone_name.eq_ignore_ascii_case("root") {
+                        continue;
+                    }
+                    let Some(bi) = resolve_bone(&tr.bone_name) else {
+                        continue;
+                    };
+                    if let Some(q_cur) = tr.sample_rot(t, clip.fps) {
+                        let q_base = tr
+                            .rest_rot
+                            .or_else(|| tr.rotations.first().copied())
+                            .unwrap_or(Quat::IDENTITY);
+                        let dq = (q_base.inverse() * q_cur).normalize();
+                        apply_normalized_delta_rot(actor, pose, bi, dq);
+                    }
+                }
+                let (m, clr, pen) = clamp_feet_to_floor(
+                    actor, pose, hips_b, l_foot, r_foot, l_toe, r_toe, false, false,
+                );
+                metrics.foot_measured = m;
+                metrics.foot_floor_err_mm = clr;
+                metrics.foot_penetration_mm = pen;
+            }
+        }
     }
 
     // If a weapon prop is selected even on a non-False-Ledger external clip, attach to right hand socket!

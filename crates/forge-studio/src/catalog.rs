@@ -254,6 +254,442 @@ impl CatalogItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotionSourceKind {
+    SilverPalacePsa,
+    EndfieldBin,
+    CatalogOther,
+}
+
+#[derive(Debug, Clone)]
+pub struct MotionFolderGroup {
+    pub label: String,
+    pub kind: MotionSourceKind,
+    pub dir_path: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogMotionClip {
+    pub name: String,
+    pub rel_category: String,
+    pub format_badge: &'static str,
+    pub path: PathBuf,
+    pub search_blob: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CatalogMotionIndex {
+    pub groups: Vec<MotionFolderGroup>,
+    pub other_clips: Vec<CatalogMotionClip>,
+}
+
+impl CatalogMotionIndex {
+    /// Fast (< 10 ms) startup discovery of motion folder groups (Silver Palace PSA hero/category dirs,
+    /// Endfield decoded `.bin` char/common dirs) and direct 3D motion files (`.bvh`/`.anim`/animated `.glb`/`.fbx`).
+    /// Never hardcodes any local path; derives everything strictly from `CatalogConfig`.
+    pub fn discover_from_config(config: &CatalogConfig) -> Self {
+        let mut groups = Vec::new();
+        let mut other_clips = Vec::new();
+        let mut seen_groups: HashSet<String> = HashSet::new();
+        let mut seen_clips: HashSet<String> = HashSet::new();
+
+        for src in &config.sources {
+            let root = PathBuf::from(src.root_path.trim());
+            if !root.is_dir() {
+                continue;
+            }
+
+            // 1. Silver Palace ActorX .psa folders (`.../silver_palace/animations/psa/SilverPalace/Content/ArtRes/AnimRes`)
+            let sp_anim_res = root
+                .join("silver_palace")
+                .join("animations")
+                .join("psa")
+                .join("SilverPalace")
+                .join("Content")
+                .join("ArtRes")
+                .join("AnimRes");
+            if sp_anim_res.is_dir() {
+                let hero_dir = sp_anim_res.join("Hero");
+                if hero_dir.is_dir()
+                    && let Ok(rd) = std::fs::read_dir(&hero_dir)
+                {
+                    let mut heroes: Vec<(String, PathBuf)> = rd
+                        .flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            if p.is_dir() {
+                                Some((e.file_name().to_string_lossy().to_string(), p))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    heroes.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                    for (hname, hp) in heroes {
+                        let key = hp.to_string_lossy().to_ascii_lowercase();
+                        if seen_groups.insert(key) {
+                            groups.push(MotionFolderGroup {
+                                label: format!("히어로 · {hname}"),
+                                kind: MotionSourceKind::SilverPalacePsa,
+                                dir_path: hp,
+                            });
+                        }
+                    }
+                }
+                if let Ok(rd) = std::fs::read_dir(&sp_anim_res) {
+                    let mut others: Vec<(String, PathBuf)> = rd
+                        .flatten()
+                        .filter_map(|e| {
+                            let p = e.path();
+                            let nm = e.file_name().to_string_lossy().to_string();
+                            if p.is_dir() && !nm.eq_ignore_ascii_case("Hero") {
+                                Some((nm, p))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    others.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                    for (cname, cp) in others {
+                        let key = cp.to_string_lossy().to_ascii_lowercase();
+                        if seen_groups.insert(key) {
+                            groups.push(MotionFolderGroup {
+                                label: format!("분류 · {cname}"),
+                                kind: MotionSourceKind::SilverPalacePsa,
+                                dir_path: cp,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Endfield decoded ACL `.bin` folders (`.../endfield/animations/decoded_bin/<group>`)
+            let ef_decoded = root
+                .join("endfield")
+                .join("animations")
+                .join("decoded_bin");
+            if ef_decoded.is_dir()
+                && let Ok(rd) = std::fs::read_dir(&ef_decoded)
+            {
+                let mut ef_dirs: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.is_dir() {
+                            Some((e.file_name().to_string_lossy().to_string(), p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                ef_dirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+                for (dname, dp) in ef_dirs {
+                    let key = dp.to_string_lossy().to_ascii_lowercase();
+                    if seen_groups.insert(key) {
+                        groups.push(MotionFolderGroup {
+                            label: dname,
+                            kind: MotionSourceKind::EndfieldBin,
+                            dir_path: dp,
+                        });
+                    }
+                }
+            }
+
+            // 3. Direct 3D motion files from unified_catalog.json (`.bvh`, `.anim`, motion `.glb`/`.fbx`)
+            let unified_a = root.join("_unified").join("unified_catalog.json");
+            let unified_b = root.join("unified_catalog.json");
+            let manifest_path = if unified_a.is_file() {
+                Some(unified_a)
+            } else if unified_b.is_file() {
+                Some(unified_b)
+            } else {
+                None
+            };
+            if let Some(mpath) = manifest_path
+                && let Ok(raw) = std::fs::read_to_string(&mpath)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(arr) = val
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .or_else(|| val.as_array())
+            {
+                for item in arr {
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
+                    let cat = obj
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let src_lbl = obj
+                        .get("source_label")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&src.label);
+                    let item_name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    let cat_low = cat.to_ascii_lowercase();
+                    let name_low = item_name.to_ascii_lowercase();
+                    let is_motion_entry = cat_low.contains("모션")
+                        || cat_low.contains("애니메이션")
+                        || cat_low.contains("motion")
+                        || cat_low.contains("anim")
+                        || name_low.contains("모션")
+                        || name_low.contains("춤")
+                        || name_low.contains("dance")
+                        || name_low.contains("mocap");
+
+                    let mut cands: Vec<&str> = Vec::new();
+                    if let Some(f3d) = obj.get("files_3d").and_then(|v| v.as_array()) {
+                        for f in f3d {
+                            if let Some(s) = f.as_str() {
+                                cands.push(s);
+                            }
+                        }
+                    }
+                    if let Some(s) = obj.get("external_path").and_then(|v| v.as_str()) {
+                        cands.push(s);
+                    }
+                    if let Some(links) = obj.get("extra_links").and_then(|v| v.as_array()) {
+                        for lk in links {
+                            if let Some(s) = lk.get("href").and_then(|v| v.as_str()) {
+                                cands.push(s);
+                            }
+                        }
+                    }
+
+                    for c in cands {
+                        let Some(full) = resolve_manifest_path(&root, c) else {
+                            continue;
+                        };
+                        let Some(ext) = full
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                        else {
+                            continue;
+                        };
+                        let badge = match ext.as_str() {
+                            "bvh" => "BVH",
+                            "anim" => "ANIM",
+                            "psa" => "PSA",
+                            "glb" if is_motion_entry => "GLB",
+                            "gltf" if is_motion_entry => "GLTF",
+                            "fbx" if is_motion_entry => "FBX",
+                            _ => continue,
+                        };
+                        if !full.is_file() {
+                            continue;
+                        }
+                        let dkey = full.to_string_lossy().to_ascii_lowercase();
+                        if !seen_clips.insert(dkey) {
+                            continue;
+                        }
+                        let stem = full
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(item_name)
+                            .to_string();
+                        let display = if item_name.is_empty() || item_name.eq_ignore_ascii_case(&stem) {
+                            stem.clone()
+                        } else {
+                            format!("{stem} ({item_name})")
+                        };
+                        let search_blob =
+                            format!("{display} {src_lbl} {cat} {badge}").to_ascii_lowercase();
+                        other_clips.push(CatalogMotionClip {
+                            name: display,
+                            rel_category: src_lbl.to_string(),
+                            format_badge: badge,
+                            path: full,
+                            search_blob,
+                        });
+                    }
+                }
+            } else {
+                // Plain folder fallback: scan up to depth 3 for `.bvh`, `.anim`, `.psa`, `.bin`
+                let mut stack = vec![(root.clone(), 0usize)];
+                let mut scanned = 0usize;
+                while let Some((dir, depth)) = stack.pop() {
+                    if scanned >= 2000 {
+                        break;
+                    }
+                    let Ok(rd) = std::fs::read_dir(&dir) else {
+                        continue;
+                    };
+                    for ent in rd.flatten() {
+                        if scanned >= 2000 {
+                            break;
+                        }
+                        let p = ent.path();
+                        let Ok(ft) = ent.file_type() else {
+                            continue;
+                        };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        if ft.is_dir() && depth < 3 {
+                            stack.push((p, depth + 1));
+                            continue;
+                        }
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        let Some(ext) = p
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase())
+                        else {
+                            continue;
+                        };
+                        let badge = match ext.as_str() {
+                            "bvh" => "BVH",
+                            "anim" => "ANIM",
+                            "psa" => "PSA",
+                            "bin" => "BIN",
+                            _ => continue,
+                        };
+                        let dkey = p.to_string_lossy().to_ascii_lowercase();
+                        if !seen_clips.insert(dkey) {
+                            continue;
+                        }
+                        scanned += 1;
+                        let name = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Motion")
+                            .to_string();
+                        let search_blob =
+                            format!("{name} {} {badge}", src.label).to_ascii_lowercase();
+                        other_clips.push(CatalogMotionClip {
+                            name,
+                            rel_category: src.label.clone(),
+                            format_badge: badge,
+                            path: p,
+                            search_blob,
+                        });
+                    }
+                }
+            }
+        }
+
+        other_clips.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        Self {
+            groups,
+            other_clips,
+        }
+    }
+
+    pub fn group_indices(&self, kind: MotionSourceKind) -> Vec<usize> {
+        self.groups
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.kind == kind)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Lazily scans all motion clips inside a selected folder group (capped at 8,000 files).
+    pub fn scan_group_clips(group: &MotionFolderGroup) -> Vec<CatalogMotionClip> {
+        let (target_ext, badge) = match group.kind {
+            MotionSourceKind::SilverPalacePsa => ("psa", "PSA"),
+            MotionSourceKind::EndfieldBin => ("bin", "BIN"),
+            MotionSourceKind::CatalogOther => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        let mut stack = vec![group.dir_path.clone()];
+        while let Some(dir) = stack.pop() {
+            if out.len() >= 8_000 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                if out.len() >= 8_000 {
+                    break;
+                }
+                let p = ent.path();
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                if ft.is_dir() {
+                    stack.push(p);
+                    continue;
+                }
+                if !ft.is_file() {
+                    continue;
+                }
+                if !p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case(target_ext))
+                {
+                    continue;
+                }
+                let name = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("clip")
+                    .to_string();
+                let rel_category = p
+                    .parent()
+                    .and_then(|pp| pp.strip_prefix(&group.dir_path).ok())
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let search_blob =
+                    format!("{name} {rel_category} {} {badge}", group.label).to_ascii_lowercase();
+                out.push(CatalogMotionClip {
+                    name,
+                    rel_category,
+                    format_badge: badge,
+                    path: p,
+                    search_blob,
+                });
+            }
+        }
+        out.sort_by(|a, b| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()));
+        out
+    }
+
+    /// Finds the best matching motion folder group for the currently loaded character (`actor_id` / `actor_name`).
+    pub fn find_matching_group_for_actor(&self, actor_id: &str, actor_name: &str) -> Option<usize> {
+        let hay = format!("{actor_id} {actor_name}").to_ascii_lowercase();
+        // 1. Direct Endfield chr_XXXX token match (e.g. `chr_0002_endminm`, `chr_0011`)
+        for (i, g) in self.groups.iter().enumerate() {
+            if g.kind == MotionSourceKind::EndfieldBin {
+                let gl = g.label.to_ascii_lowercase();
+                if gl.starts_with("chr_") && hay.contains(&gl) {
+                    return Some(i);
+                }
+            }
+        }
+        // 2. Direct Silver Palace Hero name match (e.g. `Faessy`, `Alf`, `Ashley`)
+        for (i, g) in self.groups.iter().enumerate() {
+            if g.kind == MotionSourceKind::SilverPalacePsa
+                && let Some(hname) = g.label.strip_prefix("히어로 · ")
+            {
+                let hl = hname.to_ascii_lowercase();
+                if hl.len() >= 3 && hay.contains(&hl) {
+                    return Some(i);
+                }
+            }
+        }
+        // 3. Fallback Endfield common rig (`_common_girl` / `_common_lady`) for Endfield characters without dedicated folder
+        if hay.contains("endfield") || hay.contains("chr_00") || hay.contains("xaihi") || hay.contains("laevat") {
+            if let Some(i) = self
+                .groups
+                .iter()
+                .position(|g| g.kind == MotionSourceKind::EndfieldBin && g.label == "_common_girl")
+            {
+                return Some(i);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CatalogIndex {
     pub config: CatalogConfig,
@@ -1571,5 +2007,72 @@ mod tests {
         let sp_labels: Vec<String> = sp.iter().map(|&i| index.items[i].short_preset_label()).collect();
         assert_eq!(ef_labels, vec!["레바테인", "자이히"]);
         assert_eq!(sp_labels, vec!["Ashley (Assistant)", "Faessy"]);
+    }
+
+    #[test]
+    fn discovers_and_scans_psa_endfield_bin_and_bvh_motion_groups() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let root = td.path();
+        let sp_hero = root
+            .join("silver_palace")
+            .join("animations")
+            .join("psa")
+            .join("SilverPalace")
+            .join("Content")
+            .join("ArtRes")
+            .join("AnimRes")
+            .join("Hero")
+            .join("Faessy")
+            .join("Battle");
+        std::fs::create_dir_all(&sp_hero).unwrap();
+        std::fs::write(sp_hero.join("AN_Faessy_Idle.psa"), b"ANIMHEAD").unwrap();
+
+        let ef_dir = root
+            .join("endfield")
+            .join("animations")
+            .join("decoded_bin")
+            .join("chr_0002_endminm");
+        std::fs::create_dir_all(&ef_dir).unwrap();
+        std::fs::write(ef_dir.join("A_actor_endminm_idle.bin"), b"0000").unwrap();
+
+        let bvh_file = root.join("dance.bvh");
+        std::fs::write(&bvh_file, b"HIERARCHY").unwrap();
+        let unified_dir = root.join("_unified");
+        std::fs::create_dir_all(&unified_dir).unwrap();
+        let manifest = json!({
+            "items": [{
+                "id": "own_dance",
+                "name": "테스트 춤",
+                "source_label": "자체",
+                "category": "모션",
+                "files_3d": ["dance.bvh"]
+            }]
+        });
+        std::fs::write(
+            unified_dir.join("unified_catalog.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "Test".into(),
+                root_path: root.to_string_lossy().to_string(),
+            }],
+        };
+        let midx = CatalogMotionIndex::discover_from_config(&cfg);
+        assert_eq!(midx.group_indices(MotionSourceKind::SilverPalacePsa).len(), 1);
+        assert_eq!(midx.group_indices(MotionSourceKind::EndfieldBin).len(), 1);
+        assert_eq!(midx.other_clips.len(), 1);
+        assert_eq!(midx.other_clips[0].format_badge, "BVH");
+
+        let sp_match = midx
+            .find_matching_group_for_actor("silver_palace_faessy", "Faessy_Default")
+            .expect("auto-match Faessy PSA group");
+        let clips = CatalogMotionIndex::scan_group_clips(&midx.groups[sp_match]);
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0].name, "AN_Faessy_Idle");
+        assert_eq!(clips[0].rel_category, "Battle");
     }
 }

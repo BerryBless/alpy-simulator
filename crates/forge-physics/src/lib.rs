@@ -2100,4 +2100,141 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn keyframed_psa_endfield_bin_and_cross_rig_retarget_verification() {
+        use forge_assets::{ExternalMotionClip, KeyframedBoneTrack, KeyframedClip, unity_crc32};
+
+        let alet = load_actor_by_id_or_path("alet_default").expect("load Alet");
+        let faessy = load_actor_by_id_or_path("silver_palace_faessy").expect("load Faessy");
+        let xaihi = load_actor_by_id_or_path("endfield_xaihi").expect("load Xaihi");
+
+        // 1. Unconditional synthetic KeyframedClip cross-rig retarget test (works on every CI without local catalog)
+        let synth = ExternalMotionClip::Keyframed(KeyframedClip {
+            name: "SynthCrossRig".into(),
+            source_kind: "psa",
+            fps: 30.0,
+            num_frames: 4,
+            duration_sec: 0.1,
+            tracks: vec![
+                KeyframedBoneTrack {
+                    bone_name: "spine_01".into(),
+                    path_hash: None,
+                    parent_track: None,
+                    is_delta: false,
+                    rest_rot: Some(glam::Quat::IDENTITY),
+                    rest_pos: None,
+                    times: Vec::new(),
+                    rotations: vec![
+                        glam::Quat::IDENTITY,
+                        glam::Quat::from_rotation_x(0.25),
+                        glam::Quat::from_rotation_x(0.35),
+                        glam::Quat::IDENTITY,
+                    ],
+                    positions: Vec::new(),
+                    scales: Vec::new(),
+                },
+                KeyframedBoneTrack {
+                    bone_name: "Bip001_R_UpperArm".into(),
+                    path_hash: Some(unity_crc32("Root/Bip001/Bip001_Pelvis/Bip001_Spine/Bip001_Spine1/Bip001_Spine2/Bip001_R_Clavicle/Bip001_R_UpperArm")),
+                    parent_track: None,
+                    is_delta: false,
+                    rest_rot: Some(glam::Quat::IDENTITY),
+                    rest_pos: None,
+                    times: Vec::new(),
+                    rotations: vec![
+                        glam::Quat::IDENTITY,
+                        glam::Quat::from_rotation_z(0.5),
+                        glam::Quat::from_rotation_z(0.6),
+                        glam::Quat::IDENTITY,
+                    ],
+                    positions: Vec::new(),
+                    scales: Vec::new(),
+                },
+            ],
+        });
+        for (label, actor) in [("Alet", &alet), ("Faessy", &faessy), ("Xaihi", &xaihi)] {
+            let mut doc = ForgeDocument::default();
+            let mut eng = SimulationEngine::new(actor.clone(), &doc);
+            eng.external_motion = Some(synth.clone());
+            doc.timeline.external_motion_path = Some("synth.psa".into());
+            eng.step(&mut doc, 1.0 / 60.0);
+            eng.step(&mut doc, 1.0 / 60.0);
+            assert_eq!(eng.retarget_metrics.nan_count, 0, "{label}: NaN in synthetic keyframed retarget");
+            assert!(
+                eng.pose.world_mats.iter().all(|m| m.is_finite()),
+                "{label}: non-finite bone matrix"
+            );
+        }
+
+        // 2. If user's local gitignored `catalog_sources.local.json` is configured, verify REAL catalog
+        //    Silver Palace `.psa` (same-rig Faessy + cross-rig Xaihi) AND real Endfield `.bin` (same-rig Xaihi + cross-rig Alet)!
+        let local_cfg = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("catalog_sources.local.json");
+        if let Ok(raw) = std::fs::read_to_string(&local_cfg)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(root_str) = val
+                .get("sources")
+                .and_then(|s| s.as_array())
+                .and_then(|a| a.first())
+                .and_then(|o| o.get("root_path"))
+                .and_then(|r| r.as_str())
+        {
+            let root = std::path::PathBuf::from(root_str);
+            let psa_sample = root
+                .join("silver_palace/animations/psa/SilverPalace/Content/ArtRes/AnimRes/Hero/Faessy/Battle/Role/ATK/AN_Faessy_Suitcase_C_A_Attack1.psa");
+            if psa_sample.is_file() {
+                let clip = ExternalMotionClip::load(&psa_sample).expect("load real Faessy PSA");
+                for (label, actor) in [("Faessy+PSA(same)", &faessy), ("Xaihi+PSA(cross)", &xaihi)] {
+                    let mut doc = ForgeDocument::default();
+                    let mut eng = SimulationEngine::new(actor.clone(), &doc);
+                    let rest_spine = eng
+                        .resolve_motion_bone("spine_01")
+                        .map(|bi| eng.pose.world_rot(bi));
+                    eng.external_motion = Some(clip.clone());
+                    doc.timeline.external_motion_path = Some(psa_sample.to_string_lossy().to_string());
+                    for _ in 0..10 {
+                        eng.step(&mut doc, 1.0 / 60.0);
+                    }
+                    assert_eq!(eng.retarget_metrics.nan_count, 0, "{label}: NaN in real PSA");
+                    assert!(eng.pose.world_mats.iter().all(|m| m.is_finite()), "{label}: non-finite mat");
+                    assert!(
+                        eng.retarget_metrics.foot_penetration_mm < 1.0,
+                        "{label}: foot pen {:.2}mm",
+                        eng.retarget_metrics.foot_penetration_mm
+                    );
+                    if let (Some(r0), Some(bi)) = (rest_spine, eng.resolve_motion_bone("spine_01")) {
+                        let moved_deg = r0.angle_between(eng.pose.world_rot(bi)).to_degrees();
+                        assert!(moved_deg > 0.5, "{label}: spine barely moved ({moved_deg:.2} deg)");
+                    }
+                }
+            }
+
+            let bin_sample = root
+                .join("endfield/animations/decoded_bin/chr_0002_endminm/A_actor_endminm_battle_air_atk_end.bin");
+            if bin_sample.is_file() {
+                let clip = ExternalMotionClip::load(&bin_sample).expect("load real Endfield BIN");
+                for (label, actor) in [("Xaihi+BIN(same)", &xaihi), ("Alet+BIN(cross)", &alet)] {
+                    let mut doc = ForgeDocument::default();
+                    let mut eng = SimulationEngine::new(actor.clone(), &doc);
+                    let rest_arm = eng
+                        .resolve_motion_bone("Bip001_R_UpperArm")
+                        .map(|bi| eng.pose.world_rot(bi));
+                    eng.external_motion = Some(clip.clone());
+                    doc.timeline.external_motion_path = Some(bin_sample.to_string_lossy().to_string());
+                    for _ in 0..10 {
+                        eng.step(&mut doc, 1.0 / 60.0);
+                    }
+                    assert_eq!(eng.retarget_metrics.nan_count, 0, "{label}: NaN in real BIN");
+                    assert!(eng.pose.world_mats.iter().all(|m| m.is_finite()), "{label}: non-finite mat");
+                    if let (Some(r0), Some(bi)) = (rest_arm, eng.resolve_motion_bone("Bip001_R_UpperArm")) {
+                        let moved_deg = r0.angle_between(eng.pose.world_rot(bi)).to_degrees();
+                        assert!(moved_deg > 0.5, "{label}: arm barely moved ({moved_deg:.2} deg)");
+                    }
+                }
+            }
+        }
+    }
 }

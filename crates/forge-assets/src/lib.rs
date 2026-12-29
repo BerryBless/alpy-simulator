@@ -8,7 +8,10 @@ pub mod motion_loader;
 pub use fbx_loader::{AssetError, load_fbx_actor};
 pub use gltf_loader::load_gltf_or_vrm_actor;
 pub use model::*;
-pub use motion_loader::{BvhClip, ExternalMotionClip, MotionError, UnityAnimClip};
+pub use motion_loader::{
+    BvhClip, ExternalMotionClip, KeyframedBoneTrack, KeyframedClip, MotionError, UnityAnimClip,
+    load_endfield_bin_clip, load_fbx_anim_clip, load_gltf_anim_clip, load_psa_clip, unity_crc32,
+};
 
 use std::path::{Path, PathBuf};
 
@@ -648,5 +651,101 @@ mod tests {
         let bad_tok = "HIERARCHY\nROOT Hips\n{\n  OFFSET 0 0 0\n  CHANNELS 3 Xrotation Yrotation Zrotation\n  End Site\n  {\n    OFFSET 0 1 0\n  }\n}\nMOTION\nFrames: 1\nFrame Time: 0.0166667\n0 NaN 0\n";
         std::fs::write(&bvh_path, bad_tok).unwrap();
         assert!(BvhClip::load(&bvh_path).is_err(), "NaN token in BVH must fail");
+    }
+
+    #[test]
+    fn psa_and_endfield_bin_parsers_handle_valid_and_malformed_inputs() {
+        let td = tempfile::tempdir().expect("tempdir");
+
+        // 1. Synthetic ActorX .psa roundtrip (2 bones: root + pelvis, 2 frames @ 30 FPS)
+        let mut psa = Vec::new();
+        let push_chunk = |buf: &mut Vec<u8>, id: &str, flag: u32, dsize: u32, dcnt: u32| {
+            let mut hdr = [0u8; 20];
+            hdr[..id.len()].copy_from_slice(id.as_bytes());
+            buf.extend_from_slice(&hdr);
+            buf.extend_from_slice(&flag.to_le_bytes());
+            buf.extend_from_slice(&dsize.to_le_bytes());
+            buf.extend_from_slice(&dcnt.to_le_bytes());
+        };
+        push_chunk(&mut psa, "ANIMHEAD", 20100422, 0, 0);
+        push_chunk(&mut psa, "BONENAMES", 0, 120, 2);
+        for (name, parent, q, p) in [
+            ("root", -1i32, [0.0f32, 0.0, 0.0, 1.0], [0.0f32, 0.0, 0.0]),
+            ("pelvis", 0i32, [0.0f32, 0.70710677, 0.0, -0.70710677], [0.0f32, 3.21, 102.82]),
+        ] {
+            let mut rec = [0u8; 120];
+            rec[..name.len()].copy_from_slice(name.as_bytes());
+            rec[72..76].copy_from_slice(&parent.to_le_bytes());
+            for (k, &v) in q.iter().enumerate() {
+                rec[76 + k * 4..80 + k * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            for (k, &v) in p.iter().enumerate() {
+                rec[92 + k * 4..96 + k * 4].copy_from_slice(&v.to_le_bytes());
+            }
+            psa.extend_from_slice(&rec);
+        }
+        push_chunk(&mut psa, "ANIMINFO", 0, 168, 1);
+        let mut ainfo = [0u8; 168];
+        ainfo[..8].copy_from_slice(b"TestIdle");
+        ainfo[128..132].copy_from_slice(&2i32.to_le_bytes());
+        ainfo[148..152].copy_from_slice(&2.0f32.to_le_bytes());
+        ainfo[152..156].copy_from_slice(&30.0f32.to_le_bytes());
+        ainfo[160..164].copy_from_slice(&0i32.to_le_bytes());
+        ainfo[164..168].copy_from_slice(&2i32.to_le_bytes());
+        psa.extend_from_slice(&ainfo);
+        push_chunk(&mut psa, "ANIMKEYS", 0, 32, 4);
+        for _fi in 0..2 {
+            // root key
+            for &v in &[0.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0] {
+                psa.extend_from_slice(&v.to_le_bytes());
+            }
+            // pelvis key (matches exact proven (-qx, -qz, qy, qw) -> (0, 0, 0.707, 0.707))
+            for &v in &[0.0f32, -3.21, 102.82, 0.0, 0.70710677, 0.0, 0.70710677, 1.0] {
+                psa.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let psa_path = td.path().join("test_idle.psa");
+        std::fs::write(&psa_path, &psa).unwrap();
+        let clip = load_psa_clip(&psa_path).expect("load synthetic PSA");
+        assert_eq!(clip.tracks.len(), 2);
+        assert_eq!(clip.num_frames, 2);
+        let pelv_pos = clip.tracks[1].sample_pos(0.0, clip.fps).unwrap();
+        assert!((pelv_pos.y - 1.0282).abs() < 1e-4 && (pelv_pos.z - 0.0321).abs() < 1e-4);
+        let pelv_rot = clip.tracks[1].sample_rot(0.0, clip.fps).unwrap();
+        assert!(pelv_rot.dot(glam::Quat::from_xyzw(0.0, 0.0, 0.70710677, 0.70710677)).abs() > 0.9999);
+
+        // Malformed PSA must be rejected cleanly
+        let bad_psa = td.path().join("bad.psa");
+        std::fs::write(&bad_psa, b"NOT_A_PSA_HEADER_AT_ALL_0000000000").unwrap();
+        assert!(load_psa_clip(&bad_psa).is_err());
+
+        // 2. Synthetic Endfield decoded .bin + companion .json CRC32 hash mapping
+        let ef_path = td.path().join("test_endfield.bin");
+        let ef_json = td.path().join("test_endfield.json");
+        let pelv_hash = unity_crc32("Root/Bip001/Bip001_Pelvis");
+        std::fs::write(
+            &ef_json,
+            format!(r#"{{"bindings":[{{"hash":{pelv_hash},"attribute":2}}]}}"#),
+        )
+        .unwrap();
+        let mut bin = Vec::new();
+        bin.extend_from_slice(&1u32.to_le_bytes()); // n_tracks
+        bin.extend_from_slice(&2u32.to_le_bytes()); // n_frames
+        bin.extend_from_slice(&60.0f32.to_le_bytes()); // fps
+        bin.extend_from_slice(&2u32.to_le_bytes());
+        for fi in 0..2u32 {
+            bin.extend_from_slice(&(fi as f32 / 60.0).to_le_bytes());
+            // quat (0.1, 0.2, 0.3, 0.92736) + pos (-0.16, 0.02, 0.07) + scale (1,1,1)
+            for &v in &[0.1f32, 0.2, 0.3, 0.92736185, -0.16, 0.02, 0.07, 1.0, 1.0, 1.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        std::fs::write(&ef_path, &bin).unwrap();
+        let ef_clip = load_endfield_bin_clip(&ef_path).expect("load synthetic Endfield BIN");
+        assert_eq!(ef_clip.tracks.len(), 1);
+        assert_eq!(ef_clip.tracks[0].path_hash, Some(pelv_hash));
+        assert_eq!(ef_clip.tracks[0].bone_name, "Bip001_Pelvis");
+        let p0 = ef_clip.tracks[0].sample_pos(0.0, ef_clip.fps).unwrap();
+        assert!((p0.x - 0.16).abs() < 1e-5 && (p0.y - 0.02).abs() < 1e-5);
     }
 }
