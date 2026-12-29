@@ -119,6 +119,7 @@ def main() -> int:
     state = None
     prev_body = None
     prev_pins = None
+    prev_valid_pos = None
     n_cloth_verts = 0
     n_body_verts = 0
     n_pinned = 0
@@ -186,12 +187,12 @@ def main() -> int:
                     tri_ke=float(tri_ke),
                     tri_ka=float(tri_ka),
                     edge_ke=float(edge_ke),
-                    cloth_friction=float(friction),
+                    friction=float(friction),
                 )
                 solver_cfg = replace(
                     base_cfg.solver,
-                    iterations=max(4, min(25, int(iterations))),
-                    collision_backend="grid",
+                    iterations=max(8, min(30, int(iterations))),
+                    scale_scope="component",
                 )
                 model = ModelBuilder(rest_t, cfaces_t, pinned=pin_mask_t).build(
                     material=material, config=base_cfg.physics
@@ -205,6 +206,7 @@ def main() -> int:
                 )
                 prev_body = body_t.clone()
                 prev_pins = rest_t[pin_mask_t].clone() if n_pinned > 0 else None
+                prev_valid_pos = rest_t.clone()
                 state = State(rest_t.clone(), torch.zeros_like(rest_t))
 
                 # 1 warm-up step so JIT/CUDA graph init finishes during INIT
@@ -242,11 +244,15 @@ def main() -> int:
                     free_m = (~pin_mask_t)[:, None].to(torch.float32)
                     state.velocity.add_(free_m * wvec[None, :] * 0.015)
 
+                body_delta_m = float((cur_body - prev_body).norm(dim=-1).max().item())
+                eff_substeps = max(substeps, int(np.ceil(body_delta_m / 0.006)))
+                eff_substeps = max(1, min(12, eff_substeps))
+
                 controls = []
                 b0 = prev_body
                 p0 = prev_pins
-                for s in range(1, substeps + 1):
-                    a = s / float(substeps)
+                for s in range(1, eff_substeps + 1):
+                    a = s / float(eff_substeps)
                     b_s = prev_body * (1.0 - a) + cur_body * a
                     p_s = (prev_pins * (1.0 - a) + cur_pins * a) if (cur_pins is not None and p0 is not None) else cur_pins
                     controls.append(Control(b0, b_s, p_s, None))
@@ -255,15 +261,44 @@ def main() -> int:
 
                 with torch.no_grad():
                     solver.step_many(state, controls, compute_last_energy=False)
-                    # Sanitize any non-finite outliers back to previous pinned/rest positions
-                    if not torch.isfinite(state.positions).all():
-                        state.positions = torch.where(torch.isfinite(state.positions), state.positions, model.rest)
+                    # Hard divergence / explosion guard: reject NaN/Inf, out-of-bbox flight, or
+                    # genuine physical polygon explosion (free-edge stretch > 6x AND > 80 mm, or any edge > 180 mm stretch)
+                    finite_ok = bool(torch.isfinite(state.positions).all().item())
+                    if finite_ok:
+                        ratios = model.edge_ratios(state.positions)
+                        s_i, e_i = model.edges.T
+                        cur_lens = (state.positions[e_i] - state.positions[s_i]).norm(dim=-1)
+                        abs_stretch = (cur_lens - model.rest_edge_length).clamp_min(0.0)
+                        max_abs_stretch = float(abs_stretch.max().item()) if abs_stretch.numel() > 0 else 0.0
+                        free_e = (~pin_mask_t[s_i]) & (~pin_mask_t[e_i])
+                        if free_e.any():
+                            max_edge_ratio = float(ratios[free_e].max().item())
+                            max_free_stretch = float(abs_stretch[free_e].max().item())
+                        else:
+                            max_edge_ratio = float(ratios.max().item()) if ratios.numel() > 0 else 1.0
+                            max_free_stretch = max_abs_stretch
+                        bmin = cur_body.min(dim=0).values - 1.2
+                        bmax = cur_body.max(dim=0).values + 1.2
+                        in_bounds = bool(
+                            ((state.positions >= bmin) & (state.positions <= bmax)).all().item()
+                        )
+                        exploded = (not in_bounds) or (max_abs_stretch > 0.18) or (max_edge_ratio > 6.5 and max_free_stretch > 0.06)
+                    else:
+                        max_edge_ratio = 999.0
+                        exploded = True
+
+                    if exploded:
+                        rec = prev_valid_pos.clone() if prev_valid_pos is not None else model.rest.clone()
+                        if cur_pins is not None and n_pinned > 0:
+                            rec[pin_mask_t] = cur_pins
+                        state.positions = rec
                         state.velocity.zero_()
-                    ratios = model.edge_ratios(state.positions)
-                    max_edge_ratio = float(ratios.max().item()) if ratios.numel() > 0 else 1.0
-                    # Measure body penetration depth directly on FREE cloth vertices via NeDO's body query
+                        max_edge_ratio = 999.0
+                    else:
+                        prev_valid_pos = state.positions.clone()
+
                     max_depth_mm = 0.0
-                    if solver.body_query is not None:
+                    if solver.body_query is not None and max_edge_ratio < 900.0:
                         free_pos = state.positions[~pin_mask_t]
                         if free_pos.shape[0] > 0:
                             planes = solver.body_query.allocate_planes(len(free_pos), device)
@@ -301,6 +336,7 @@ def main() -> int:
                 state = State(c_t, torch.zeros_like(c_t))
                 prev_body = b_t
                 prev_pins = c_t[pin_mask_t].clone() if n_pinned > 0 else None
+                prev_valid_pos = c_t.clone()
                 write_resp(bin_out, ST_OK, b"")
 
             else:

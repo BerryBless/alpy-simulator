@@ -205,6 +205,9 @@ struct ClothLegGuardVert {
     vert_idx: usize,
     /// Rest outward horizontal direction in hips-local space so skirt vertices push forward/outward!
     rest_outward_local: Vec3,
+    /// Rest-pose clearance to each leg capsule (`L/R thigh, L/R shin`) so tight skirts/hems
+    /// never balloon outward in rest pose while still clearing swinging thighs!
+    rest_leg_clearance: [f32; 4],
 }
 
 #[derive(Debug, Clone)]
@@ -390,12 +393,24 @@ impl HairChainSolver {
         let l_arm = rig.l_upper_arm;
         let r_arm = rig.r_upper_arm;
 
+        let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
+        // Convert world-space capsule offsets into each bone's rest-local frame so 3ds Max Biped
+        // (`Bip001_*`, where local +X is world +Y and local +Y is world +Z!) and UE5 rigs NEVER get
+        // sideways torso/pelvis/head capsules! Keep Alet bit-exact.
+        let w2l = |bi: usize, world_delta: Vec3| -> Vec3 {
+            if has_alet_hair {
+                world_delta
+            } else {
+                skel.bones[bi].rest_world_rot.inverse() * world_delta
+            }
+        };
+
         if let Some(h) = self.head_bone {
             self.body_specs.push(BodyCapsuleSpec {
                 bone_a: h,
                 bone_b: h,
-                offset_a: Vec3::new(0.0, 0.055, 0.01),
-                offset_b: Vec3::new(0.0, 0.115, -0.005),
+                offset_a: w2l(h, Vec3::new(0.0, 0.055, 0.01)),
+                offset_b: w2l(h, Vec3::new(0.0, 0.115, -0.005)),
                 radius_a: 0.088,
                 radius_b: 0.084,
                 is_leg: false,
@@ -410,7 +425,7 @@ impl HairChainSolver {
                 bone_a: n,
                 bone_b: h,
                 offset_a: Vec3::ZERO,
-                offset_b: Vec3::new(0.0, 0.02, 0.0),
+                offset_b: w2l(h, Vec3::new(0.0, 0.02, 0.0)),
                 radius_a: 0.052,
                 radius_b: 0.054,
                 is_leg: false,
@@ -422,10 +437,10 @@ impl HairChainSolver {
             self.body_specs.push(BodyCapsuleSpec {
                 bone_a: c,
                 bone_b: n,
-                offset_a: Vec3::new(0.0, -0.05, 0.0),
+                offset_a: w2l(c, Vec3::new(0.0, -0.05, 0.0)),
                 offset_b: Vec3::ZERO,
-                radius_a: 0.112,
-                radius_b: 0.078,
+                radius_a: 0.104,
+                radius_b: 0.074,
                 is_leg: false,
                 min_skin_ra: 0.0,
                 min_skin_rb: 0.0,
@@ -458,14 +473,23 @@ impl HairChainSolver {
             });
         }
 
-        let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
-        // Measure REAL anatomical skin radii from actual rest-pose skinned leg vertices (p97) so
-        // thigh/shin capsules NEVER under-estimate a character's legs (fixes Ashley thigh poke-through!).
+        let all_loose_cloth_bones: HashSet<usize> = skel
+            .bones
+            .iter()
+            .enumerate()
+            .filter_map(|(bi, b)| (b.is_skinned && is_loose_cloth_bone_name(&b.name)).then_some(bi))
+            .collect();
+
+        // Measure REAL anatomical skin radii from actual rest-pose skinned leg vertices while
+        // STRICTLY excluding loose cloth bones (`clothes_yifu_*` parented under `L_Thigh`!) and
+        // flared skirt/coat fabric meshes so thigh capsules NEVER balloon skirts!
         let measure_limb_skin_radii = |bone_a: usize,
                                        bone_b: usize,
                                        limb_bones: &HashSet<usize>,
                                        def_ra: f32,
-                                       def_rb: f32|
+                                       def_rb: f32,
+                                       max_ra: f32,
+                                       max_rb: f32|
          -> (f32, f32) {
             let pa = skel.bones[bone_a].rest_world_pos;
             let pb = skel.bones[bone_b].rest_world_pos;
@@ -474,76 +498,96 @@ impl HairChainSolver {
             if ab_len_sq < 1e-6 {
                 return (def_ra, def_rb);
             }
-            let mut upper = Vec::new();
-            let mut lower = Vec::new();
-            for sm in &actor.submeshes {
-                if !sm.is_skinned {
-                    continue;
-                }
-                let role = actor
-                    .materials
-                    .get(sm.material_index)
-                    .map(|m| m.surface_role)
-                    .unwrap_or(forge_assets::SurfaceRole::Fabric);
-                if !matches!(
-                    role,
-                    forge_assets::SurfaceRole::Skin | forge_assets::SurfaceRole::Stocking
-                ) && !sm.is_body_mesh
-                {
-                    continue;
-                }
-                for (vi, &p) in sm.base_positions.iter().enumerate() {
-                    let j = sm.skin_joints[vi];
-                    let w = sm.skin_weights[vi];
-                    let mut lw = 0.0f32;
-                    for k in 0..4 {
-                        if limb_bones.contains(&(j[k] as usize)) {
-                            lw += w[k];
-                        }
-                    }
-                    if lw < 0.40 {
+            let collect = |skin_only: bool, min_lw: f32, r_cap_max: f32| -> (Vec<f32>, Vec<f32>) {
+                let mut upper = Vec::new();
+                let mut lower = Vec::new();
+                for sm in &actor.submeshes {
+                    if !sm.is_skinned {
                         continue;
                     }
-                    let t = (p - pa).dot(ab) / ab_len_sq;
-                    if !(0.05..=0.98).contains(&t) {
+                    let role = actor
+                        .materials
+                        .get(sm.material_index)
+                        .map(|m| m.surface_role)
+                        .unwrap_or(forge_assets::SurfaceRole::Fabric);
+                    if skin_only
+                        && !matches!(
+                            role,
+                            forge_assets::SurfaceRole::Skin | forge_assets::SurfaceRole::Stocking
+                        )
+                    {
                         continue;
                     }
-                    let closest = pa + ab * t;
-                    let r = p.distance(closest);
-                    if r > 0.025 && r < 0.165 {
-                        if t <= 0.48 {
-                            upper.push(r);
-                        } else {
-                            lower.push(r);
+                    for (vi, &p) in sm.base_positions.iter().enumerate() {
+                        let j = sm.skin_joints[vi];
+                        let w = sm.skin_weights[vi];
+                        let mut lw = 0.0f32;
+                        let mut cw = 0.0f32;
+                        for k in 0..4 {
+                            let bi = j[k] as usize;
+                            if limb_bones.contains(&bi) {
+                                lw += w[k];
+                            }
+                            if all_loose_cloth_bones.contains(&bi) {
+                                cw += w[k];
+                            }
+                        }
+                        if lw < min_lw || cw > 0.02 {
+                            continue;
+                        }
+                        let t = (p - pa).dot(ab) / ab_len_sq;
+                        if !(0.06..=0.96).contains(&t) {
+                            continue;
+                        }
+                        let closest = pa + ab * t;
+                        let r = p.distance(closest);
+                        if r > 0.025 && r < r_cap_max {
+                            if t <= 0.48 {
+                                upper.push(r);
+                            } else {
+                                lower.push(r);
+                            }
                         }
                     }
                 }
-            }
-            let p97 = |v: &mut Vec<f32>, fallback: f32| -> f32 {
+                (upper, lower)
+            };
+            let (mut upper, mut lower) = collect(true, 0.45, 0.125);
+            let pct = if upper.len() >= 16 || lower.len() >= 16 {
+                0.95f32
+            } else {
+                // Fallback when tights/legs are baked inside a combined cloth mesh (e.g. Endmin):
+                // strictly sample vertices bound >= 88% to pure leg bones with 0 cloth weight!
+                let (u2, l2) = collect(false, 0.88, 0.095);
+                upper = u2;
+                lower = l2;
+                0.85f32
+            };
+            let quant = |v: &mut Vec<f32>, fallback: f32| -> f32 {
                 if v.len() < 12 {
                     return fallback;
                 }
                 v.sort_by(|a, b| a.total_cmp(b));
-                let idx = ((v.len() as f32) * 0.97) as usize;
+                let idx = ((v.len() as f32) * pct) as usize;
                 v[idx.min(v.len() - 1)]
             };
             (
-                p97(&mut upper, def_ra).clamp(0.055, 0.135),
-                p97(&mut lower, def_rb).clamp(0.038, 0.105),
+                quant(&mut upper, def_ra).clamp(0.045, max_ra),
+                quant(&mut lower, def_rb).clamp(0.032, max_rb),
             )
         };
 
         // For non-Alet clothed rigs (Endfield, Silver Palace, Catalog) that simulate skirt/dress/coat/
-        // sleeve/ribbon chains alongside hair, add measured full torso/pelvis/thigh/shin/arm capsules!
+        // sleeve/ribbon chains alongside hair, add properly-oriented torso/pelvis/thigh/shin/arm capsules!
         if !has_alet_hair {
             if let Some(hips) = rig.hips {
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: hips,
                     bone_b: hips,
-                    offset_a: Vec3::new(0.0, -0.05, 0.0),
-                    offset_b: Vec3::new(0.0, 0.07, 0.0),
-                    radius_a: 0.138,
-                    radius_b: 0.128,
+                    offset_a: w2l(hips, Vec3::new(0.0, -0.04, 0.0)),
+                    offset_b: w2l(hips, Vec3::new(0.0, 0.05, 0.0)),
+                    radius_a: 0.092,
+                    radius_b: 0.086,
                     is_leg: false,
                     min_skin_ra: 0.0,
                     min_skin_rb: 0.0,
@@ -553,77 +597,86 @@ impl HairChainSolver {
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: hips,
                     bone_b: c,
-                    offset_a: Vec3::new(0.0, 0.02, 0.0),
-                    offset_b: Vec3::new(0.0, -0.02, 0.0),
-                    radius_a: 0.120,
-                    radius_b: 0.114,
+                    offset_a: w2l(hips, Vec3::new(0.0, 0.02, 0.0)),
+                    offset_b: w2l(c, Vec3::new(0.0, -0.02, 0.0)),
+                    radius_a: 0.088,
+                    radius_b: 0.092,
                     is_leg: false,
                     min_skin_ra: 0.0,
                     min_skin_rb: 0.0,
                 });
             }
-            let l_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+            let mut l_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
                 actor,
                 &[rig.l_thigh],
             );
-            let r_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+            let mut r_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
                 actor,
                 &[rig.r_thigh],
             );
+            // CRITICAL: Strip cloth bones parented under thigh bones (e.g. Endfield `clothes_yifu_L_*`)
+            // so leg radius measurement NEVER mistakes skirt hems for thigh skin!
+            l_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+            r_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+
             if let (Some(lt), Some(ls)) = (rig.l_thigh, rig.l_shin) {
-                let (sra, srb) = measure_limb_skin_radii(lt, ls, &l_leg_set, 0.092, 0.068);
+                let (sra, srb) =
+                    measure_limb_skin_radii(lt, ls, &l_leg_set, 0.076, 0.056, 0.098, 0.074);
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: lt,
                     bone_b: ls,
                     offset_a: Vec3::ZERO,
                     offset_b: Vec3::ZERO,
-                    radius_a: sra + 0.016,
-                    radius_b: srb + 0.014,
+                    radius_a: sra + 0.010,
+                    radius_b: srb + 0.008,
                     is_leg: true,
-                    min_skin_ra: sra + 0.006,
-                    min_skin_rb: srb + 0.005,
+                    min_skin_ra: sra + 0.004,
+                    min_skin_rb: srb + 0.003,
                 });
             }
             if let (Some(rt), Some(rs)) = (rig.r_thigh, rig.r_shin) {
-                let (sra, srb) = measure_limb_skin_radii(rt, rs, &r_leg_set, 0.092, 0.068);
+                let (sra, srb) =
+                    measure_limb_skin_radii(rt, rs, &r_leg_set, 0.076, 0.056, 0.098, 0.074);
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: rt,
                     bone_b: rs,
                     offset_a: Vec3::ZERO,
                     offset_b: Vec3::ZERO,
-                    radius_a: sra + 0.016,
-                    radius_b: srb + 0.014,
+                    radius_a: sra + 0.010,
+                    radius_b: srb + 0.008,
                     is_leg: true,
-                    min_skin_ra: sra + 0.006,
-                    min_skin_rb: srb + 0.005,
+                    min_skin_ra: sra + 0.004,
+                    min_skin_rb: srb + 0.003,
                 });
             }
             if let (Some(ls), Some(lf)) = (rig.l_shin, rig.l_foot) {
-                let (sra, srb) = measure_limb_skin_radii(ls, lf, &l_leg_set, 0.058, 0.042);
+                let (sra, srb) =
+                    measure_limb_skin_radii(ls, lf, &l_leg_set, 0.050, 0.036, 0.068, 0.052);
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: ls,
                     bone_b: lf,
                     offset_a: Vec3::ZERO,
                     offset_b: Vec3::ZERO,
-                    radius_a: sra + 0.012,
-                    radius_b: srb + 0.010,
+                    radius_a: sra + 0.008,
+                    radius_b: srb + 0.006,
                     is_leg: true,
-                    min_skin_ra: sra + 0.005,
-                    min_skin_rb: srb + 0.004,
+                    min_skin_ra: sra + 0.003,
+                    min_skin_rb: srb + 0.003,
                 });
             }
             if let (Some(rs), Some(rf)) = (rig.r_shin, rig.r_foot) {
-                let (sra, srb) = measure_limb_skin_radii(rs, rf, &r_leg_set, 0.058, 0.042);
+                let (sra, srb) =
+                    measure_limb_skin_radii(rs, rf, &r_leg_set, 0.050, 0.036, 0.068, 0.052);
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: rs,
                     bone_b: rf,
                     offset_a: Vec3::ZERO,
                     offset_b: Vec3::ZERO,
-                    radius_a: sra + 0.012,
-                    radius_b: srb + 0.010,
+                    radius_a: sra + 0.008,
+                    radius_b: srb + 0.006,
                     is_leg: true,
-                    min_skin_ra: sra + 0.005,
-                    min_skin_rb: srb + 0.004,
+                    min_skin_ra: sra + 0.003,
+                    min_skin_rb: srb + 0.003,
                 });
             }
             if let (Some(la), Some(lf)) = (rig.l_upper_arm, rig.l_forearm) {
@@ -933,6 +986,23 @@ impl HairChainSolver {
                     ) {
                         continue;
                     }
+                    let rest_leg_caps: Vec<WorldCapsule> = self
+                        .body_specs
+                        .iter()
+                        .filter(|s| s.is_leg)
+                        .take(4)
+                        .map(|s| WorldCapsule {
+                            a: skel.bones[s.bone_a].rest_world_pos
+                                + skel.bones[s.bone_a].rest_world_rot * s.offset_a,
+                            b: skel.bones[s.bone_b].rest_world_pos
+                                + skel.bones[s.bone_b].rest_world_rot * s.offset_b,
+                            ra: s.min_skin_ra,
+                            rb: s.min_skin_rb,
+                            is_leg: true,
+                            min_skin_ra: s.min_skin_ra,
+                            min_skin_rb: s.min_skin_rb,
+                        })
+                        .collect();
                     for (vi, &bp) in sm.base_positions.iter().enumerate() {
                         let j = sm.skin_joints[vi];
                         let w = sm.skin_weights[vi];
@@ -950,10 +1020,15 @@ impl HairChainSolver {
                                 out = out.normalize();
                             }
                             let out_local = (inv_hips_rot * out).try_normalize().unwrap_or(Vec3::Z);
+                            let mut rest_leg_clearance = [1.0f32; 4];
+                            for (lci, cap) in rest_leg_caps.iter().enumerate() {
+                                rest_leg_clearance[lci] = dist_point_to_tapered_capsule_axis(bp, cap);
+                            }
                             self.cloth_leg_guard_verts.push(ClothLegGuardVert {
                                 submesh_idx: smi,
                                 vert_idx: vi,
                                 rest_outward_local: out_local,
+                                rest_leg_clearance,
                             });
                         }
                     }
@@ -1008,7 +1083,7 @@ impl HairChainSolver {
             let out_w = (hips_rot * g.rest_outward_local)
                 .try_normalize()
                 .unwrap_or(Vec3::Z);
-            for cap in &leg_caps {
+            for (lci, cap) in leg_caps.iter().take(4).enumerate() {
                 let ab = cap.b - cap.a;
                 let ab_len_sq = ab.length_squared();
                 if ab_len_sq < 1e-8 {
@@ -1020,7 +1095,10 @@ impl HairChainSolver {
                 }
                 let t = t_raw.clamp(0.0, 1.0);
                 let closest = cap.a + ab * t;
-                let r = cap.ra + (cap.rb - cap.ra) * t;
+                let base_r = cap.ra + (cap.rb - cap.ra) * t;
+                // Respect each vertex's rest clearance so tight hems NEVER balloon outward at rest
+                // (0.00 mm rest shift), while skirts starting outside skin keep full `base_r` guard!
+                let r = base_r.min(g.rest_leg_clearance[lci]);
                 let diff = p - closest;
                 let dist = diff.length();
                 if dist < r {

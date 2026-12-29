@@ -43,6 +43,9 @@ pub struct BodyColliderCapsule {
     pub bone_b: usize,
     pub offset_a: Vec3,
     pub offset_b: Vec3,
+    /// Unit vector in `bone_a`'s rest local space orthogonal to the capsule axis, rotated smoothly
+    /// by `pose.world_rot(bone_a)` each frame so the capsule mesh NEVER branch-flips 90° during swings!
+    pub rest_perp_local: Vec3,
     pub radius_a: f32,
     pub radius_b: f32,
     pub rings: usize,
@@ -94,8 +97,13 @@ impl BodyColliderCapsule {
         } else {
             pose.world_rot(self.bone_a) * Vec3::Y
         };
-        let seed = if axis.y.abs() < 0.85 { Vec3::Y } else { Vec3::X };
-        let t1 = axis.cross(seed).normalize_or_zero();
+        let ref_world = pose.world_rot(self.bone_a) * self.rest_perp_local;
+        let t1 = (ref_world - axis * ref_world.dot(axis))
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let seed = if axis.y.abs() < 0.85 { Vec3::Y } else { Vec3::X };
+                axis.cross(seed).normalize_or_zero()
+            });
         let t2 = axis.cross(t1).normalize_or_zero();
         // South pole at pa - axis * radius_a
         out.push(pa - axis * self.radius_a);
@@ -156,6 +164,7 @@ pub struct NedoTelemetry {
     pub last_step_ms: f32,
     pub max_body_depth_mm: f32,
     pub max_edge_ratio: f32,
+    pub frame_seq: u64,
     pub status_note: String,
 }
 
@@ -171,6 +180,7 @@ impl Default for NedoTelemetry {
             last_step_ms: 0.0,
             max_body_depth_mm: 0.0,
             max_edge_ratio: 1.0,
+            frame_seq: 0,
             status_note: "Pure Rust 기본 의상 엔진".to_string(),
         }
     }
@@ -312,6 +322,56 @@ fn find_nedo_checkpoint(repo: &Path) -> Option<PathBuf> {
     pts.pop()
 }
 
+/// Filters loose cloth bones suited for NeDO 2D-sheet vertex simulation (skirts, dresses, coats,
+/// capes, ribbons, feathers, hems, scarves, kilts), excluding tight elbow-bending sleeves/cuffs
+/// and rigid tiny earrings/pendants (which stay cleanly driven by the skeleton/Pure Rust solver).
+fn is_nedo_garment_bone_name(name: &str) -> bool {
+    if !is_loose_cloth_bone_name(name) {
+        return false;
+    }
+    let low = name.to_ascii_lowercase();
+    !(low.contains("xiuzi")
+        || low.contains("xiuko")
+        || low.contains("waixiu")
+        || low.contains("sleeve")
+        || low.contains("cuff")
+        || low.contains("earring")
+        || low.contains("ear_base")
+        || low.contains("pendant")
+        || low.contains("tassel"))
+}
+
+/// Pushes a point `p` cleanly outside all `capsules` (at `pose`) by `margin` meters when inside.
+fn push_point_outside_capsules(p: Vec3, pose: &PoseBuffer, capsules: &[BodyColliderCapsule], margin: f32) -> Vec3 {
+    let mut out = p;
+    for cap in capsules {
+        let pa = pose.world_pos(cap.bone_a) + pose.world_rot(cap.bone_a) * cap.offset_a;
+        let pb = pose.world_pos(cap.bone_b) + pose.world_rot(cap.bone_b) * cap.offset_b;
+        let ab = pb - pa;
+        let ab_len_sq = ab.length_squared();
+        let t = if ab_len_sq > 1e-8 {
+            ((out - pa).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let closest = pa + ab * t;
+        let r_cap = cap.radius_a + (cap.radius_b - cap.radius_a) * t + margin;
+        let diff = out - closest;
+        let d = diff.length();
+        if d < r_cap {
+            let dir = if d > 1e-6 {
+                diff / d
+            } else {
+                let axis = ab.try_normalize().unwrap_or(Vec3::Y);
+                let seed = if axis.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+                axis.cross(seed).try_normalize().unwrap_or(Vec3::Z)
+            };
+            out = closest + dir * r_cap;
+        }
+    }
+    out
+}
+
 /// Extracts a watertight, UV-seam-welded dynamic garment mesh + body collider mesh from ANY
 /// `ForgeActor` (Endfield, Silver Palace, VRM, Catalog) using its loose cloth bone weights.
 pub fn extract_nedo_binding(
@@ -324,10 +384,16 @@ pub fn extract_nedo_binding(
         return None;
     }
 
+    let all_loose_cloth_bones: HashSet<usize> = skel
+        .bones
+        .iter()
+        .enumerate()
+        .filter_map(|(bi, b)| (b.is_skinned && is_loose_cloth_bone_name(&b.name)).then_some(bi))
+        .collect();
     let loose_cloth_bone: Vec<bool> = skel
         .bones
         .iter()
-        .map(|b| b.is_skinned && is_loose_cloth_bone_name(&b.name))
+        .map(|b| b.is_skinned && is_nedo_garment_bone_name(&b.name))
         .collect();
     if !loose_cloth_bone.iter().any(|&v| v) {
         return None;
@@ -340,8 +406,7 @@ pub fn extract_nedo_binding(
     let mut cloth_max_w: Vec<f32> = Vec::new();
     let mut cloth_boundary_pin: Vec<bool> = Vec::new();
     let mut orig_to_welded_map: HashMap<(usize, usize), usize> = HashMap::new();
-    let mut cloth_faces: Vec<[i32; 3]> = Vec::new();
-    let mut touched_set: HashSet<usize> = HashSet::new();
+    let mut raw_faces: Vec<([i32; 3], usize)> = Vec::new();
 
     let mut seen_tris: HashSet<[i32; 3]> = HashSet::new();
     let mut edge_counts: HashMap<(i32, i32), u8> = HashMap::new();
@@ -408,6 +473,9 @@ pub fn extract_nedo_binding(
             );
             let u = if let Some(&existing) = weld_lookup.get(&key) {
                 cloth_max_w[existing] = cloth_max_w[existing].max(v_cloth_w[vi]);
+                if touches_rigid[vi] && !cloth_boundary_pin[existing] {
+                    cloth_rep_source[existing] = (smi, vi);
+                }
                 cloth_boundary_pin[existing] |= touches_rigid[vi];
                 existing
             } else {
@@ -425,9 +493,6 @@ pub fn extract_nedo_binding(
         };
 
         for tri in sm.indices.chunks_exact(3) {
-            if cloth_faces.len() >= MAX_REALTIME_CLOTH_TRIS {
-                break;
-            }
             let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
             if a >= v_cloth_w.len() || b >= v_cloth_w.len() || c >= v_cloth_w.len() {
                 continue;
@@ -441,11 +506,15 @@ pub fn extract_nedo_binding(
             if ua == ub || ub == uc || uc == ua {
                 continue;
             }
-            let e01 = (pb - pa).length_squared();
-            let e12 = (pc - pb).length_squared();
-            let e20 = (pa - pc).length_squared();
-            // Skip degenerate & sub-millimeter needle slivers that cause numerical edge_ratio spikes
-            if e01 < 1e-6 || e12 < 1e-6 || e20 < 1e-6 || (pb - pa).cross(pc - pa).length_squared() < 1e-12 {
+            let l0 = (pb - pa).length();
+            let l1 = (pc - pb).length();
+            let l2 = (pa - pc).length();
+            let min_l = l0.min(l1).min(l2);
+            let max_l = l0.max(l1).max(l2);
+            let area2 = (pb - pa).cross(pc - pa).length();
+            // Reject sub-2mm slivers & needle triangles (aspect ratio > 12 or altitude < 1 mm)
+            // whose stiff Hessian condition numbers cause NeDO learned-optimizer divergence!
+            if min_l < 0.0020 || max_l > min_l * 12.0 || area2 < max_l * 0.0010 {
                 continue;
             }
             // Enforce strict 2-manifold edge topology (required by NeDO hinge bending):
@@ -470,14 +539,77 @@ pub fn extract_nedo_binding(
             for e in edges {
                 *edge_counts.entry(e).or_insert(0) += 1;
             }
-            cloth_faces.push([ua as i32, ub as i32, uc as i32]);
-            touched_set.insert(smi);
+            raw_faces.push(([ua as i32, ub as i32, uc as i32], smi));
         }
     }
 
-    if cloth_faces.len() < 16 || rest_cloth_verts.len() < 16 {
+    if raw_faces.len() < 24 || rest_cloth_verts.len() < 24 {
         return None;
     }
+
+    // Group manifold triangles into connected garment islands, drop tiny rigid detail badges/zippers
+    // (< 24 faces or bbox diag < 6 cm), and greedily pack WHOLE islands up to MAX_REALTIME_CLOTH_TRIS
+    // so we NEVER slice a garment island in half with an unpinned tearing seam!
+    let cloth_faces: Vec<[i32; 3]>;
+    let mut touched_set: HashSet<usize> = HashSet::new();
+    {
+        let n_v = rest_cloth_verts.len();
+        let mut vert_tris: Vec<Vec<usize>> = vec![Vec::new(); n_v];
+        for (fi, &(f, _)) in raw_faces.iter().enumerate() {
+            vert_tris[f[0] as usize].push(fi);
+            vert_tris[f[1] as usize].push(fi);
+            vert_tris[f[2] as usize].push(fi);
+        }
+        let mut f_vis = vec![false; raw_faces.len()];
+        let mut islands: Vec<Vec<usize>> = Vec::new();
+        let mut stack = Vec::new();
+        for start_f in 0..raw_faces.len() {
+            if f_vis[start_f] {
+                continue;
+            }
+            f_vis[start_f] = true;
+            stack.push(start_f);
+            let mut comp_f = Vec::new();
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            while let Some(fi) = stack.pop() {
+                comp_f.push(fi);
+                let f = raw_faces[fi].0;
+                for &vi in &f {
+                    let p = rest_cloth_verts[vi as usize];
+                    bmin = bmin.min(p);
+                    bmax = bmax.max(p);
+                    for &nf in &vert_tris[vi as usize] {
+                        if !f_vis[nf] {
+                            f_vis[nf] = true;
+                            stack.push(nf);
+                        }
+                    }
+                }
+            }
+            if comp_f.len() >= 24 && bmin.distance(bmax) >= 0.06 {
+                islands.push(comp_f);
+            }
+        }
+        islands.sort_by(|a, b| b.len().cmp(&a.len()));
+        let mut chosen_faces = Vec::new();
+        for island in islands {
+            if chosen_faces.len() + island.len() > MAX_REALTIME_CLOTH_TRIS {
+                continue;
+            }
+            for fi in island {
+                let (f, smi) = raw_faces[fi];
+                chosen_faces.push(f);
+                touched_set.insert(smi);
+            }
+        }
+        cloth_faces = chosen_faces;
+    }
+
+    if cloth_faces.len() < 24 {
+        return None;
+    }
+    let mut cloth_faces = cloth_faces;
 
     // Compact strictly to vertices referenced by at least one kept manifold triangle (zero orphan verts!)
     let mut old_to_new: Vec<Option<usize>> = vec![None; rest_cloth_verts.len()];
@@ -509,8 +641,8 @@ pub fn extract_nedo_binding(
     cloth_boundary_pin = compact_bpin;
 
     // Build pin mask: pin seam/rigid-adjacent/low-cloth-weight vertices. Also ensure every
-    // connected cloth island has at least 1 pinned vertex (its highest-Y vertex) so detached
-    // ribbons/feathers never free-fall off the character!
+    // connected cloth island has at least 2% pinned top-band vertices so detached ribbons/feathers
+    // never free-fall off the character!
     let mut pin_mask: Vec<bool> = (0..rest_cloth_verts.len())
         .map(|u| cloth_boundary_pin[u] || cloth_max_w[u] < 0.25)
         .collect();
@@ -549,7 +681,6 @@ pub fn extract_nedo_binding(
                 }
             }
             if !has_pin && !comp.is_empty() {
-                // Pin top 2% (at least 2 vertices when available) of an otherwise unpinned cloth island
                 comp.sort_by(|&a, &b| rest_cloth_verts[b].y.total_cmp(&rest_cloth_verts[a].y));
                 let k_pin = (comp.len() / 50).max(2).min(comp.len());
                 for &u in &comp[..k_pin] {
@@ -558,15 +689,6 @@ pub fn extract_nedo_binding(
             }
         }
     }
-    let free_count = pin_mask.iter().filter(|&&p| !p).count();
-    if free_count < 8 {
-        return None;
-    }
-    let pin_indices: Vec<usize> = pin_mask
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| p.then_some(i))
-        .collect();
 
     let mut scatter_map: Vec<(usize, usize, usize)> = orig_to_welded_map
         .into_iter()
@@ -577,14 +699,19 @@ pub fn extract_nedo_binding(
     touched_submeshes.sort_unstable();
 
     // 2. Build closed watertight measured anatomical body capsules (pelvis, torso, thighs, shins,
-    //    upper arms) directly from the character's REAL skinned body vertices so NeDO's
-    //    `BodyContactQuery` NEVER suffers from open-mesh holes or backside normal flips under dresses!
+    //    upper arms) using world-to-local offsets (so Biped `Bip001_Pelvis` where local +Y is world +Z
+    //    NEVER gets a sideways torpedo capsule!) and excluding loose cloth bones from leg measurements!
     let rig = forge_physics::UniversalRigMap::resolve(actor);
+    let w2l = |bi: usize, world_delta: Vec3| -> Vec3 {
+        skel.bones[bi].rest_world_rot.inverse() * world_delta
+    };
     let measure_limb = |bone_a: usize,
                         bone_b: usize,
                         limb_bones: &HashSet<usize>,
                         def_ra: f32,
-                        def_rb: f32|
+                        def_rb: f32,
+                        max_ra: f32,
+                        max_rb: f32|
      -> (f32, f32) {
         let pa = skel.bones[bone_a].rest_world_pos;
         let pb = skel.bones[bone_b].rest_world_pos;
@@ -593,66 +720,97 @@ pub fn extract_nedo_binding(
         if ab_len_sq < 1e-6 {
             return (def_ra, def_rb);
         }
-        let mut upper = Vec::new();
-        let mut lower = Vec::new();
-        for sm in &actor.submeshes {
-            if !sm.is_skinned {
-                continue;
-            }
-            let role = actor
-                .materials
-                .get(sm.material_index)
-                .map(|m| m.surface_role)
-                .unwrap_or(SurfaceRole::Fabric);
-            if !matches!(role, SurfaceRole::Skin | SurfaceRole::Stocking) && !sm.is_body_mesh {
-                continue;
-            }
-            for (vi, &p) in sm.base_positions.iter().enumerate() {
-                let j = sm.skin_joints[vi];
-                let w = sm.skin_weights[vi];
-                let lw: f32 = (0..4)
-                    .filter(|&k| limb_bones.contains(&(j[k] as usize)))
-                    .map(|k| w[k])
-                    .sum();
-                if lw < 0.40 {
+        let collect = |skin_only: bool, min_lw: f32, r_cap_max: f32| -> (Vec<f32>, Vec<f32>) {
+            let mut upper = Vec::new();
+            let mut lower = Vec::new();
+            for sm in &actor.submeshes {
+                if !sm.is_skinned {
                     continue;
                 }
-                let t = (p - pa).dot(ab) / ab_len_sq;
-                if !(0.06..=0.96).contains(&t) {
+                let role = actor
+                    .materials
+                    .get(sm.material_index)
+                    .map(|m| m.surface_role)
+                    .unwrap_or(SurfaceRole::Fabric);
+                if skin_only && !matches!(role, SurfaceRole::Skin | SurfaceRole::Stocking) {
                     continue;
                 }
-                let r = p.distance(pa + ab * t);
-                if r > 0.025 && r < 0.16 {
-                    if t <= 0.48 {
-                        upper.push(r);
-                    } else {
-                        lower.push(r);
+                for (vi, &p) in sm.base_positions.iter().enumerate() {
+                    let j = sm.skin_joints[vi];
+                    let w = sm.skin_weights[vi];
+                    let mut lw = 0.0f32;
+                    let mut cw = 0.0f32;
+                    for k in 0..4 {
+                        let bi = j[k] as usize;
+                        if limb_bones.contains(&bi) {
+                            lw += w[k];
+                        }
+                        if all_loose_cloth_bones.contains(&bi) {
+                            cw += w[k];
+                        }
+                    }
+                    if lw < min_lw || cw > 0.02 {
+                        continue;
+                    }
+                    let t = (p - pa).dot(ab) / ab_len_sq;
+                    if !(0.06..=0.96).contains(&t) {
+                        continue;
+                    }
+                    let r = p.distance(pa + ab * t);
+                    if r > 0.025 && r < r_cap_max {
+                        if t <= 0.48 {
+                            upper.push(r);
+                        } else {
+                            lower.push(r);
+                        }
                     }
                 }
             }
-        }
-        let p95 = |v: &mut Vec<f32>, fb: f32| -> f32 {
+            (upper, lower)
+        };
+        let (mut upper, mut lower) = collect(true, 0.45, 0.125);
+        let pct = if upper.len() >= 16 || lower.len() >= 16 {
+            0.94f32
+        } else {
+            let (u2, l2) = collect(false, 0.88, 0.095);
+            upper = u2;
+            lower = l2;
+            0.85f32
+        };
+        let quant = |v: &mut Vec<f32>, fb: f32| -> f32 {
             if v.len() < 12 {
                 return fb;
             }
             v.sort_by(|a, b| a.total_cmp(b));
-            v[((v.len() as f32) * 0.95) as usize].min(v[v.len() - 1])
+            v[((v.len() as f32) * pct) as usize].min(v[v.len() - 1])
         };
         (
-            p95(&mut upper, def_ra).clamp(0.045, 0.125),
-            p95(&mut lower, def_rb).clamp(0.032, 0.095),
+            quant(&mut upper, def_ra).clamp(0.045, max_ra),
+            quant(&mut lower, def_rb).clamp(0.032, max_rb),
         )
     };
 
-    let l_leg_set = forge_physics::UniversalRigMap::collect_subtree(actor, &[rig.l_thigh]);
-    let r_leg_set = forge_physics::UniversalRigMap::collect_subtree(actor, &[rig.r_thigh]);
+    let mut l_leg_set = forge_physics::UniversalRigMap::collect_subtree(actor, &[rig.l_thigh]);
+    let mut r_leg_set = forge_physics::UniversalRigMap::collect_subtree(actor, &[rig.r_thigh]);
+    l_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+    r_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+
     let mut body_capsules: Vec<BodyColliderCapsule> = Vec::new();
     let mut push_cap = |ba: usize, bb: usize, oa: Vec3, ob: Vec3, ra: f32, rb: f32| {
+        let pa = skel.bones[ba].rest_world_pos + skel.bones[ba].rest_world_rot * oa;
+        let pb = skel.bones[bb].rest_world_pos + skel.bones[bb].rest_world_rot * ob;
+        let axis = (pb - pa).try_normalize().unwrap_or(Vec3::Y);
+        let seed = if axis.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
+        let perp_world = axis.cross(seed).normalize_or_zero();
+        let rest_perp_local = (skel.bones[ba].rest_world_rot.inverse() * perp_world)
+            .try_normalize()
+            .unwrap_or(Vec3::Z);
         body_capsules.push(BodyColliderCapsule {
             bone_a: ba,
             bone_b: bb,
             offset_a: oa,
             offset_b: ob,
+            rest_perp_local,
             radius_a: ra,
             radius_b: rb,
             rings: 6,
@@ -663,59 +821,65 @@ pub fn extract_nedo_binding(
         push_cap(
             hips,
             hips,
-            Vec3::new(0.0, -0.04, 0.0),
-            Vec3::new(0.0, 0.04, 0.0),
-            0.102,
-            0.096,
+            w2l(hips, Vec3::new(0.0, -0.04, 0.0)),
+            w2l(hips, Vec3::new(0.0, 0.04, 0.0)),
+            0.088,
+            0.082,
         );
     }
     if let (Some(hips), Some(chest)) = (rig.hips, rig.chest.or(rig.spine)) {
         push_cap(
             hips,
             chest,
-            Vec3::new(0.0, 0.03, 0.0),
-            Vec3::new(0.0, -0.02, 0.0),
-            0.094,
-            0.098,
+            w2l(hips, Vec3::new(0.0, 0.02, 0.0)),
+            w2l(chest, Vec3::new(0.0, -0.02, 0.0)),
+            0.084,
+            0.088,
         );
     }
     if let (Some(lt), Some(ls)) = (rig.l_thigh, rig.l_shin) {
-        let (ra, rb) = measure_limb(lt, ls, &l_leg_set, 0.082, 0.060);
-        push_cap(lt, ls, Vec3::ZERO, Vec3::ZERO, ra + 0.004, rb + 0.004);
+        let (ra, rb) = measure_limb(lt, ls, &l_leg_set, 0.074, 0.056, 0.095, 0.072);
+        push_cap(lt, ls, Vec3::ZERO, Vec3::ZERO, ra + 0.003, rb + 0.003);
     }
     if let (Some(rt), Some(rs)) = (rig.r_thigh, rig.r_shin) {
-        let (ra, rb) = measure_limb(rt, rs, &r_leg_set, 0.082, 0.060);
-        push_cap(rt, rs, Vec3::ZERO, Vec3::ZERO, ra + 0.004, rb + 0.004);
+        let (ra, rb) = measure_limb(rt, rs, &r_leg_set, 0.074, 0.056, 0.095, 0.072);
+        push_cap(rt, rs, Vec3::ZERO, Vec3::ZERO, ra + 0.003, rb + 0.003);
     }
     if let (Some(ls), Some(lf)) = (rig.l_shin, rig.l_foot) {
-        let (ra, rb) = measure_limb(ls, lf, &l_leg_set, 0.052, 0.038);
-        push_cap(ls, lf, Vec3::ZERO, Vec3::ZERO, ra + 0.003, rb + 0.003);
+        let (ra, rb) = measure_limb(ls, lf, &l_leg_set, 0.048, 0.036, 0.066, 0.050);
+        push_cap(ls, lf, Vec3::ZERO, Vec3::ZERO, ra + 0.002, rb + 0.002);
     }
     if let (Some(rs), Some(rf)) = (rig.r_shin, rig.r_foot) {
-        let (ra, rb) = measure_limb(rs, rf, &r_leg_set, 0.052, 0.038);
-        push_cap(rs, rf, Vec3::ZERO, Vec3::ZERO, ra + 0.003, rb + 0.003);
+        let (ra, rb) = measure_limb(rs, rf, &r_leg_set, 0.048, 0.036, 0.066, 0.050);
+        push_cap(rs, rf, Vec3::ZERO, Vec3::ZERO, ra + 0.002, rb + 0.002);
     }
     if let (Some(la), Some(lf)) = (rig.l_upper_arm, rig.l_forearm) {
-        push_cap(la, lf, Vec3::ZERO, Vec3::ZERO, 0.040, 0.034);
+        push_cap(la, lf, Vec3::ZERO, Vec3::ZERO, 0.038, 0.032);
     }
     if let (Some(ra), Some(rf)) = (rig.r_upper_arm, rig.r_forearm) {
-        push_cap(ra, rf, Vec3::ZERO, Vec3::ZERO, 0.040, 0.034);
+        push_cap(ra, rf, Vec3::ZERO, Vec3::ZERO, 0.038, 0.032);
     }
 
     if body_capsules.is_empty() {
         return None;
     }
 
-    // Calibrate torso/pelvis/arm capsules against PINNED seam vertices so waistband/sleeve pins
-    // never start trapped inside a capsule while legs keep their full measured skin radii!
+    // Calibrate torso/pelvis/arm capsules cleanly against cloth vertices (both pinned & free) so
+    // non-leg capsules fit INSIDE tight waist skirts (ZERO ballooning!), while leg capsules keep
+    // their exact measured bare-skin radii (calibrated only against pinned seams).
+    let leg_cap_bones: HashSet<usize> = [rig.l_thigh, rig.r_thigh, rig.l_shin, rig.r_shin]
+        .into_iter()
+        .flatten()
+        .collect();
     for cap in &mut body_capsules {
+        let is_leg_cap = leg_cap_bones.contains(&cap.bone_a);
         let pa = pose.world_pos(cap.bone_a) + pose.world_rot(cap.bone_a) * cap.offset_a;
         let pb = pose.world_pos(cap.bone_b) + pose.world_rot(cap.bone_b) * cap.offset_b;
         let ab = pb - pa;
         let ab_len_sq = ab.length_squared();
         let mut min_scale = 1.0f32;
         for (u, &p) in rest_cloth_verts.iter().enumerate() {
-            if !pin_mask[u] {
+            if is_leg_cap && !pin_mask[u] {
                 continue;
             }
             let t = if ab_len_sq > 1e-8 {
@@ -732,43 +896,30 @@ pub fn extract_nedo_binding(
             }
         }
         if min_scale < 1.0 {
-            let s = min_scale.clamp(0.50, 1.0);
+            let s = min_scale.clamp(0.45, 1.0);
             cap.radius_a *= s;
             cap.radius_b *= s;
         }
     }
 
-    // Push EVERY free cloth vertex that starts inside any body capsule strictly outside (+5mm)
+    // Push any remaining free cloth vertex touching a body capsule cleanly outside (+4 mm)
+    // WITHOUT pinning mid-skirt vertices inside a capsule (prevents edge-ratio spikes & drag-in!)
     for (u, p) in rest_cloth_verts.iter_mut().enumerate() {
         if pin_mask[u] {
             continue;
         }
-        for cap in &body_capsules {
-            let pa = pose.world_pos(cap.bone_a) + pose.world_rot(cap.bone_a) * cap.offset_a;
-            let pb = pose.world_pos(cap.bone_b) + pose.world_rot(cap.bone_b) * cap.offset_b;
-            let ab = pb - pa;
-            let ab_len_sq = ab.length_squared();
-            let t = if ab_len_sq > 1e-8 {
-                ((*p - pa).dot(ab) / ab_len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let closest = pa + ab * t;
-            let r_cap = cap.radius_a + (cap.radius_b - cap.radius_a) * t + 0.005;
-            let diff = *p - closest;
-            let d = diff.length();
-            if d < r_cap {
-                let dir = if d > 1e-6 {
-                    diff / d
-                } else {
-                    let axis = ab.try_normalize().unwrap_or(Vec3::Y);
-                    let seed = if axis.z.abs() < 0.85 { Vec3::Z } else { Vec3::X };
-                    axis.cross(seed).try_normalize().unwrap_or(Vec3::Z)
-                };
-                *p = closest + dir * r_cap;
-            }
-        }
+        *p = push_point_outside_capsules(*p, pose, &body_capsules, 0.004);
     }
+
+    let free_count = pin_mask.iter().filter(|&&p| !p).count();
+    if free_count < 16 {
+        return None;
+    }
+    let pin_indices: Vec<usize> = pin_mask
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| p.then_some(i))
+        .collect();
 
     let mut body_faces: Vec<[i32; 3]> = Vec::new();
     let mut body_vert_count = 0usize;
@@ -852,6 +1003,7 @@ pub struct NedoClothBridge {
     binding: Option<NedoClothBinding>,
     latest_positions: Vec<Vec3>,
     has_live_frame: bool,
+    consecutive_bad_frames: u32,
     cmd_slot: Option<Arc<LatestStepSlot>>,
     cmd_wake_tx: Option<mpsc::Sender<()>>,
     evt_rx: Option<mpsc::Receiver<WorkerEvt>>,
@@ -880,6 +1032,7 @@ impl NedoClothBridge {
             binding: None,
             latest_positions: Vec::new(),
             has_live_frame: false,
+            consecutive_bad_frames: 0,
             cmd_slot: None,
             cmd_wake_tx: None,
             evt_rx: None,
@@ -914,6 +1067,7 @@ impl NedoClothBridge {
         self.binding = None;
         self.latest_positions.clear();
         self.has_live_frame = false;
+        self.consecutive_bad_frames = 0;
         self.stop_flag.store(false, Ordering::SeqCst);
     }
 
@@ -980,6 +1134,7 @@ impl NedoClothBridge {
             last_step_ms: 0.0,
             max_body_depth_mm: 0.0,
             max_edge_ratio: 1.0,
+            frame_seq: 0,
             status_note: format!(
                 "NVIDIA NeDO GPU 초기화 중 ({}트라이)...",
                 binding.cloth_faces.len()
@@ -1015,7 +1170,7 @@ impl NedoClothBridge {
     }
 
     /// Resets NeDO cloth positions and velocities cleanly to the current deformed pose (e.g. on
-    /// timeline scrub, clip switch, or Undo/Redo).
+    /// timeline scrub, clip switch, or Undo/Redo), pushing free vertices cleanly outside live capsules.
     pub fn reset_to_deformed(&mut self, pose: &PoseBuffer, deformed: &[DeformedSubMesh]) {
         let Some(binding) = &self.binding else {
             return;
@@ -1023,15 +1178,22 @@ impl NedoClothBridge {
         let cloth_verts: Vec<Vec3> = binding
             .cloth_rep_source
             .iter()
-            .map(|&(smi, vi)| {
-                deformed
+            .enumerate()
+            .map(|(u, &(smi, vi))| {
+                let p = deformed
                     .get(smi)
                     .and_then(|d| d.positions.get(vi).copied())
-                    .unwrap_or(Vec3::ZERO)
+                    .unwrap_or(binding.rest_cloth_verts[u]);
+                if binding.pin_mask[u] {
+                    p
+                } else {
+                    push_point_outside_capsules(p, pose, &binding.body_capsules, 0.003)
+                }
             })
             .collect();
         let body_verts = binding.eval_body_verts(pose);
         self.latest_positions = cloth_verts.clone();
+        self.consecutive_bad_frames = 0;
         if let Some(slot) = &self.cmd_slot {
             slot.store(WorkerCmd::Reset {
                 cloth_verts,
@@ -1111,17 +1273,33 @@ impl NedoClothBridge {
                         max_depth_mm,
                         max_edge_ratio,
                     } => {
-                        if cloth_verts.len() == self.latest_positions.len() {
+                        let sane = max_edge_ratio.is_finite()
+                            && max_edge_ratio <= 7.5
+                            && cloth_verts.len() == self.latest_positions.len()
+                            && cloth_verts.iter().all(|p| p.is_finite());
+                        if sane {
                             self.latest_positions = cloth_verts;
                             self.has_live_frame = true;
+                            self.consecutive_bad_frames = 0;
+                            self.telemetry.last_step_ms = step_ms;
+                            self.telemetry.max_body_depth_mm = max_depth_mm;
+                            self.telemetry.max_edge_ratio = max_edge_ratio;
+                            self.telemetry.frame_seq = self.telemetry.frame_seq.wrapping_add(1);
+                            self.telemetry.status_note = format!(
+                                "NeDO GPU ({}) · {:.1}ms/f · 관통 {:.2}mm",
+                                self.telemetry.device_name, step_ms, max_depth_mm
+                            );
+                        } else {
+                            self.consecutive_bad_frames =
+                                self.consecutive_bad_frames.saturating_add(1);
+                            self.telemetry.max_edge_ratio = max_edge_ratio;
+                            if self.consecutive_bad_frames >= 3 {
+                                self.telemetry.status = NedoStatus::Error;
+                                self.telemetry.status_note =
+                                    "NeDO 수치 발산 감지 -> Pure Rust 안전 폴백".to_string();
+                                self.has_live_frame = false;
+                            }
                         }
-                        self.telemetry.last_step_ms = step_ms;
-                        self.telemetry.max_body_depth_mm = max_depth_mm;
-                        self.telemetry.max_edge_ratio = max_edge_ratio;
-                        self.telemetry.status_note = format!(
-                            "NeDO GPU ({}) · {:.1}ms/f · 관통 {:.2}mm",
-                            self.telemetry.device_name, step_ms, max_depth_mm
-                        );
                     }
                     WorkerEvt::Error(msg) => {
                         self.telemetry.status = NedoStatus::Error;
@@ -1141,11 +1319,34 @@ impl NedoClothBridge {
         if self.latest_positions.len() != binding.rest_cloth_verts.len() {
             return false;
         }
+        // Hard physical sanity guard BEFORE scattering into viewport geometry: reject any frame
+        // where ANY vertex strays > 0.45 m from its live LBS skinned anchor (zero polygon explosion!)
+        let frame_sane = binding.scatter_map.iter().all(|&(smi, vi, u)| {
+            let p = self.latest_positions[u];
+            if !p.is_finite() {
+                return false;
+            }
+            if let Some(sub) = deformed.get(smi)
+                && let Some(&lbs_p) = sub.positions.get(vi)
+            {
+                return p.distance_squared(lbs_p) <= 0.45 * 0.45;
+            }
+            true
+        });
+        if !frame_sane {
+            self.consecutive_bad_frames = self.consecutive_bad_frames.saturating_add(1);
+            if self.consecutive_bad_frames >= 3 {
+                self.telemetry.status = NedoStatus::Error;
+                self.telemetry.status_note =
+                    "NeDO 변위 한계 초과 -> Pure Rust 안전 폴백".to_string();
+                self.has_live_frame = false;
+            }
+            return false;
+        }
         // Scatter watertight welded positions back to every original (submesh, vert) index!
         for &(smi, vi, u) in &binding.scatter_map {
             let p = self.latest_positions[u];
-            if p.is_finite()
-                && let Some(sub) = deformed.get_mut(smi)
+            if let Some(sub) = deformed.get_mut(smi)
                 && let Some(dst) = sub.positions.get_mut(vi)
             {
                 *dst = p;
@@ -1283,12 +1484,13 @@ fn run_nedo_worker_thread(
     init_payload.extend_from_slice(&(binding.cloth_faces.len() as u32).to_le_bytes());
     init_payload.extend_from_slice(&(init_body_verts.len() as u32).to_le_bytes());
     init_payload.extend_from_slice(&(binding.body_faces.len() as u32).to_le_bytes());
-    init_payload.extend_from_slice(&15u32.to_le_bytes()); // iterations (official NeDO 0.0 mm convergence)
-    init_payload.extend_from_slice(&0.32f32.to_le_bytes()); // density
-    init_payload.extend_from_slice(&28.0f32.to_le_bytes()); // tri_ke
-    init_payload.extend_from_slice(&52.0f32.to_le_bytes()); // tri_ka
-    init_payload.extend_from_slice(&0.008f32.to_le_bytes()); // edge_ke
-    init_payload.extend_from_slice(&0.42f32.to_le_bytes()); // friction
+    // Use official trained NeDO `config.yaml` material scale + 20 iterations (smooth C∞ capsules converge fast!)
+    init_payload.extend_from_slice(&20u32.to_le_bytes()); // iterations
+    init_payload.extend_from_slice(&0.20f32.to_le_bytes()); // density
+    init_payload.extend_from_slice(&10.0f32.to_le_bytes()); // tri_ke
+    init_payload.extend_from_slice(&20.0f32.to_le_bytes()); // tri_ka
+    init_payload.extend_from_slice(&0.001f32.to_le_bytes()); // edge_ke
+    init_payload.extend_from_slice(&0.60f32.to_le_bytes()); // friction
     push_vec3_slice(&mut init_payload, &binding.rest_cloth_verts);
     for f in &binding.cloth_faces {
         init_payload.extend_from_slice(&f[0].to_le_bytes());
@@ -1492,14 +1694,17 @@ mod tests {
             let mut got_frame = false;
             for _ in 0..8 {
                 sim.step(&mut doc, 1.0 / 60.0);
+                let prev_seq = bridge.telemetry.frame_seq;
                 bridge.submit_step(&sim.pose, &sim.deformed, 5, Vec3::ZERO);
                 let step_wait = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < step_wait {
-                    if bridge.poll_and_apply(&sim.actor, &mut sim.deformed) {
+                    if bridge.poll_and_apply(&sim.actor, &mut sim.deformed)
+                        && bridge.telemetry.frame_seq > prev_seq
+                    {
                         got_frame = true;
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    std::thread::sleep(Duration::from_millis(5));
                 }
             }
             assert!(got_frame, "NeDO GPU worker must produce live cloth frame");
@@ -1572,6 +1777,7 @@ mod tests {
                     adoc_n.timeline.paused = false;
                     let mut asim_n = SimulationEngine::new(asim.actor.clone(), &adoc_n);
                     asim_n.hair_sim.suppress_cloth_chains = true;
+                    asim_n.skin_all();
                     let mut abridge = NedoClothBridge::new();
                     abridge.set_enabled(true, &asim_n.actor, &asim_n.pose, &asim_n.deformed);
                     let dl = Instant::now() + Duration::from_secs(30);
@@ -1588,14 +1794,17 @@ mod tests {
                     let mut ashley_got = false;
                     for _ in 0..8 {
                         asim_n.step(&mut adoc_n, 1.0 / 60.0);
+                        let prev_seq = abridge.telemetry.frame_seq;
                         abridge.submit_step(&asim_n.pose, &asim_n.deformed, 5, Vec3::ZERO);
                         let sw = Instant::now() + Duration::from_secs(5);
                         while Instant::now() < sw {
-                            if abridge.poll_and_apply(&asim_n.actor, &mut asim_n.deformed) {
+                            if abridge.poll_and_apply(&asim_n.actor, &mut asim_n.deformed)
+                                && abridge.telemetry.frame_seq > prev_seq
+                            {
                                 ashley_got = true;
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(10));
+                            std::thread::sleep(Duration::from_millis(5));
                         }
                     }
                     assert!(ashley_got, "Ashley NeDO GPU must deliver live cloth frame");
@@ -1615,6 +1824,118 @@ mod tests {
                         abridge.telemetry.max_edge_ratio
                     );
                     abridge.shutdown();
+                }
+
+                // Also verify Endmin Female (`chr_0003_endminf_toon` — Bip001_* local+Y=+Z rig & 34k cloth_01!)
+                if let Some(endmin_path) = std::fs::read_dir(&cache_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| {
+                        p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("chr_0003_endminf_toon_") && n.ends_with(".glb"))
+                    })
+                {
+                    let endmin = load_actor_by_id_or_path(&endmin_path.to_string_lossy())
+                        .expect("load cached EndminF");
+
+                    // 1) Pure Rust rest-pose check: compare Pure Rust cloth+leg-guard vs pure LBS
+                    //    at the exact same IdleBreath frame-0 pose -> ZERO skirt mushroom ballooning!
+                    let mut edoc_rest = ForgeDocument::default();
+                    edoc_rest.timeline.clip = MotionClipId::IdleBreath;
+                    edoc_rest.timeline.paused = true;
+                    let esim_rest = SimulationEngine::new(endmin.clone(), &edoc_rest);
+                    let mut esim_lbs = SimulationEngine::new(endmin.clone(), &edoc_rest);
+                    esim_lbs.hair_sim.suppress_cloth_chains = true;
+                    esim_lbs.skin_all();
+                    let mut max_rest_shift_mm = 0.0f32;
+                    for (def_r, def_l) in esim_rest.deformed.iter().zip(esim_lbs.deformed.iter()) {
+                        for (pr, pl) in def_r.positions.iter().zip(def_l.positions.iter()) {
+                            max_rest_shift_mm = max_rest_shift_mm.max(pr.distance(*pl) * 1000.0);
+                        }
+                    }
+                    eprintln!(
+                        "[Pure Rust PASS] EndminF: chains={} cloth_chains={} cloth_vs_lbs_rest_shift={:.3}mm",
+                        esim_rest.hair_sim.chain_count(),
+                        esim_rest.hair_sim.cloth_chain_count(),
+                        max_rest_shift_mm
+                    );
+                    assert!(
+                        max_rest_shift_mm < 5.0,
+                        "EndminF rest pose must NOT balloon skirts! got cloth_vs_lbs_shift={:.3}mm",
+                        max_rest_shift_mm
+                    );
+
+                    // 2) NeDO GPU live run with Jogging + mid-motion warmup->active reset_to_deformed handoff!
+                    let mut edoc = ForgeDocument::default();
+                    edoc.timeline.clip = MotionClipId::Jogging;
+                    edoc.timeline.paused = false;
+                    let mut esim = SimulationEngine::new(endmin, &edoc);
+                    esim.hair_sim.suppress_cloth_chains = true;
+                    let mut ebridge = NedoClothBridge::new();
+                    ebridge.set_enabled(true, &esim.actor, &esim.pose, &esim.deformed);
+                    let dl = Instant::now() + Duration::from_secs(30);
+                    while Instant::now() < dl && ebridge.telemetry.status == NedoStatus::Initializing {
+                        ebridge.poll_and_apply(&esim.actor, &mut esim.deformed);
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    assert_eq!(
+                        ebridge.telemetry.status,
+                        NedoStatus::Active,
+                        "EndminF NeDO GPU failed: {}",
+                        ebridge.telemetry.status_note
+                    );
+                    // Simulate mid-motion handoff (exact GUI warmup->active flow!)
+                    for _ in 0..10 {
+                        esim.step(&mut edoc, 1.0 / 60.0);
+                    }
+                    ebridge.reset_to_deformed(&esim.pose, &esim.deformed);
+                    let mut endmin_got = false;
+                    for _ in 0..12 {
+                        esim.step(&mut edoc, 1.0 / 60.0);
+                        let prev_seq = ebridge.telemetry.frame_seq;
+                        ebridge.submit_step(&esim.pose, &esim.deformed, 5, Vec3::ZERO);
+                        let sw = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < sw {
+                            if ebridge.poll_and_apply(&esim.actor, &mut esim.deformed)
+                                && ebridge.telemetry.frame_seq > prev_seq
+                            {
+                                endmin_got = true;
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    assert!(
+                        endmin_got && ebridge.telemetry.status == NedoStatus::Active,
+                        "EndminF NeDO GPU must remain stable with zero explosion! status={:?} note={}",
+                        ebridge.telemetry.status,
+                        ebridge.telemetry.status_note
+                    );
+                    assert!(
+                        ebridge.telemetry.max_edge_ratio <= 7.5,
+                        "EndminF NeDO edge ratio exploded: {:.3}",
+                        ebridge.telemetry.max_edge_ratio
+                    );
+                    assert!(
+                        ebridge.telemetry.max_body_depth_mm < 1.0,
+                        "EndminF NeDO penetration too high: {:.3} mm",
+                        ebridge.telemetry.max_body_depth_mm
+                    );
+                    eprintln!(
+                        "[NeDO GPU PASS] EndminF: verts={} tris={} pins={} body_tris={} step={:.2}ms max_depth={:.4}mm edge_ratio={:.3}",
+                        ebridge.telemetry.cloth_verts,
+                        ebridge.telemetry.cloth_tris,
+                        ebridge.telemetry.pinned_verts,
+                        ebridge.telemetry.body_tris,
+                        ebridge.telemetry.last_step_ms,
+                        ebridge.telemetry.max_body_depth_mm,
+                        ebridge.telemetry.max_edge_ratio
+                    );
+                    ebridge.shutdown();
                 }
             }
         }
