@@ -51,18 +51,18 @@ pub enum DockTab {
 impl DockTab {
     fn title(self) -> &'static str {
         match self {
-            DockTab::Outliner => "씬 아웃라이너",
-            DockTab::Catalog => "3D 카탈로그",
+            DockTab::Outliner => "캐릭터",
+            DockTab::Catalog => "카탈로그",
             DockTab::Viewport => "3D 뷰포트",
-            DockTab::InspectorSoft => "연조직 (240 Hz)",
-            DockTab::InspectorHairCloth => "헤어 · 의상",
-            DockTab::InspectorBody => "체형 (14ch)",
-            DockTab::InspectorMotion => "모션 · 무기",
-            DockTab::InspectorVtuber => "VTuber 표정",
-            DockTab::InspectorOptics => "2m–2µm 현미경",
-            DockTab::InspectorExt => "확장 · MCP",
-            DockTab::TimelineWaveform => "타임라인 & 파형",
-            DockTab::AiActionLog => "AI 작업 로그",
+            DockTab::InspectorSoft => "연조직",
+            DockTab::InspectorHairCloth => "헤어·옷",
+            DockTab::InspectorBody => "체형",
+            DockTab::InspectorMotion => "모션",
+            DockTab::InspectorVtuber => "표정",
+            DockTab::InspectorOptics => "현미경",
+            DockTab::InspectorExt => "렌더·AI",
+            DockTab::TimelineWaveform => "타임라인",
+            DockTab::AiActionLog => "AI 로그",
         }
     }
 }
@@ -601,45 +601,54 @@ fn draw_studio_top_bar(
 ) {
     egui::Panel::top("forge_top_bar").show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             ui.label(
-                RichText::new("PHYSICS FORGE STUDIO")
+                RichText::new("ALPY STUDIO")
                     .strong()
-                    .color(Color32::from_rgb(106, 188, 255)),
+                    .color(Color32::from_rgb(112, 194, 255)),
             );
             ui.separator();
 
-            if ui.button("파일 열기").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
-                    .pick_file()
-            {
-                pending_cmd.push(ForgeCommand::LoadActor {
-                    actor_id: path.to_string_lossy().to_string(),
-                });
-            }
-            if ui.button("세션 저장").clicked() {
-                core.doc.camera = core.camera.state.clone();
-                core.doc.normalize_for_save();
-                match core.doc.save_atomic(session_path) {
-                    Ok(()) => core.status_banner = "세션 안전 저장 완료".into(),
-                    Err(e) => core.status_banner = format!("저장 실패: {e}"),
+            // 1. File dropdown menu (keeps top bar ultra-clean!)
+            ui.menu_button("파일 ▾", |ui| {
+                if ui.button("캐릭터 열기 (FBX/VRM/GLB/OBJ)...").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                        .pick_file()
+                    {
+                        pending_cmd.push(ForgeCommand::LoadActor {
+                            actor_id: path.to_string_lossy().to_string(),
+                        });
+                    }
+                    ui.close();
                 }
-            }
-            if ui.button("세션 불러오기").clicked() {
-                match ForgeDocument::load_strict(session_path) {
-                    Ok(d) => pending_cmd.push(ForgeCommand::ReplaceDocument {
-                        document: Box::new(d),
-                    }),
-                    Err(e) => core.status_banner = format!("불러오기 실패: {e}"),
+                ui.separator();
+                if ui.button("세션 저장").clicked() {
+                    core.doc.camera = core.camera.state.clone();
+                    core.doc.normalize_for_save();
+                    match core.doc.save_atomic(session_path) {
+                        Ok(()) => core.status_banner = "세션 안전 저장 완료".into(),
+                        Err(e) => core.status_banner = format!("저장 실패: {e}"),
+                    }
+                    ui.close();
                 }
-            }
+                if ui.button("세션 불러오기").clicked() {
+                    match ForgeDocument::load_strict(session_path) {
+                        Ok(d) => pending_cmd.push(ForgeCommand::ReplaceDocument {
+                            document: Box::new(d),
+                        }),
+                        Err(e) => core.status_banner = format!("불러오기 실패: {e}"),
+                    }
+                    ui.close();
+                }
+            });
 
-            ui.separator();
             if ui
                 .add_enabled(
                     core.stack.can_undo(),
-                    egui::Button::new(format!("실행취소 ({})", core.stack.undo_len())),
+                    egui::Button::new(format!("↩ ({})", core.stack.undo_len())),
                 )
+                .on_hover_text("실행취소 (Ctrl+Z)")
                 .clicked()
             {
                 if let Err(e) = core.undo() {
@@ -649,8 +658,9 @@ fn draw_studio_top_bar(
             if ui
                 .add_enabled(
                     core.stack.can_redo(),
-                    egui::Button::new(format!("다시실행 ({})", core.stack.redo_len())),
+                    egui::Button::new(format!("↪ ({})", core.stack.redo_len())),
                 )
+                .on_hover_text("다시실행 (Ctrl+Y)")
                 .clicked()
             {
                 if let Err(e) = core.redo() {
@@ -659,68 +669,49 @@ fn draw_studio_top_bar(
             }
 
             ui.separator();
-            for (mode, label) in [
-                (ShadingMode::StandardPbr, "PBR"),
-                (ShadingMode::EndfieldNpr, "Endfield"),
-                (ShadingMode::SilverPalace, "Silver"),
-                (ShadingMode::FemHeatmap, "변위 열지도"),
-                (ShadingMode::SolidClay, "점토"),
-                (ShadingMode::Wireframe, "와이어"),
+            ui.label(RichText::new("셰이더").small().color(Color32::from_rgb(148, 166, 192)));
+            for (mode, label, tip) in [
+                (ShadingMode::StandardPbr, "PBR", "표준 물리 기반 렌더링"),
+                (ShadingMode::EndfieldNpr, "엔필드", "엔드필드 HGRP 인게임 NPR 셰이더"),
+                (ShadingMode::SilverPalace, "실버팰리스", "실버 팰리스 UE5 파스텔 PBR-Cel 셰이더"),
+                (ShadingMode::FemHeatmap, "열지도", "연조직 변위 0–32 mm 히트맵"),
             ] {
                 if ui
                     .selectable_label(core.doc.viewport.shading_mode == mode, label)
+                    .on_hover_text(tip)
                     .clicked()
                 {
                     pending_cmd.push(ForgeCommand::SetShadingMode { mode });
                 }
             }
+            ui.menu_button("기타 ▾", |ui| {
+                for (mode, label) in [
+                    (ShadingMode::SolidClay, "점토 (스컬프팅)"),
+                    (ShadingMode::Wireframe, "와이어프레임"),
+                ] {
+                    if ui
+                        .selectable_label(core.doc.viewport.shading_mode == mode, label)
+                        .clicked()
+                    {
+                        pending_cmd.push(ForgeCommand::SetShadingMode { mode });
+                        ui.close();
+                    }
+                }
+            });
 
             ui.separator();
-            let mut bones = core.doc.viewport.show_bones;
-            let mut nodes = core.doc.viewport.show_soft_nodes;
-            let mut com = core.doc.viewport.show_com_fulcrum;
-            if ui.checkbox(&mut bones, "뼈대").changed() {
-                pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                    show_grid: None,
-                    show_bones: Some(bones),
-                    show_soft_nodes: None,
-                    show_com_fulcrum: None,
-                    show_trajectories: None,
-                    show_wireframe_overlay: None,
-                });
-            }
-            if ui.checkbox(&mut nodes, "노드").changed() {
-                pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                    show_grid: None,
-                    show_bones: None,
-                    show_soft_nodes: Some(nodes),
-                    show_com_fulcrum: None,
-                    show_trajectories: None,
-                    show_wireframe_overlay: None,
-                });
-            }
-            if ui.checkbox(&mut com, "CoM/지지면").changed() {
-                pending_cmd.push(ForgeCommand::SetOverlayFlags {
-                    show_grid: None,
-                    show_bones: None,
-                    show_soft_nodes: None,
-                    show_com_fulcrum: Some(com),
-                    show_trajectories: None,
-                    show_wireframe_overlay: None,
-                });
-            }
-
-            ui.separator();
-            for (tool, label) in [
-                (ViewportTool::Select, "선택[1]"),
-                (ViewportTool::Poke, "찌르기[2]"),
-                (ViewportTool::SkinDent, "압입[3]"),
-                (ViewportTool::ClothPin, "핀[4]"),
-                (ViewportTool::HairWind, "바람[5]"),
-                (ViewportTool::BonePose, "포즈[6]"),
+            ui.label(RichText::new("도구").small().color(Color32::from_rgb(148, 166, 192)));
+            for (tool, label, tip) in [
+                (ViewportTool::Select, "선택[1]", "본 선택 (단축키 1)"),
+                (ViewportTool::Poke, "찌르기[2]", "드래그로 연조직 터치·흔들기 (단축키 2)"),
+                (ViewportTool::SkinDent, "압입[3]", "클릭/드래그로 피부 눌림·올풀림 (단축키 3)"),
+                (ViewportTool::ClothPin, "핀[4]", "의상 고정 및 당기기 (단축키 4)"),
+                (ViewportTool::HairWind, "바람[5]", "드래그로 헤어 돌풍 불기 (단축키 5)"),
+                (ViewportTool::BonePose, "포즈[6]", "선택한 본 회전 편집 (단축키 6)"),
             ] {
                 if ui
                     .selectable_label(core.doc.viewport.active_tool == tool, label)
+                    .on_hover_text(tip)
                     .clicked()
                 {
                     pending_cmd.push(ForgeCommand::SetActiveTool { tool });
@@ -728,33 +719,58 @@ fn draw_studio_top_bar(
             }
 
             ui.separator();
-            let nav_label = match core.doc.viewport.nav_preset {
-                NavPreset::Unity => "조작: Unity(기본)",
-                NavPreset::Blender => "조작: Blender",
-            };
-            if ui.button(nav_label).clicked() {
-                let next = match core.doc.viewport.nav_preset {
-                    NavPreset::Unity => NavPreset::Blender,
-                    NavPreset::Blender => NavPreset::Unity,
+            ui.menu_button("표시 · 조작 ▾", |ui| {
+                let mut bones = core.doc.viewport.show_bones;
+                let mut nodes = core.doc.viewport.show_soft_nodes;
+                let mut com = core.doc.viewport.show_com_fulcrum;
+                if ui.checkbox(&mut bones, "뼈대 표시").changed() {
+                    pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: Some(bones),
+                        show_soft_nodes: None,
+                        show_com_fulcrum: None,
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+                if ui.checkbox(&mut nodes, "연조직 노드 표시").changed() {
+                    pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: None,
+                        show_soft_nodes: Some(nodes),
+                        show_com_fulcrum: None,
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+                if ui.checkbox(&mut com, "무게중심(CoM) · 지지면 표시").changed() {
+                    pending_cmd.push(ForgeCommand::SetOverlayFlags {
+                        show_grid: None,
+                        show_bones: None,
+                        show_soft_nodes: None,
+                        show_com_fulcrum: Some(com),
+                        show_trajectories: None,
+                        show_wireframe_overlay: None,
+                    });
+                }
+                ui.separator();
+                let nav_label = match core.doc.viewport.nav_preset {
+                    NavPreset::Unity => "카메라 조작: Unity (클릭해 Blender 전환)",
+                    NavPreset::Blender => "카메라 조작: Blender (클릭해 Unity 전환)",
                 };
-                pending_cmd.push(ForgeCommand::SetNavPreset { preset: next });
-            }
-
-            ui.separator();
-            ui.label(
-                RichText::new(format!(
-                    "TetFEM:{}tets(inv={})",
-                    core.sim.tet_fem.telemetry.tetra_count,
-                    core.sim.tet_fem.telemetry.inversion_count
-                ))
-                .small()
-                .color(Color32::from_rgb(150, 215, 255)),
-            );
+                if ui.button(nav_label).clicked() {
+                    let next = match core.doc.viewport.nav_preset {
+                        NavPreset::Unity => NavPreset::Blender,
+                        NavPreset::Blender => NavPreset::Unity,
+                    };
+                    pending_cmd.push(ForgeCommand::SetNavPreset { preset: next });
+                }
+            });
 
             if let Some(b) = http_bridge {
                 ui.separator();
                 ui.label(
-                    RichText::new(format!("MCP Live: {}", b.bound_addr))
+                    RichText::new(format!("MCP {}", b.bound_addr))
                         .color(Color32::from_rgb(95, 224, 150))
                         .small(),
                 );
@@ -1179,139 +1195,163 @@ impl<'a> ForgeTabViewer<'a> {
     }
 
     fn ui_outliner(&mut self, ui: &mut egui::Ui) {
-        ui.heading("캐릭터 프리셋 (4인)");
-        ui.horizontal_wrapped(|ui| {
-            for (id, label) in [
-                ("alet_default", "알레트"),
-                ("endfield_laevat", "엔필 레바테인"),
-                ("silver_palace_alf", "실팰 알프"),
-                ("beacon_vrm", "비컨"),
-            ] {
-                if ui
-                    .selectable_label(self.core.doc.actor_id == id, label)
-                    .clicked()
-                {
-                    self.pending_cmd.push(ForgeCommand::LoadActor {
-                        actor_id: id.to_string(),
-                    });
-                }
-            }
-        });
-        ui.add_space(4.0);
-        if ui
-            .button(
-                RichText::new("+ 캐릭터 파일 불러오기 (FBX / VRM / GLB / OBJ)")
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                RichText::new("기본 캐릭터 (클릭 시 전용 셰이더 자동 적용)")
                     .strong()
-                    .color(Color32::from_rgb(130, 210, 255)),
-            )
-            .clicked()
-            && let Some(path) = rfd::FileDialog::new()
-                .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
-                .pick_file()
-        {
-            self.pending_cmd.push(ForgeCommand::LoadActor {
-                actor_id: path.to_string_lossy().to_string(),
-            });
-        }
-        ui.label(
-            RichText::new("팁: 창에 3D 파일(.fbx/.vrm/.glb/.obj)이나 모션(.bvh/.anim)을 드래그 앤 드롭해도 바로 열립니다.")
-                .small()
-                .color(Color32::from_rgb(152, 168, 192)),
-        );
+                    .color(Color32::from_rgb(220, 232, 248)),
+            );
+            ui.add_space(4.0);
+            egui::Grid::new("preset_char_grid")
+                .num_columns(2)
+                .spacing([6.0, 6.0])
+                .show(ui, |ui| {
+                    let presets = [
+                        ("alet_default", "알레트", "PBR · 연조직", ShadingMode::StandardPbr),
+                        ("endfield_laevat", "엔필 레바테인", "엔필드 NPR", ShadingMode::EndfieldNpr),
+                        ("silver_palace_alf", "실팰 알프", "실버팰리스", ShadingMode::SilverPalace),
+                        ("beacon_vrm", "비컨", "VRM 1.0", ShadingMode::StandardPbr),
+                    ];
+                    for (idx, (id, label, sub, rec_mode)) in presets.iter().enumerate() {
+                        let active = self.core.doc.actor_id == *id;
+                        let btn = egui::Button::new(
+                            RichText::new(format!("{label}\n{sub}")).size(12.0),
+                        )
+                        .min_size(egui::vec2(106.0, 38.0))
+                        .selected(active);
+                        if ui.add(btn).clicked() {
+                            self.pending_cmd.push(ForgeCommand::Batch {
+                                label: format!("프리셋 전환: {label}"),
+                                commands: vec![
+                                    ForgeCommand::LoadActor {
+                                        actor_id: (*id).to_string(),
+                                    },
+                                    ForgeCommand::SetShadingMode { mode: *rec_mode },
+                                ],
+                            });
+                        }
+                        if idx % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
 
-        let extra_avatars: Vec<(String, PathBuf)> = self
-            .core
-            .local_avatars_cache
-            .iter()
-            .filter(|(name, _)| {
-                !name.eq_ignore_ascii_case("endfield_laevat.glb")
-                    && !name.eq_ignore_ascii_case("silver_palace_alf.glb")
-                    && !name.eq_ignore_ascii_case("BEACON_VRM1.vrm")
-            })
-            .cloned()
-            .collect();
-        egui::CollapsingHeader::new(format!("추가 로컬 아바타 ({}개)", extra_avatars.len()))
-            .id_salt("outliner_local_avatars")
-            .default_open(!extra_avatars.is_empty())
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            if ui
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new(
+                        RichText::new("+ 파일에서 모델 불러오기")
+                            .strong()
+                            .color(Color32::from_rgb(138, 214, 255)),
+                    ),
+                )
+                .on_hover_text("FBX, VRM, GLB, GLTF, OBJ 파일을 직접 선택합니다")
+                .clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                    .pick_file()
+            {
+                self.pending_cmd.push(ForgeCommand::LoadActor {
+                    actor_id: path.to_string_lossy().to_string(),
+                });
+            }
+            ui.label(
+                RichText::new("파일을 창에 드래그 앤 드롭하거나 위 '카탈로그' 탭에서 바로 꺼낼 수 있어요.")
+                    .small()
+                    .color(Color32::from_rgb(148, 166, 192)),
+            );
+
+            ui.add_space(6.0);
+            let extra_avatars: Vec<(String, PathBuf)> = self
+                .core
+                .local_avatars_cache
+                .iter()
+                .filter(|(name, _)| {
+                    !name.eq_ignore_ascii_case("endfield_laevat.glb")
+                        && !name.eq_ignore_ascii_case("silver_palace_alf.glb")
+                        && !name.eq_ignore_ascii_case("BEACON_VRM1.vrm")
+                })
+                .cloned()
+                .collect();
+            egui::CollapsingHeader::new(format!("추가 로컬 아바타 ({}개)", extra_avatars.len()))
+                .id_salt("outliner_local_avatars")
+                .default_open(false)
+                .show(ui, |ui| {
                     if ui.small_button("목록 새로고침").clicked() {
                         self.core.refresh_local_avatars();
                     }
-                    ui.label(
-                        RichText::new("Assets/Avatars 폴더 자동 탐색")
-                            .small()
-                            .color(Color32::from_rgb(142, 156, 178)),
-                    );
-                });
-                if extra_avatars.is_empty() {
-                    ui.label(
-                        RichText::new("Assets/Avatars 폴더에 .vrm/.glb/.fbx/.obj 파일을 넣으면 여기에 바로 표시됩니다.")
-                            .small()
-                            .color(Color32::from_rgb(142, 156, 178)),
-                    );
-                } else {
-                    for (name, path) in &extra_avatars {
-                        let path_str = path.to_string_lossy().to_string();
-                        let active = self.core.doc.actor_id == path_str;
-                        if ui.selectable_label(active, name).clicked() {
-                            self.pending_cmd.push(ForgeCommand::LoadActor {
-                                actor_id: path_str,
-                            });
+                    if extra_avatars.is_empty() {
+                        ui.label(
+                            RichText::new("Assets/Avatars 폴더에 넣은 파일이 여기 표시됩니다.")
+                                .small()
+                                .color(Color32::from_rgb(142, 156, 178)),
+                        );
+                    } else {
+                        for (name, path) in &extra_avatars {
+                            let path_str = path.to_string_lossy().to_string();
+                            let active = self.core.doc.actor_id == path_str;
+                            if ui.selectable_label(active, name).clicked() {
+                                self.pending_cmd.push(ForgeCommand::LoadActor {
+                                    actor_id: path_str,
+                                });
+                            }
                         }
+                    }
+                });
+
+            if !self.core.recent_actors.is_empty() {
+                let recent = self.core.recent_actors.clone();
+                egui::CollapsingHeader::new(format!("최근 불러온 모델 ({}개)", recent.len()))
+                    .id_salt("outliner_recent_actors")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for item in &recent {
+                            let short = std::path::Path::new(item)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(item);
+                            let active = self.core.doc.actor_id == *item;
+                            if ui.selectable_label(active, short).on_hover_text(item).clicked() {
+                                self.pending_cmd.push(ForgeCommand::LoadActor {
+                                    actor_id: item.clone(),
+                                });
+                            }
+                        }
+                    });
+            }
+
+            ui.separator();
+            let bone_count = self.core.sim.actor.skeleton.unique_skinned_count();
+            egui::CollapsingHeader::new(format!(
+                "뼈대 계층 ({bone_count}본 · 고급 포즈용)"
+            ))
+            .id_salt("outliner_bone_hierarchy")
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("검색:");
+                    ui.text_edit_singleline(&mut self.core.bone_filter);
+                });
+                if !self.core.doc.bone_overrides.is_empty()
+                    && ui.button("본 포즈 오프셋 초기화").clicked()
+                {
+                    self.pending_cmd.push(ForgeCommand::ResetBoneOverrides);
+                }
+                let filter = self.core.bone_filter.to_ascii_lowercase();
+                for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
+                    if !b.is_skinned {
+                        continue;
+                    }
+                    if !filter.is_empty() && !b.name.to_ascii_lowercase().contains(&filter) {
+                        continue;
+                    }
+                    let sel = self.core.selected_bone == Some(bi);
+                    if ui.selectable_label(sel, &b.name).clicked() {
+                        self.core.selected_bone = Some(bi);
                     }
                 }
             });
-
-        if !self.core.recent_actors.is_empty() {
-            let recent = self.core.recent_actors.clone();
-            egui::CollapsingHeader::new(format!("최근 불러온 캐릭터 ({}개)", recent.len()))
-                .id_salt("outliner_recent_actors")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for item in &recent {
-                        let short = std::path::Path::new(item)
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or(item);
-                        let active = self.core.doc.actor_id == *item;
-                        if ui.selectable_label(active, short).on_hover_text(item).clicked() {
-                            self.pending_cmd.push(ForgeCommand::LoadActor {
-                                actor_id: item.clone(),
-                            });
-                        }
-                    }
-                });
-        }
-        ui.separator();
-
-        ui.label(format!(
-            "고유 스킨 뼈: {}개  |  연조직 노드: {}개",
-            self.core.sim.actor.skeleton.unique_skinned_count(),
-            self.core.sim.soft_tissue.nodes.len()
-        ));
-        ui.horizontal(|ui| {
-            ui.label("검색:");
-            ui.text_edit_singleline(&mut self.core.bone_filter);
-        });
-        if !self.core.doc.bone_overrides.is_empty() && ui.button("본 포즈 오프셋 초기화").clicked() {
-            self.pending_cmd.push(ForgeCommand::ResetBoneOverrides);
-        }
-
-        let filter = self.core.bone_filter.to_ascii_lowercase();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (bi, b) in self.core.sim.actor.skeleton.bones.iter().enumerate() {
-                if !b.is_skinned {
-                    continue;
-                }
-                if !filter.is_empty() && !b.name.to_ascii_lowercase().contains(&filter) {
-                    continue;
-                }
-                let sel = self.core.selected_bone == Some(bi);
-                if ui.selectable_label(sel, &b.name).clicked() {
-                    self.core.selected_bone = Some(bi);
-                }
-            }
         });
     }
 
@@ -1632,6 +1672,21 @@ impl<'a> ForgeTabViewer<'a> {
 
     fn ui_inspector_soft(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                RichText::new("가슴·둔부·복부·허벅지·팔뚝 5부위 실시간 탄성 물리를 조절합니다.")
+                    .small()
+                    .color(Color32::from_rgb(154, 174, 200)),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "체적 TetFEM: {}사면체 (반전 {}건)",
+                    self.core.sim.tet_fem.telemetry.tetra_count,
+                    self.core.sim.tet_fem.telemetry.inversion_count
+                ))
+                .small()
+                .color(Color32::from_rgb(122, 198, 245)),
+            );
+            ui.separator();
             let mut en = self.core.doc.soft_tissue.enabled;
             if ui.checkbox(&mut en, "240 Hz 연조직 물리 활성화").changed() {
                 self.pending_cmd

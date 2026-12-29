@@ -173,18 +173,7 @@ pub fn draw_viewport_overlays(
         }
     }
 
-    // 3. Top-Left Compact Pro HUD
-    let hud_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
-        EguiVec2::new(348.0, 56.0),
-    );
-    painter.rect_filled(hud_rect, 6.0, Color32::from_rgba_unmultiplied(15, 18, 25, 196));
-    painter.rect_stroke(
-        hud_rect,
-        6.0,
-        Stroke::new(1.0, Color32::from_rgb(54, 62, 78)),
-        egui::StrokeKind::Inside,
-    );
+    // 3. Top-Left Clean Auto-Sized Studio HUD (readable in under 3 seconds!)
     let peak_max = sim
         .soft_tissue
         .telemetry
@@ -199,28 +188,30 @@ pub fn draw_viewport_overlays(
         .iter()
         .copied()
         .fold(0.0f32, f32::max);
+    let shade_str = match doc.viewport.shading_mode {
+        ShadingMode::StandardPbr => "PBR",
+        ShadingMode::EndfieldNpr => "엔필드",
+        ShadingMode::SilverPalace => "실버팰리스",
+        ShadingMode::FemHeatmap => "변위 열지도",
+        ShadingMode::SolidClay => "점토",
+        ShadingMode::Wireframe => "와이어",
+    };
     let nav_str = match doc.viewport.nav_preset {
-        NavPreset::Unity => "Unity 조작 (RMB+WASD / Alt+LMB)",
-        NavPreset::Blender => "Blender 조작 (MMB / Shift+MMB)",
+        NavPreset::Unity => "우클릭+WASD 이동 · Alt+드래그 회전",
+        NavPreset::Blender => "휠드래그 회전 · Shift+휠드래그 이동",
     };
     let tool_str = match doc.viewport.active_tool {
         ViewportTool::Select => "선택 [1]",
         ViewportTool::Poke => "찌르기 [2]",
-        ViewportTool::SkinDent => "피부압박 [3]",
+        ViewportTool::SkinDent => "압입 [3]",
         ViewportTool::ClothPin => "의상핀 [4]",
         ViewportTool::HairWind => "바람 [5]",
         ViewportTool::BonePose => "본포즈 [6]",
     };
     let line1 = format!(
-        "{}  |  뼈 {}  정점 {}  |  {:.0} FPS  |  실시간 {:.1}mm (피크 {:.1}mm)",
-        sim.actor.name,
-        sim.actor.skeleton.unique_skinned_count(),
-        sim.actor.total_vertex_count(),
-        fps,
-        live_max,
-        peak_max
+        "{}  ·  {}  ·  {:.0} FPS  ·  탄성 {:.1}mm (피크 {:.1}mm)",
+        sim.actor.name, shade_str, fps, live_max, peak_max
     );
-    // L4-05: Show active external clip name when an external .bvh/.anim clip is playing!
     let clip_display = if let Some(ext_p) = doc.timeline.external_motion_path.as_deref() {
         let fname = std::path::Path::new(ext_p)
             .file_name()
@@ -231,21 +222,33 @@ pub fn draw_viewport_overlays(
         doc.timeline.clip.label_ko().to_string()
     };
     let line2 = format!(
-        "도구: {tool_str}  ·  {nav_str}  ·  클립: {clip_display} ({}/269)",
-        doc.timeline.frame
+        "도구: {tool_str}  ·  {nav_str}  ·  모션: {clip_display}"
+    );
+    let est_w = (line1.chars().count().max(line2.chars().count()) as f32 * 7.2 + 28.0)
+        .clamp(320.0, (rect.width() - 24.0).max(320.0));
+    let hud_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 12.0, rect.top() + 12.0),
+        EguiVec2::new(est_w, 50.0),
+    );
+    painter.rect_filled(hud_rect, 7.0, Color32::from_rgba_unmultiplied(14, 17, 24, 188));
+    painter.rect_stroke(
+        hud_rect,
+        7.0,
+        Stroke::new(1.0, Color32::from_rgb(56, 66, 86)),
+        egui::StrokeKind::Inside,
     );
     painter.text(
-        Pos2::new(hud_rect.left() + 10.0, hud_rect.top() + 17.0),
+        Pos2::new(hud_rect.left() + 12.0, hud_rect.top() + 16.0),
         Align2::LEFT_CENTER,
         line1,
         FontId::proportional(11.5),
-        Color32::from_rgb(230, 238, 252),
+        Color32::from_rgb(236, 242, 255),
     );
     painter.text(
-        Pos2::new(hud_rect.left() + 10.0, hud_rect.top() + 38.0),
+        Pos2::new(hud_rect.left() + 12.0, hud_rect.top() + 35.0),
         Align2::LEFT_CENTER,
         line2,
-        FontId::proportional(10.8),
-        Color32::from_rgb(156, 174, 202),
+        FontId::proportional(10.5),
+        Color32::from_rgb(162, 180, 208),
     );
 }

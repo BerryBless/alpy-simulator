@@ -64,6 +64,7 @@ fn gltf_default_material() -> MaterialSlot {
         is_cornea_catchlight: false,
         is_transparent_occluder: false,
         has_urp_mask: false,
+        has_gltf_orm: false,
         albedo_tex: None,
         normal_tex: None,
         mask_tex: None,
@@ -934,13 +935,17 @@ pub fn load_gltf_or_vrm_actor(path: &Path) -> Result<ForgeActor, AssetError> {
                 arr[2].as_f64().unwrap_or(0.68) as f32,
             ];
         }
+        let orm_tex = pbr
+            .metallic_roughness_texture()
+            .and_then(|t| decode_img(t.texture().source().index(), false));
+        let has_gltf_orm = orm_tex.is_some();
         materials.push(MaterialSlot {
             name: name.clone(),
             surface_role: role,
             base_color: pbr.base_color_factor(),
             shade_color,
             metallic: pbr.metallic_factor(),
-            roughness: pbr.roughness_factor().clamp(0.18, 0.96),
+            roughness: pbr.roughness_factor().clamp(0.14, 0.96),
             alpha_cutoff: cutoff,
             alpha_blend,
             // M4-11: Respect authored glTF `doubleSided` directly (do NOT force double-sided on Hair!)
@@ -950,13 +955,14 @@ pub fn load_gltf_or_vrm_actor(path: &Path) -> Result<ForgeActor, AssetError> {
             is_cornea_catchlight: false,
             is_transparent_occluder: false,
             has_urp_mask: false,
+            has_gltf_orm,
             albedo_tex: pbr
                 .base_color_texture()
                 .and_then(|t| decode_img(t.texture().source().index(), true)),
             normal_tex: mat
                 .normal_texture()
                 .and_then(|t| decode_img(t.texture().source().index(), false)),
-            mask_tex: None,
+            mask_tex: orm_tex,
         });
     }
     if materials.is_empty() {

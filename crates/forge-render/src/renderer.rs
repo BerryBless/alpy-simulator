@@ -751,7 +751,13 @@ impl ForgeRenderer {
                 ],
                 mat_flags: [
                     mat.surface_role as u32,
-                    u32::from(mat.has_urp_mask),
+                    if mat.has_urp_mask {
+                        1u32
+                    } else if mat.has_gltf_orm {
+                        2u32
+                    } else {
+                        0u32
+                    },
                     if mat.is_cornea_catchlight {
                         1u32
                     } else if mat.alpha_blend {
@@ -2040,6 +2046,8 @@ fn lighting_params(
         ShadingMode::FemHeatmap => [0.06, 0.08, 0.12],
         ShadingMode::Wireframe => [0.07, 0.08, 0.10],
         ShadingMode::SolidClay => [0.11, 0.12, 0.14],
+        ShadingMode::EndfieldNpr => [0.14, 0.145, 0.16],
+        ShadingMode::SilverPalace => [0.165, 0.18, 0.215],
         _ => [0.09, 0.105, 0.135],
     };
     match preset {

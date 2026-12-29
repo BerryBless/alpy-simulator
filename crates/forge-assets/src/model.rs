@@ -13,6 +13,7 @@ pub enum SurfaceRole {
     Silk = 5,
     Detail = 6,
     EyeCorneaCatchlight = 7,
+    Face = 11,
 }
 
 impl SurfaceRole {
@@ -32,10 +33,10 @@ impl SurfaceRole {
             Self::Iris
         } else if lower.contains("hair") {
             Self::Hair
+        } else if lower.contains("face") || lower.contains("head") {
+            Self::Face
         } else if (lower.contains("body") && !lower.contains("alfdefault"))
-            || lower.contains("head")
             || lower.contains("skin")
-            || lower.contains("face")
             || lower.contains("toe")
         {
             Self::Skin
@@ -72,6 +73,7 @@ pub struct MaterialSlot {
     pub is_cornea_catchlight: bool,
     pub is_transparent_occluder: bool,
     pub has_urp_mask: bool,
+    pub has_gltf_orm: bool,
     pub albedo_tex: Option<DecodedTexture>,
     pub normal_tex: Option<DecodedTexture>,
     pub mask_tex: Option<DecodedTexture>,
@@ -93,6 +95,7 @@ impl Default for MaterialSlot {
             is_cornea_catchlight: false,
             is_transparent_occluder: false,
             has_urp_mask: false,
+            has_gltf_orm: false,
             albedo_tex: None,
             normal_tex: None,
             mask_tex: None,

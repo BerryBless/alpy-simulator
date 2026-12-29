@@ -115,7 +115,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
 
     if (scene.render_flags.z == 1u) {
         let dist = distance(scene.cam_pos.xyz, wp);
-        let width = min(0.0022, dist * 0.00082);
+        let width = min(0.0011, dist * 0.00042);
         wp = wp + n * width;
     }
     out.clip_pos = scene.view_proj * vec4<f32>(wp, 1.0);
@@ -159,6 +159,54 @@ fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
     let d = 0.59;
     let e = 0.14;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Exact Arknights: Endfield HGRP UberPost + LutBuilder2D GameTonemap (ported from tm_nodes.py).
+// Preserves saturated crimson hair, deep matte-satin black cloth, and clean warm anime skin without pastel blowout!
+fn endfield_hgrp_tonemap(rgb: vec3<f32>, exposure: f32) -> vec3<f32> {
+    let v = min(max(rgb * exposure, vec3<f32>(0.0)), vec3<f32>(58.73));
+    // M_IN = M_AP0_AP1 * M_709_AP0 * M_LMS2LIN * M_LIN2LMS
+    let a = max(vec3<f32>(
+        dot(v, vec3<f32>(0.6130974, 0.3395231, 0.0473795)),
+        dot(v, vec3<f32>(0.0701937, 0.9163539, 0.0134524)),
+        dot(v, vec3<f32>(0.0206156, 0.1095698, 0.8698146)),
+    ), vec3<f32>(0.0));
+    let num = a * (2.785085 * a + 0.107772);
+    let den = a * (2.936045 * a + 0.887122) + 0.806889;
+    let y = clamp(num / max(den, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
+    let lum_ap1 = vec3<f32>(0.272228986, 0.674081981, 0.0536894985);
+    let ly = dot(y, lum_ap1);
+    let d = 0.93 * y + 0.07 * vec3<f32>(ly);
+    // M_AP1_709
+    let o = vec3<f32>(
+        dot(d, vec3<f32>(1.70505154, -0.621790707, -0.0832586810)),
+        dot(d, vec3<f32>(-0.130257145, 1.14080286, -0.0105481902)),
+        dot(d, vec3<f32>(-0.0240032692, -0.128968775, 1.15297163)),
+    );
+    let w = clamp((dot(a, lum_ap1) - 0.5) * 0.6666667, 0.0, 1.0);
+    let mx = max(max(o.x, o.y), max(o.z, 1e-5));
+    let nrm = clamp(o / mx, vec3<f32>(0.0), vec3<f32>(1.0));
+    return clamp(o + (nrm - o) * w, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Clean Khronos PBR-Neutral soft-shoulder tonemap for Silver Palace pastel/velvet UE5 look:
+// preserves exact pastel hair/skin & muted slate-blue fabrics without hue shift or chalky clipping.
+fn silver_neutral_tonemap(color_in: vec3<f32>, exposure: f32) -> vec3<f32> {
+    var color = max(color_in * exposure, vec3<f32>(0.0));
+    let start_compression = 0.78;
+    let desat = 0.12;
+    let x = min(color.x, min(color.y, color.z));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    color = max(color - vec3<f32>(offset), vec3<f32>(0.0));
+    let peak = max(color.x, max(color.y, color.z));
+    if (peak < start_compression) {
+        return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color = color * (new_peak / peak);
+    let g = 1.0 - 1.0 / (desat * (peak - new_peak) + 1.0);
+    return clamp(mix(color, vec3<f32>(new_peak), g), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn studio_ggx(f0: vec3<f32>, rough: f32, nl: f32, nv: f32, nh: f32, vh: f32) -> vec3<f32> {
@@ -239,13 +287,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
 
     let albedo_sample = textureSample(albedo_tex, linear_samp, in.uv);
 
-    // Inverted-hull Endfield outline pass
+    // Inverted-hull Endfield outline pass (subtle dark-albedo contour; skip face/iris/cornea/detail!)
     if (scene.render_flags.z == 1u) {
-        if (mat.mat_params.z > 0.0 || mat.mat_flags.z == 1u || mat.mat_flags.x == 3u || mat.mat_flags.x == 6u) {
+        if (mat.mat_params.z > 0.0 || mat.mat_flags.z == 1u || mat.mat_flags.x == 3u || mat.mat_flags.x == 6u || mat.mat_flags.x == 11u) {
             discard;
         }
         let base_lin = albedo_sample.rgb * mat.base_color.rgb;
-        let out_col = linear_to_srgb(0.12 * base_lin + vec3<f32>(0.026, 0.012, 0.025));
+        let out_col = linear_to_srgb(0.18 * base_lin + vec3<f32>(0.014, 0.011, 0.015));
         return vec4<f32>(out_col, 1.0);
     }
 
@@ -316,13 +364,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     let edge = pow(1.0 - nv, 3.0);
 
     var metal = clamp(mat.mat_params.x, 0.0, 1.0);
-    var rough = clamp(mat.mat_params.y, 0.16, 0.96);
+    var rough = clamp(mat.mat_params.y, 0.14, 0.96);
     var ao = 1.0;
     if (mat.mat_flags.y == 1u) {
+        // Unity URP MaskMap: R=Metal, G=AO, A=Smoothness
         let m = textureSample(mask_tex, linear_samp, in.uv);
         metal = clamp(m.r, 0.0, 1.0);
         ao = clamp(m.g, 0.25, 1.0);
-        rough = clamp(1.0 - m.a, 0.18, 0.95);
+        rough = clamp(1.0 - m.a, 0.16, 0.95);
+    } else if (mat.mat_flags.y == 2u) {
+        // Standard glTF 2.0 ORM / MetallicRoughness: R=AO, G=Roughness, B=Metallic
+        let m = textureSample(mask_tex, linear_samp, in.uv);
+        ao = clamp(m.r, 0.25, 1.0);
+        rough = clamp(m.g * mat.mat_params.y, 0.12, 0.96);
+        metal = clamp(m.b * mat.mat_params.x, 0.0, 1.0);
     }
 
     var base_c = albedo_sample.rgb * mat.base_color.rgb * vcol.rgb;
@@ -468,72 +523,136 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     var rgb = vec3<f32>(0.0);
 
     if (mode == 1u) {
-        // Endfield Cel-NPR (exact port of StudioLighting.cginc::EndfieldLight)
-        let coord = clamp(0.5 * nl + 0.58, 0.0, 1.0);
-        let aa = max(0.015, fwidth(coord) * 0.65);
-        let band = smoothstep(0.51 - aa, 0.51 + aa, coord);
-        let mid = smoothstep(0.33 - aa, 0.33 + aa, coord);
-        let cool = mix(vec3<f32>(0.57, 0.51, 0.68), clamp(mat.shade_color.rgb, vec3<f32>(0.3), vec3<f32>(0.86)), 0.26);
-        let dark = base_c * cool + vec3<f32>(0.003, 0.002, 0.008);
-        rgb = mix(dark, base_c * (0.93 + 0.10 * nl_sat), 0.22 * mid + 0.78 * band);
-        let glint = smoothstep(0.959, 0.978, nh);
-        let rim_e = vec3<f32>(1.0, 0.73, 0.48) * pow(1.0 - nv, 3.5) * clamp(0.5 + 0.5 * nl, 0.0, 1.0);
-        rgb = rgb * (0.54 + 0.46 * scene.key_color.w + 0.46 * amb.x);
-        rgb = rgb + rim_e * (0.23 + 0.5 * scene.rim_color.w) + glint * (0.012 + metal * 0.24) * mix(vec3<f32>(1.0), base_c, metal);
-    } else if (mode == 2u) {
-        // Silver Palace Hybrid PBR-NPR (exact port of StudioLighting.cginc::SilverLight)
-        let pearl = vec3<f32>(0.68, 0.83, 1.0);
-        let rose = vec3<f32>(1.0, 0.64, 0.59);
-        let key_w = scene.key_color.w;
-        let fill_w = amb.x + 0.12 + scene.fill_color.w * clamp(n.y * 0.6 + 0.5, 0.0, 1.0);
-        let wrap = clamp((nl + 0.38) / 1.38, 0.0, 1.0);
+        // Arknights: Endfield HGRP_CharacterNPR (authentic in-game PBR-Toon hybrid + HGRP GameTonemap!)
+        let ef_l = normalize(vec3<f32>(0.22, 0.52, 0.82));
+        let ef_h = normalize(ef_l + v);
+        let ef_nl = dot(n, ef_l);
+        let ef_nl_sat = max(ef_nl, 0.0);
+        let ef_nh = clamp(dot(n, ef_h), 0.0, 1.0);
+        let ef_vh = clamp(dot(v, ef_h), 0.0, 1.0);
+        let half_lambert = clamp(0.5 * ef_nl + 0.5, 0.0, 1.0);
 
-        if (role == 1u) {
-            // Porcelain wavelength-dependent SSS Skin
-            let scatter = clamp((vec3<f32>(nl) + vec3<f32>(0.74, 0.45, 0.38)) / vec3<f32>(1.74, 1.45, 1.38), vec3<f32>(0.0), vec3<f32>(1.0));
-            let red_s = exp(-9.0 * nl * nl) * 0.067 + 0.08 * edge * clamp(-nl, 0.0, 1.0);
-            let porcelain = mix(base_c, base_c * vec3<f32>(1.10, 0.99, 1.015) + vec3<f32>(0.017, 0.012, 0.021), 0.56);
-            rgb = porcelain * (fill_w * ao + 0.06 + key_w * scatter);
-            rgb = rgb + red_s * vec3<f32>(1.0, 0.19, 0.12) * base_c + vec3<f32>(0.048 * pow(nh, 32.0) + 0.022 * pow(nh, 96.0));
-            rgb = rgb + edge * 0.082 * rose;
+        if (role == 11u) {
+            // Endfield Anime Face: clean flat-lit porcelain skin, subtle warm peach shadow ONLY on deep side
+            let face_ramp = smoothstep(0.24, 0.54, half_lambert);
+            let face_shadow = base_c * vec3<f32>(0.83, 0.67, 0.66);
+            rgb = mix(face_shadow, base_c * 0.98, face_ramp) * (0.94 + 0.08 * ao);
+        } else if (role == 1u) {
+            // Endfield Body Skin: soft anime wrap, warm rose-terracotta shadow, subtle terminator SSS, ZERO chalky blowout
+            let skin_ramp = smoothstep(0.22, 0.56, half_lambert);
+            let skin_shadow = base_c * vec3<f32>(0.73, 0.55, 0.56);
+            let sss = exp(-8.0 * ef_nl * ef_nl) * 0.065 * vec3<f32>(1.0, 0.36, 0.28) * base_c;
+            rgb = mix(skin_shadow, base_c * 0.96, skin_ramp) * (0.90 + 0.12 * ao) + sss;
+            rgb = rgb + vec3<f32>(0.04, 0.035, 0.04) * pow(1.0 - nv, 3.2) * ef_nl_sat;
         } else if (role == 2u) {
-            // Dual-Shifted Kajiya-Kay Anisotropic Hair
-            var axis = b_vec - n * dot(b_vec, n);
-            if (dot(axis, axis) < 0.1) {
-                axis = vec3<f32>(0.0, 1.0, 0.0) - n * n.y;
-            }
-            axis = normalize(axis + vec3<f32>(0.0001));
-            let along = dot(axis, h);
-            let a = along - 0.14 * nh;
-            let b = along + 0.22 * nh;
-            let wide = exp(-34.0 * a * a) * pow(nh, 4.0);
-            let fine = exp(-145.0 * b * b) * pow(nh, 8.0);
-            let body = pow(max(base_c, vec3<f32>(0.0001)), vec3<f32>(1.15)) * vec3<f32>(0.96, 0.975, 1.035);
-            rgb = body * (fill_w * 0.83 + key_w * (0.15 + 0.75 * wrap)) + 0.011 * pearl;
-            rgb = rgb + mix(rose, vec3<f32>(1.0), 0.46) * wide * 0.25 + pearl * fine * 0.36 + pearl * edge * 0.13;
+            // Endfield Hair (HGRP_CharacterNPR_Hair): deep saturated crimson/hair body + crisp dual-ring Kajiya-Kay halo
+            let hair_ramp = smoothstep(0.24, 0.54, half_lambert);
+            let luma_eh = dot(base_c, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let rich_hair = max(vec3<f32>(luma_eh) + (base_c - vec3<f32>(luma_eh)) * 1.14, vec3<f32>(0.0));
+            let hair_shadow = rich_hair * vec3<f32>(0.48, 0.30, 0.36);
+            var h_tan = normalize(b_vec - n * dot(b_vec, n) + vec3<f32>(0.0, 0.0001, 0.0));
+            let c1 = dot(normalize(h_tan - n * 0.08), ef_h);
+            let s1 = sqrt(max(1.0 - c1 * c1, 0.0001));
+            let ring1 = pow(s1, 44.0) * 0.16;
+            let c2 = dot(normalize(h_tan + n * 0.16), ef_h);
+            let s2 = sqrt(max(1.0 - c2 * c2, 0.0001));
+            let ring2 = pow(s2, 108.0) * 0.22;
+            let edge_fade = pow(nv, 0.85);
+            let spec_col = mix(rich_hair * 1.35, vec3<f32>(1.0, 0.88, 0.90), 0.22);
+            rgb = mix(hair_shadow, rich_hair * 0.86, hair_ramp) * (0.88 + 0.14 * ao)
+                + spec_col * (ring1 + ring2) * edge_fade * (0.30 + 0.70 * hair_ramp);
         } else if (role == 3u) {
-            // Deepened Emerald/Gem Iris + Lower Caustic Glow
-            let deep = pow(max(base_c, vec3<f32>(0.0001)), vec3<f32>(1.25)) * vec3<f32>(1.11, 0.92, 1.25);
-            let lower = clamp(0.46 - n.y * 2.5, 0.0, 1.0);
-            let sparkle = normalize(v + vec3<f32>(0.27, 0.34, 0.0));
-            let gem = pow(clamp(dot(n, sparkle), 0.0, 1.0), 190.0);
-            rgb = deep * (0.65 + wrap * 0.52) + sqrt(max(base_c, vec3<f32>(0.0))) * lower * 0.31;
-            rgb = rgb + gem * 0.63 * pearl + vec3<f32>(0.25 * pow(nh, 100.0)) + edge * 0.1 * rose;
+            // Endfield Eye Iris: crisp unmuddy glowing anime eye + sharp white specular catchlight
+            let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.22, 0.28, 0.0))), 0.0, 1.0), 160.0);
+            rgb = base_c * (0.94 + 0.14 * half_lambert) + vec3<f32>(0.95, 0.96, 1.0) * sparkle * 0.65;
         } else {
+            // Endfield Cloth / Leather / Metal: authentic HGRP PBR-NPR hybrid + dual-softbox studio env
+            let cloth_ramp = smoothstep(0.26, 0.58, half_lambert);
             let f0 = mix(vec3<f32>(0.04), base_c, metal);
-            let spec = studio_ggx(f0, rough, nl_sat, nv, nh, vh);
-            let diff = base_c * (1.0 - 0.79 * metal) * (fill_w * 0.81 * ao + key_w * (0.93 * nl_sat + 0.11 * wrap));
+            let spec = studio_ggx(f0, rough, ef_nl_sat, nv, ef_nh, ef_vh);
+            let diff_base = base_c * (1.0 - 0.85 * metal);
+            let shadow_col = diff_base * vec3<f32>(0.42, 0.41, 0.47);
+            let diff_lit = mix(shadow_col, diff_base * 0.96, cloth_ramp) * (0.80 + 0.22 * ao);
+            // Studio dual softbox environment reflection (from build_endfield_char_blend.py::_studio_env)
             let refl = reflect(-v, n);
-            let strip = smoothstep(0.69, 0.83, refl.y) * (1.0 - smoothstep(0.87, 1.0, refl.y));
-            let env = f0 * (0.15 + 0.51 * metal + 0.42 * edge + strip * 0.65);
-            rgb = diff + env + min(vec3<f32>(1.3), spec) * key_w;
+            let sm = clamp(1.0 - rough, 0.0, 1.0);
+            let s2 = sm * sm;
+            let box_exp = 3.0 + 37.0 * s2;
+            let d1 = normalize(vec3<f32>(0.25, 0.45, 0.85));
+            let d2 = normalize(vec3<f32>(-0.55, 0.50, 0.65));
+            let room = mix(0.08, 0.34, smoothstep(-0.35, 0.15, refl.y))
+                + 0.42 * smoothstep(0.0, 0.55, refl.y)
+                + 1.35 * (pow(max(dot(refl, d1), 0.0), box_exp) + 0.75 * pow(max(dot(refl, d2), 0.0), box_exp));
+            let fres = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - nv, 5.0);
+            let env_spec = fres * (room * s2 * ao * 0.42);
+            let rim_e = vec3<f32>(0.88, 0.90, 0.98) * pow(1.0 - nv, 3.6) * (0.06 + 0.08 * ef_nl_sat);
+            rgb = diff_lit + min(vec3<f32>(1.1), spec) * 0.72 + env_spec + rim_e;
         }
-        rgb = rgb + pearl * (0.027 + scene.rim_color.w) * edge * clamp(1.0 - nl, 0.0, 1.0);
+        var final_srgb = linear_to_srgb(endfield_hgrp_tonemap(rgb, exposure));
+        if (scene.render_flags.y == 1u) {
+            let wf = wireframe_edge_factor(in.bary);
+            final_srgb = mix(final_srgb, vec3<f32>(0.08, 0.09, 0.10), wf * 0.60);
+        }
+        return vec4<f32>(final_srgb, out_alpha);
+    } else if (mode == 2u) {
+        // Silver Palace UE5 Cel-PBR Hybrid (direct port of Alf_Default.blend shader graphs!)
+        let sp_l = normalize(vec3<f32>(0.26, 0.48, 0.84));
+        let sp_h = normalize(sp_l + v);
+        let sp_nl = dot(n, sp_l);
+        let sp_nl_sat = max(sp_nl, 0.0);
+        let sp_nh = clamp(dot(n, sp_h), 0.0, 1.0);
+        let sp_vh = clamp(dot(v, sp_h), 0.0, 1.0);
+
+        if (role == 11u) {
+            // Silver Palace Face (MI_AlfDefault_C_Face01_A): luminous velvety porcelain (Emission=1.15 match!)
+            let face_lit = smoothstep(-0.26, 0.14, sp_nl);
+            let face_shd = base_c * vec3<f32>(0.94, 0.831, 0.832);
+            let term_band = exp(-12.0 * sp_nl * sp_nl) * 0.06;
+            rgb = mix(face_shd, base_c, face_lit) * 1.18
+                + term_band * vec3<f32>(1.0, 0.567, 0.448) * base_c;
+        } else if (role == 1u) {
+            // Silver Palace Skin (MI_AlfDefault_C_Skin01_A): exact 0.12..0.36 soft ramp (Emission=1.12 match!)
+            let skin_lit = smoothstep(0.12, 0.36, sp_nl_sat);
+            let skin_shd = base_c * vec3<f32>(0.919, 0.834, 0.830);
+            rgb = mix(skin_shd, base_c, skin_lit) * 1.14;
+        } else if (role == 2u) {
+            // Silver Palace Hair (MI_AlfDefault_C_Hair01_A01): 0.14..0.34 ramp + saturated darker shadow + warm peach halo
+            let hair_lit = smoothstep(0.14, 0.34, sp_nl_sat);
+            let luma_h = dot(base_c, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let sat_h = max(vec3<f32>(luma_h) + (base_c - vec3<f32>(luma_h)) * 1.14, vec3<f32>(0.0));
+            let hair_shd = sat_h * 0.68;
+            let halo = (1.0 - smoothstep(0.0, 0.16, abs(nv - 0.68))) * 0.24 * hair_lit;
+            rgb = mix(hair_shd, base_c, hair_lit) * 1.02
+                + vec3<f32>(0.724, 0.458, 0.351) * halo * (0.45 + 0.55 * base_c);
+        } else if (role == 3u) {
+            // Silver Palace Eye Pupil (MI_AlfDefault_C_Pupil01_A): luminous crystalline anime iris + starry catchlight
+            let sparkle = pow(clamp(dot(n, normalize(v + vec3<f32>(0.24, 0.32, 0.0))), 0.0, 1.0), 180.0);
+            rgb = base_c * 1.06 + vec3<f32>(0.92, 0.96, 1.0) * sparkle * 0.68;
+        } else {
+            // Silver Palace Body/Outfit (MI_AlfDefault_C_Body01_A): real MRA Principled PBR + 0.58 cool slate floor + subtle rim
+            let f0 = mix(vec3<f32>(0.04), base_c, metal);
+            let spec = studio_ggx(f0, rough, sp_nl_sat, nv, sp_nh, sp_vh);
+            let diff_pbr = base_c * (1.0 - 0.85 * metal) * (0.28 + 0.78 * sp_nl_sat) * (0.80 + 0.20 * ao);
+            let refl = reflect(-v, n);
+            let env_lobe = mix(0.20, 0.52, smoothstep(-0.3, 0.6, refl.y)) * (1.0 - rough * 0.60);
+            let env_metal = f0 * env_lobe * (0.40 + 1.20 * metal);
+            let pbr_part = diff_pbr + min(vec3<f32>(1.15), spec) * 0.72 + env_metal;
+            let slate_floor = base_c * vec3<f32>(0.44, 0.43, 0.49) * (0.74 + 0.26 * ao);
+            let rim_sp = pow(1.0 - nv, 3.2) * 0.14 * vec3<f32>(0.88, 0.91, 1.0);
+            rgb = (pbr_part * 0.68 + slate_floor * 0.58 + rim_sp) * 1.02;
+        }
+        var final_srgb = linear_to_srgb(silver_neutral_tonemap(rgb, exposure));
+        if (scene.render_flags.y == 1u) {
+            let wf = wireframe_edge_factor(in.bary);
+            final_srgb = mix(final_srgb, vec3<f32>(0.08, 0.09, 0.10), wf * 0.60);
+        }
+        return vec4<f32>(final_srgb, out_alpha);
     } else {
-        // Mode 0: Standard Studio PBR (Cook-Torrance GGX + Subtle Skin Wrap)
+        // Mode 0: Standard Studio PBR (Cook-Torrance GGX + Subtle Skin/Face Wrap)
         let f0 = mix(vec3<f32>(0.04), base_c, metal);
         let spec = studio_ggx(f0, rough, nl_sat, nv, nh, vh);
-        let wrap = select(nl_sat, clamp((nl + 0.24) / 1.24, 0.0, 1.0), role == 1u);
+        let is_skin = (role == 1u || role == 11u);
+        let wrap = select(nl_sat, clamp((nl + 0.24) / 1.24, 0.0, 1.0), is_skin);
         let diff_col = base_c * (1.0 - metal * 0.82);
         let key_lit = scene.key_color.rgb * scene.key_color.w * wrap;
         let fill_lit = scene.fill_color.rgb * scene.fill_color.w * (0.35 + 0.65 * fill_nl);
