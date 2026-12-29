@@ -4,7 +4,7 @@ use forge_assets::{DecodedTexture, ForgeActor, SubMesh};
 use forge_core::{ForgeDocument, LightingPreset, ShadingMode, TextileKind, ViewportTool};
 use forge_physics::{
     DAMAGE_MASK_SIZE, DeformedSubMesh, DynamicRenderSurface, DynamicSurfaceKind, SimulationEngine,
-    collect_leg_bone_sets, vertex_leg_id,
+    collect_leg_bone_sets, compute_rest_leg_uv, vertex_leg_id,
 };
 use glam::{Mat4, Vec3};
 use std::path::Path;
@@ -35,6 +35,9 @@ struct CharacterVertex {
     /// H-04: Per-vertex topological leg ownership (`0.0 = non-leg`, `1.0 = left leg`, `2.0 = right leg`)
     /// from actual bone weights for 100% pose-invariant GPU skin-dent isolation!
     leg_id: f32,
+    /// Pose-invariant cylindrical stocking UV (`u in [0,0.5)` left leg, `[0.5,1]` right leg, `v in [0,1]`)
+    /// for direct native stocking tearing & ladder runs on clothed characters (`[-1,-1]` outside leg).
+    leg_uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -65,6 +68,8 @@ struct SceneUniforms {
     garter_groove: [f32; 4],
     garter_axis: [f32; 4],
     skin_dent_plane: [f32; 4],
+    /// `x = 1.0` when native in-shader stocking tearing is active, `yzw` = actor linear skin RGB.
+    nylon_native_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -215,6 +220,7 @@ pub struct ForgeRenderer {
     fallback_mask_tex: wgpu::Texture,
     nylon_damage_tex: wgpu::Texture,
     nylon_damage_version: u64,
+    native_skin_linear: [f32; 3],
 
     gpu_materials: Vec<GpuMaterial>,
     gpu_submeshes: Vec<GpuSubMesh>,
@@ -242,16 +248,34 @@ impl ForgeRenderer {
 
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene_bgl"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let mat_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -347,6 +371,11 @@ impl ForgeRenderer {
                 format: wgpu::VertexFormat::Float32,
                 offset: 76,
                 shader_location: 6,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 80,
+                shader_location: 7,
             },
         ];
         let v_layout = wgpu::VertexBufferLayout {
@@ -507,6 +536,37 @@ impl ForgeRenderer {
         let pipe_lines = make_line_pipe("lines_depth", wgpu::CompareFunction::LessEqual);
         let pipe_lines_overlay = make_line_pipe("lines_overlay", wgpu::CompareFunction::Always);
 
+        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("forge_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 8,
+            ..Default::default()
+        });
+
+        let fallback_white_tex = create_1x1_texture(device, queue, [255, 255, 255, 255], true);
+        let fallback_normal_tex = create_1x1_texture(device, queue, [128, 128, 255, 255], false);
+        let fallback_mask_tex = create_1x1_texture(device, queue, [0, 255, 0, 90], false);
+        let nylon_damage_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("nylon_damage_mask"),
+            size: wgpu::Extent3d {
+                width: DAMAGE_MASK_SIZE,
+                height: DAMAGE_MASK_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let nylon_dmg_view_init =
+            nylon_damage_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
         let zero_scene = SceneUniforms::zeroed();
         let scene_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("scene_uniform"),
@@ -521,18 +581,38 @@ impl ForgeRenderer {
         let scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("scene_bg"),
             layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: scene_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&nylon_dmg_view_init),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
         });
         let outline_scene_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("outline_scene_bg"),
             layout: &scene_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: outline_scene_buf.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: outline_scene_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&nylon_dmg_view_init),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                },
+            ],
         });
 
         let line_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -623,35 +703,6 @@ impl ForgeRenderer {
             cache: None,
         });
 
-        let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("forge_linear_sampler"),
-            address_mode_u: wgpu::AddressMode::Repeat,
-            address_mode_v: wgpu::AddressMode::Repeat,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
-            ..Default::default()
-        });
-
-        let fallback_white_tex = create_1x1_texture(device, queue, [255, 255, 255, 255], true);
-        let fallback_normal_tex = create_1x1_texture(device, queue, [128, 128, 255, 255], false);
-        let fallback_mask_tex = create_1x1_texture(device, queue, [0, 255, 0, 90], false);
-        let nylon_damage_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("nylon_damage_mask"),
-            size: wgpu::Extent3d {
-                width: DAMAGE_MASK_SIZE,
-                height: DAMAGE_MASK_SIZE,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
         Self {
             scene_buf,
             outline_scene_buf,
@@ -680,6 +731,7 @@ impl ForgeRenderer {
             fallback_mask_tex,
             nylon_damage_tex,
             nylon_damage_version: 0,
+            native_skin_linear: [0.84, 0.62, 0.54],
             gpu_materials: Vec::new(),
             gpu_submeshes: Vec::new(),
             gpu_dynamic_meshes: Vec::new(),
@@ -815,11 +867,16 @@ impl ForgeRenderer {
             });
         }
 
-        // Expand triangle lists with per-triangle barycentric coordinates [(1,0,0), (0,1,0), (0,0,1)]
-        // and per-vertex topological leg IDs from actual bone weights (H-04 pose-invariant leg isolation)!
+        // Auto-sample character's own skin albedo (linear RGB) so native stocking tears reveal
+        // that exact character's real skin tone (porcelain on Faessy/Alf, warm olive-peach on Xaihi)!
+        self.native_skin_linear = sample_actor_skin_linear(actor);
+
+        // Expand triangle lists with per-triangle barycentric coordinates [(1,0,0), (0,1,0), (0,0,1)],
+        // per-vertex topological leg IDs, and pose-invariant cylindrical stocking UVs!
         let (l_leg_bones, r_leg_bones) = collect_leg_bone_sets(actor);
         for sm in &actor.submeshes {
             let (tri_verts, valid_indices) = build_expanded_vertices(
+                Some(actor),
                 sm,
                 &sm.base_positions,
                 &sm.base_normals,
@@ -1124,8 +1181,14 @@ impl ForgeRenderer {
 
         let no_legs = std::collections::HashSet::new();
         for sm in &actor.submeshes {
-            let (tri_verts, valid_indices) =
-                build_expanded_vertices(sm, &sm.base_positions, &sm.base_normals, &no_legs, &no_legs);
+            let (tri_verts, valid_indices) = build_expanded_vertices(
+                None,
+                sm,
+                &sm.base_positions,
+                &sm.base_normals,
+                &no_legs,
+                &no_legs,
+            );
             let vcount = tri_verts.len() as u32;
             let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some(&sm.name),
@@ -1325,6 +1388,16 @@ impl ForgeRenderer {
             garter_groove,
             garter_axis,
             skin_dent_plane,
+            nylon_native_params: [
+                if !doc.cloth.nylon_snags.is_empty() && !doc.cloth.nylon_enabled {
+                    1.0
+                } else {
+                    0.0
+                },
+                self.native_skin_linear[0],
+                self.native_skin_linear[1],
+                self.native_skin_linear[2],
+            ],
         };
         queue.write_buffer(&self.scene_buf, 0, bytemuck::bytes_of(&su));
 
@@ -1854,7 +1927,52 @@ pub fn create_headless_gpu() -> Result<(wgpu::Device, wgpu::Queue, String, Strin
     })
 }
 
+fn sample_actor_skin_linear(actor: &ForgeActor) -> [f32; 3] {
+    let srgb_to_lin = |c: f32| -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    for pref_role in [forge_assets::SurfaceRole::Skin, forge_assets::SurfaceRole::Face] {
+        for mat in &actor.materials {
+            if mat.surface_role != pref_role {
+                continue;
+            }
+            if let Some(tex) = &mat.albedo_tex {
+                let mut sum = [0.0f64; 3];
+                let mut cnt = 0u64;
+                for px in tex.rgba8.chunks_exact(4).step_by(17) {
+                    if px[3] < 200 {
+                        continue;
+                    }
+                    let r = px[0] as f32 / 255.0;
+                    let g = px[1] as f32 / 255.0;
+                    let b = px[2] as f32 / 255.0;
+                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    if luma > 0.42 && r >= g * 0.98 && g >= b * 0.85 {
+                        sum[0] += srgb_to_lin(r) as f64;
+                        sum[1] += srgb_to_lin(g) as f64;
+                        sum[2] += srgb_to_lin(b) as f64;
+                        cnt += 1;
+                    }
+                }
+                if cnt >= 32 {
+                    return [
+                        (sum[0] / cnt as f64) as f32,
+                        (sum[1] / cnt as f64) as f32,
+                        (sum[2] / cnt as f64) as f32,
+                    ];
+                }
+            }
+        }
+    }
+    [0.84, 0.62, 0.54]
+}
+
 fn build_expanded_vertices(
+    actor_opt: Option<&ForgeActor>,
     sm: &SubMesh,
     positions: &[Vec3],
     normals: &[Vec3],
@@ -1878,17 +1996,42 @@ fn build_expanded_vertices(
         if !valid(i0) || !valid(i1) || !valid(i2) {
             continue;
         }
+        let mut tri_lids = [0.0f32; 3];
+        let mut tri_luvs = [[-1.0f32, -1.0]; 3];
+        for (k, i) in [i0, i1, i2].into_iter().enumerate() {
+            let lid = if i < sm.skin_joints.len() && i < sm.skin_weights.len() {
+                vertex_leg_id(sm.skin_joints[i], sm.skin_weights[i], l_leg_bones, r_leg_bones)
+            } else {
+                0.0
+            };
+            tri_lids[k] = lid;
+            if let Some(actor) = actor_opt
+                && lid > 0.5
+            {
+                tri_luvs[k] = compute_rest_leg_uv(actor, lid, positions[i]);
+            }
+        }
+        // Prevent cylindrical back-of-leg UV wrap seam interpolation across a single triangle
+        if tri_luvs[0][1] >= 0.0 && tri_luvs[1][1] >= 0.0 && tri_luvs[2][1] >= 0.0 {
+            let u_min = tri_luvs[0][0].min(tri_luvs[1][0]).min(tri_luvs[2][0]);
+            let u_max = tri_luvs[0][0].max(tri_luvs[1][0]).max(tri_luvs[2][0]);
+            if u_max - u_min > 0.25 {
+                let is_right = tri_lids[0] > 1.5;
+                let seam_edge = if is_right { 0.998 } else { 0.498 };
+                let low_mid = if is_right { 0.75 } else { 0.25 };
+                for uv in &mut tri_luvs {
+                    if uv[0] < low_mid {
+                        uv[0] = seam_edge;
+                    }
+                }
+            }
+        }
         for (k, i) in [i0, i1, i2].into_iter().enumerate() {
             let color = sm
                 .base_colors
                 .get(i)
                 .copied()
                 .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-            let lid = if i < sm.skin_joints.len() && i < sm.skin_weights.len() {
-                vertex_leg_id(sm.skin_joints[i], sm.skin_weights[i], l_leg_bones, r_leg_bones)
-            } else {
-                0.0
-            };
             out.push(CharacterVertex {
                 pos: positions[i].to_array(),
                 normal: normals[i].to_array(),
@@ -1896,7 +2039,8 @@ fn build_expanded_vertices(
                 uv: sm.uvs[i].to_array(),
                 bary: barys[k],
                 color,
-                leg_id: lid,
+                leg_id: tri_lids[k],
+                leg_uv: tri_luvs[k],
             });
             valid_indices.push(i as u32);
         }
@@ -1929,6 +2073,7 @@ fn build_dynamic_expanded_vertices(surf: &DynamicRenderSurface) -> Vec<Character
                 bary: barys[k],
                 color: [1.0, 1.0, 1.0, 1.0],
                 leg_id: surf.leg_id,
+                leg_uv: [-1.0, -1.0],
             });
         }
     }

@@ -283,8 +283,12 @@ impl StudioCore {
                 trimmed,
                 "alet_default"
                     | "alet"
+                    | "endfield_xaihi"
+                    | "xaihi"
                     | "endfield_laevat"
                     | "laevat"
+                    | "silver_palace_faessy"
+                    | "faessy"
                     | "silver_palace_alf"
                     | "alf"
                     | "beacon_vrm"

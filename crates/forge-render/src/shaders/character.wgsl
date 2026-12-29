@@ -26,6 +26,7 @@ struct SceneUniforms {
     garter_groove: vec4<f32>,       // xyz = thigh garter ring center, w = indent_m (M08)
     garter_axis: vec4<f32>,         // xyz = normalized thigh bone axis, w = unused (M08)
     skin_dent_plane: vec4<f32>,     // xyz = leg axis hint, w = topological target_leg_id (1=left, 2=right, 0=none; H-04)
+    nylon_native_params: vec4<f32>, // x = active flag, yzw = actor linear skin RGB for native stocking tear
 };
 
 struct MaterialUniforms {
@@ -36,6 +37,8 @@ struct MaterialUniforms {
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+@group(0) @binding(1) var nylon_dmg_tex: texture_2d<f32>;
+@group(0) @binding(2) var nylon_dmg_samp: sampler;
 @group(1) @binding(0) var<uniform> mat: MaterialUniforms;
 @group(1) @binding(1) var albedo_tex: texture_2d<f32>;
 @group(1) @binding(2) var normal_tex: texture_2d<f32>;
@@ -50,6 +53,7 @@ struct VertexIn {
     @location(4) bary: vec3<f32>,
     @location(5) color: vec4<f32>,
     @location(6) leg_id: f32,
+    @location(7) leg_uv: vec2<f32>,
 };
 
 struct VertexOut {
@@ -61,6 +65,7 @@ struct VertexOut {
     @location(4) bary: vec3<f32>,
     @location(5) color: vec4<f32>,
     @location(6) leg_id: f32,
+    @location(7) leg_uv: vec2<f32>,
 };
 
 @vertex
@@ -137,6 +142,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.bary = v.bary;
     out.color = v.color;
     out.leg_id = v.leg_id;
+    out.leg_uv = v.leg_uv;
     return out;
 }
 
@@ -487,10 +493,63 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front_facing: bool) -> @locatio
     }
 
     var base_c = albedo_sample.rgb * mat.base_color.rgb * vcol.rgb;
-    let role = mat.mat_flags.x;
+    var role = mat.mat_flags.x;
     let mode = scene.render_flags.x;
     let exposure = scene.ambient_exposure.w;
     let amb = scene.ambient_exposure.xyz;
+
+    // Direct Native Stocking Tear / Ladder Run on Clothed Characters (Faessy, Xaihi, Alf, Catalog):
+    // When snags exist without the synthetic outer nylon sleeve, tear the character's OWN stockings/tights
+    // in-shader, revealing their sampled warm skin tone inside the open teardrop hole + vertical sheer ladder!
+    if (scene.nylon_native_params.x > 0.5
+        && mode < 3u
+        && in.leg_id > 0.5
+        && in.leg_uv.y >= 0.0
+        && in.leg_uv.y <= 0.96
+        && (role == 0u || role == 12u || role == 5u))
+    {
+        let half_texel = 0.5 / 256.0;
+        let cu = select(
+            clamp(in.leg_uv.x, half_texel, 0.5 - half_texel),
+            clamp(in.leg_uv.x, 0.5 + half_texel, 1.0 - half_texel),
+            in.leg_id >= 1.5,
+        );
+        let ndmg = textureSampleLevel(
+            nylon_dmg_tex,
+            nylon_dmg_samp,
+            vec2<f32>(cu, clamp(in.leg_uv.y, 0.0, 1.0)),
+            0.0,
+        );
+        let ap = ndmg.r;
+        let run = ndmg.g;
+        let rung = ndmg.b;
+        let rim = ndmg.a;
+        if (ap + run + rim > 0.01) {
+            let native_skin = scene.nylon_native_params.yzw;
+            let orig_stocking = base_c;
+            let hole = smoothstep(0.28, 0.56, ap);
+            let run_sheer = clamp(run * 0.74 * (1.0 - rung * 0.62), 0.0, 0.84);
+            let rim_ring = clamp(
+                rim * 0.68 + smoothstep(0.14, 0.36, ap) * (1.0 - smoothstep(0.46, 0.68, ap)) * 0.60,
+                0.0,
+                0.88,
+            );
+            // Vertical sheer ladder reveals faint skin through pulled knit, with crisp horizontal rungs
+            base_c = mix(orig_stocking, native_skin, run_sheer);
+            base_c = mix(base_c, orig_stocking * 0.72, rung * 0.55 * (1.0 - hole));
+            // Rolled/bunched frayed tear perimeter
+            base_c = base_c * (1.0 - rim_ring * 0.36);
+            ao = ao * (1.0 - rim_ring * 0.24);
+            // Open teardrop aperture exposes real warm skin with soft skin roughness & SSS
+            base_c = mix(base_c, native_skin, hole);
+            let skin_blend = max(hole, run_sheer * 0.65);
+            metal = mix(metal, 0.0, skin_blend);
+            rough = mix(rough, 0.52, skin_blend);
+            if (hole > 0.55) {
+                role = 1u;
+            }
+        }
+    }
 
     // Phase 2 (H-04): Concave indentation crease AO + capillary pressure flush (topologically isolated!)
     let frag_dent_role_ok = role == 1u || role == 12u || role == 0u || role == 5u || role == 11u;

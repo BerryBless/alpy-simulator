@@ -1270,40 +1270,77 @@ impl<'a> ForgeTabViewer<'a> {
             }
             ViewportTool::SkinDent => {
                 // Raycast against ALL actor deformed body/stocking/cloth vertices for universal 180 Hz
-                // Mexican-hat indentation + Shift+LMB automatic nylon snag on ANY character!
-                let mut best: Option<(glam::Vec3, f32)> = None;
-                for (sm, def) in self
+                // Mexican-hat indentation + Shift+LMB stocking tear on ANY character!
+                // When Shift is held (Stocking Tear), strongly prefer actual leg-bone-weighted vertices
+                // (tight stockings/tights) over outer flared skirts!
+                let (l_leg_bones, r_leg_bones) =
+                    forge_physics::collect_leg_bone_sets(&self.core.sim.actor);
+                let mut best: Option<(glam::Vec3, f32, usize, bool)> = None;
+                for (si, (sm, def)) in self
                     .core
                     .sim
                     .actor
                     .submeshes
                     .iter()
                     .zip(self.core.sim.deformed.iter())
+                    .enumerate()
                 {
                     if !sm.is_body_mesh {
                         continue;
                     }
-                    for &vp in def.positions.iter().step_by(4) {
+                    for (vi, &vp) in def.positions.iter().enumerate().step_by(2) {
                         let to_v = vp - ray_o;
                         let along = to_v.dot(ray_d);
                         if along <= 0.0 {
                             continue;
                         }
                         let perp = ray_d.cross(to_v).length();
-                        if perp < 0.036 && best.is_none_or(|(_, bd)| along < bd) {
-                            best = Some((vp, along));
+                        if perp >= 0.040 {
+                            continue;
+                        }
+                        let is_leg_v = vi < sm.skin_joints.len()
+                            && vi < sm.skin_weights.len()
+                            && forge_physics::vertex_leg_id(
+                                sm.skin_joints[vi],
+                                sm.skin_weights[vi],
+                                &l_leg_bones,
+                                &r_leg_bones,
+                            ) > 0.5;
+                        let better = match best {
+                            None => true,
+                            Some((_, bd, _, prev_leg)) => {
+                                if inp.modifiers.shift && is_leg_v != prev_leg {
+                                    is_leg_v
+                                } else {
+                                    along < bd
+                                }
+                            }
+                        };
+                        if better {
+                            best = Some((vp, along, si, is_leg_v));
                         }
                     }
                 }
-                if let Some((hit_p, _)) = best {
+                if let Some((hit_p, _, hit_si, _)) = best {
                     let pressed = inp.pointer.primary_pressed();
                     if pressed && inp.modifiers.shift {
                         if let Some(uv) = self.core.sim.nylon_snag.world_pos_to_leg_uv(hit_p) {
+                            let hit_role = self
+                                .core
+                                .sim
+                                .actor
+                                .submeshes
+                                .get(hit_si)
+                                .and_then(|sm| self.core.sim.actor.materials.get(sm.material_index))
+                                .map(|m| m.surface_role)
+                                .unwrap_or(forge_assets::SurfaceRole::Skin);
+                            let wears_native_stocking = hit_role != forge_assets::SurfaceRole::Skin;
                             let snag_cmd = ForgeCommand::TriggerNylonSnag {
                                 uv,
-                                severity: 0.85,
+                                severity: 0.90,
                             };
-                            if !self.core.doc.cloth.nylon_enabled {
+                            if !self.core.doc.cloth.nylon_enabled && !wears_native_stocking {
+                                // Bare-leg character (Alet/Laevat/Beacon): auto-drape sheer nylon & snag it!
                                 let mut next_cloth = self.core.doc.cloth.clone();
                                 next_cloth.nylon_enabled = true;
                                 self.pending_cmd.push(ForgeCommand::Batch {
@@ -1316,15 +1353,17 @@ impl<'a> ForgeTabViewer<'a> {
                                 self.core.status_banner =
                                     "나일론 올풀림 적용 (스타킹 시뮬 자동 활성화)".into();
                             } else {
+                                // Native stocking character (Faessy/Xaihi/Alf) OR explicit nylon ON:
+                                // directly rip open her OWN stockings revealing skin + ladder run!
                                 self.pending_cmd.push(snag_cmd);
                                 self.core.status_banner = format!(
-                                    "나일론 올풀림 적용: UV ({:.2}, {:.2})",
+                                    "스타킹 찢김·올풀림 적용: UV ({:.2}, {:.2}) (의상 탭에서 복구 가능)",
                                     uv[0], uv[1]
                                 );
                             }
                         } else {
                             self.core.status_banner =
-                                "다리 부위를 Shift+클릭하면 나일론 올풀림이 적용됩니다".into();
+                                "다리 부위를 Shift+클릭하면 스타킹 찢김·올풀림이 적용됩니다".into();
                         }
                     } else if pressed || delta.length_squared() > 0.25 {
                         // N01: Only record SkinDent on click or drag movement (never spam stationary hold)
@@ -1509,8 +1548,8 @@ impl<'a> ForgeTabViewer<'a> {
                 .show(ui, |ui| {
                     let presets = [
                         ("alet_default", "알레트", "PBR · 연조직", ShadingMode::StandardPbr),
-                        ("endfield_laevat", "엔필 레바테인", "엔필드 NPR", ShadingMode::EndfieldNpr),
-                        ("silver_palace_alf", "실팰 알프", "실버팰리스", ShadingMode::SilverPalace),
+                        ("endfield_xaihi", "엔필 자이히", "엔필드 NPR", ShadingMode::EndfieldNpr),
+                        ("silver_palace_faessy", "실팰 페시", "실버팰리스", ShadingMode::SilverPalace),
                         ("beacon_vrm", "비컨", "VRM 1.0", ShadingMode::StandardPbr),
                     ];
                     for (idx, (id, label, sub, rec_mode)) in presets.iter().enumerate() {
@@ -1569,8 +1608,8 @@ impl<'a> ForgeTabViewer<'a> {
                 .local_avatars_cache
                 .iter()
                 .filter(|(name, _)| {
-                    !name.eq_ignore_ascii_case("endfield_laevat.glb")
-                        && !name.eq_ignore_ascii_case("silver_palace_alf.glb")
+                    !name.eq_ignore_ascii_case("endfield_xaihi.glb")
+                        && !name.eq_ignore_ascii_case("silver_palace_faessy.glb")
                         && !name.eq_ignore_ascii_case("BEACON_VRM1.vrm")
                 })
                 .cloned()

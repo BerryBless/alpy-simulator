@@ -939,6 +939,22 @@ pub fn load_gltf_or_vrm_actor(path: &Path) -> Result<ForgeActor, AssetError> {
             .metallic_roughness_texture()
             .and_then(|t| decode_img(t.texture().source().index(), false));
         let has_gltf_orm = orm_tex.is_some();
+        let albedo_tex = pbr
+            .base_color_texture()
+            .and_then(|t| decode_img(t.texture().source().index(), true));
+        // Guard against packed hair shading/anisotropy alpha channels (e.g. Endfield/Silver Palace
+        // hair `_D` textures with min alpha 19–43 and ZERO truly transparent pixels): if a MASK
+        // material's albedo texture has no pixels with alpha < 16, treat it as opaque so bangs
+        // never get jagged cutout holes punched through them!
+        let cutoff = if cutoff > 0.0
+            && albedo_tex
+                .as_ref()
+                .is_some_and(|t| !t.rgba8.chunks_exact(4).any(|px| px[3] < 16))
+        {
+            -1.0
+        } else {
+            cutoff
+        };
         materials.push(MaterialSlot {
             name: name.clone(),
             surface_role: role,
@@ -956,9 +972,7 @@ pub fn load_gltf_or_vrm_actor(path: &Path) -> Result<ForgeActor, AssetError> {
             is_transparent_occluder: false,
             has_urp_mask: false,
             has_gltf_orm,
-            albedo_tex: pbr
-                .base_color_texture()
-                .and_then(|t| decode_img(t.texture().source().index(), true)),
+            albedo_tex,
             normal_tex: mat
                 .normal_texture()
                 .and_then(|t| decode_img(t.texture().source().index(), false)),

@@ -22,7 +22,7 @@ pub use cosmetic_lod::{
 };
 pub use hair_sim::HairChainSolver;
 pub use ik_motion::{BiomechTelemetry, MotionAndIKSolver};
-pub use nylon_snag::{DAMAGE_MASK_SIZE, NylonSnagSolver, SkinDentState};
+pub use nylon_snag::{DAMAGE_MASK_SIZE, NylonSnagSolver, SkinDentState, compute_rest_leg_uv};
 pub use optics::{
     OPTICS_PRESET_SPANS_MM, OpticsFrameParams, ScaleBarInfo, build_optics_frame,
     compute_scale_bar, format_length_mm, lifted_exponent, specimen_profile,
@@ -1969,8 +1969,10 @@ mod tests {
     fn universal_all_6_viewport_tools_work_across_all_4_character_rig_families() {
         let presets = [
             ("alet_default", "Alet FBX"),
-            ("endfield_laevat", "Endfield Bip001"),
-            ("silver_palace_alf", "Silver Palace UE5"),
+            ("endfield_xaihi", "Endfield Xaihi"),
+            ("silver_palace_faessy", "Silver Palace Faessy"),
+            ("endfield_laevat", "Endfield Laevat"),
+            ("silver_palace_alf", "Silver Palace Alf"),
             ("beacon_vrm", "Beacon VRM1"),
         ];
 

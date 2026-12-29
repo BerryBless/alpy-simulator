@@ -58,8 +58,14 @@ impl BuiltinAssetPaths {
     pub fn avatars_dir() -> PathBuf {
         Self::assets_root().join("Avatars")
     }
+    pub fn endfield_xaihi_glb() -> PathBuf {
+        Self::avatars_dir().join("endfield_xaihi.glb")
+    }
     pub fn endfield_laevat_glb() -> PathBuf {
         Self::avatars_dir().join("endfield_laevat.glb")
+    }
+    pub fn silver_palace_faessy_glb() -> PathBuf {
+        Self::avatars_dir().join("silver_palace_faessy.glb")
     }
     pub fn silver_palace_alf_glb() -> PathBuf {
         Self::avatars_dir().join("silver_palace_alf.glb")
@@ -285,8 +291,14 @@ pub fn load_actor_by_id_or_path(actor_id: &str) -> Result<ForgeActor, AssetError
             let slots = BuiltinAssetPaths::alet_slots_json();
             load_fbx_actor(&fbx, Some(&tex), Some(&slots))
         }
+        "endfield_xaihi" | "xaihi" => {
+            load_gltf_or_vrm_actor(&BuiltinAssetPaths::endfield_xaihi_glb())
+        }
         "endfield_laevat" | "laevat" => {
             load_gltf_or_vrm_actor(&BuiltinAssetPaths::endfield_laevat_glb())
+        }
+        "silver_palace_faessy" | "faessy" => {
+            load_gltf_or_vrm_actor(&BuiltinAssetPaths::silver_palace_faessy_glb())
         }
         "silver_palace_alf" | "alf" => {
             load_gltf_or_vrm_actor(&BuiltinAssetPaths::silver_palace_alf_glb())
@@ -593,6 +605,8 @@ mod tests {
     #[test]
     fn loads_endfield_laevat_and_silver_palace_alf_presets() {
         for (id, min_verts, min_bones, min_tex) in [
+            ("endfield_xaihi", 40_000usize, 100usize, 5usize),
+            ("silver_palace_faessy", 50_000usize, 100usize, 5usize),
             ("endfield_laevat", 50_000usize, 100usize, 5usize),
             ("silver_palace_alf", 50_000usize, 100usize, 5usize),
         ] {

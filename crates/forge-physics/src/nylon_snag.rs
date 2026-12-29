@@ -1333,3 +1333,73 @@ fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
     let t = ((x - edge0) / (edge1 - edge0).max(1e-6)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
+
+/// Computes pose-invariant cylindrical stocking UV (`u in [0, 0.5)` left leg, `u in [0.5, 1.0]` right leg,
+/// `v in [0, 1]` thigh-to-ankle) for a bind-pose leg vertex matching `NylonSnagSolver`'s exact damage-mask
+/// coordinate frame. Returns `[-1.0, -1.0]` for non-leg vertices, shoes, or flared skirts (>15 cm from leg axis).
+pub fn compute_rest_leg_uv(actor: &ForgeActor, leg_id: f32, rest_pos: Vec3) -> [f32; 2] {
+    if leg_id < 0.5 || !rest_pos.is_finite() {
+        return [-1.0, -1.0];
+    }
+    let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
+    let is_right = leg_id > 1.5;
+    let (thigh_opt, shin_opt, foot_opt) = if is_right {
+        (rig.r_thigh, rig.r_shin, rig.r_foot)
+    } else {
+        (rig.l_thigh, rig.l_shin, rig.l_foot)
+    };
+    let (Some(thigh_b), Some(shin_b)) = (thigh_opt, shin_opt) else {
+        return [-1.0, -1.0];
+    };
+    let skel = &actor.skeleton;
+    let pt = skel.bones[thigh_b].rest_world_mat.w_axis.truncate();
+    let ps = skel.bones[shin_b].rest_world_mat.w_axis.truncate();
+    let pf = foot_opt
+        .map(|f| skel.bones[f].rest_world_mat.w_axis.truncate())
+        .unwrap_or(ps + Vec3::new(0.0, -0.38, 0.0));
+
+    let a0 = pt.lerp(ps, 0.22);
+    let d1 = ps - a0;
+    let len1_sq = d1.length_squared().max(1e-6);
+    let t1_raw = (rest_pos - a0).dot(d1) / len1_sq;
+    let t1 = t1_raw.clamp(0.0, 1.0);
+    let p1 = a0 + d1 * t1;
+    let dist1_sq = (rest_pos - p1).length_squared();
+
+    let b1 = ps.lerp(pf, 0.88);
+    let d2 = b1 - ps;
+    let len2_sq = d2.length_squared().max(1e-6);
+    let t2_raw = (rest_pos - ps).dot(d2) / len2_sq;
+    let t2 = t2_raw.clamp(0.0, 1.0);
+    let p2 = ps + d2 * t2;
+    let dist2_sq = (rest_pos - p2).length_squared();
+
+    let v = if dist1_sq <= dist2_sq {
+        if t1_raw < -0.28 {
+            return [-1.0, -1.0];
+        }
+        (t1 * 0.5).clamp(0.0, 0.5)
+    } else {
+        if t2_raw > 1.08 {
+            return [-1.0, -1.0];
+        }
+        (0.5 + t2 * 0.5).clamp(0.5, 1.0)
+    };
+
+    let (_axis, fwd, right) = leg_frame(pt, ps, pf, v);
+    let center = sample_leg_centerline(pt, ps, pf, v);
+    let rel = rest_pos - center;
+    let f_c = rel.dot(fwd);
+    let r_c = rel.dot(right);
+    let rad = f_c.hypot(r_c);
+    // Reject flared outer skirts/capes (>15 cm from leg centerline) so ONLY tight stockings/tights tear!
+    if rad < 0.015 || rad > 0.155 {
+        return [-1.0, -1.0];
+    }
+    let ang = r_c.atan2(f_c);
+    let u_local = ((ang / (2.0 * PI)) + 0.5).rem_euclid(1.0);
+    let eps = 0.5 / DAMAGE_MASK_SIZE as f32;
+    let u_lo = if is_right { 0.5 + eps } else { eps };
+    let u_span = 0.5 - 2.0 * eps;
+    [u_lo + u_span * u_local, v]
+}

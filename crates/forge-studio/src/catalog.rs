@@ -574,7 +574,7 @@ fn blend_cache_key(blend_path: &Path) -> Result<String, String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let key_str = format!(
-        "v4_orm_pose_alpha|{}|{}|{}",
+        "v5_orm_pose_alpha|{}|{}|{}",
         blend_path.to_string_lossy().to_ascii_lowercase(),
         size,
         mtime
@@ -922,13 +922,17 @@ def has_meaningful_alpha_cutout(albedo_img, mat):
                     uv_alphas.append(px[iy, ix, 3])
         if uv_alphas:
             a = np.asarray(uv_alphas, dtype=np.float32)
+            # Packed Endfield/Silver Palace hair shading masks have alpha_min >= 19/255 (~0.075)
+            # and ZERO truly transparent pixels (< 0.06); require real cutout transparency!
+            frac_zero = float((a < 0.06).mean())
             frac_cut = float((a < 0.45).mean())
             frac_opaque = float((a >= 0.50).mean())
-            return (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
+            return (frac_zero > 0.005) and (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
         a = px[..., 3].ravel()
+        frac_zero = float((a < 0.06).mean())
         frac_cut = float((a < 0.45).mean())
         frac_opaque = float((a >= 0.50).mean())
-        return (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
+        return (frac_zero > 0.005) and (0.005 < frac_cut < 0.85) and (frac_opaque >= 0.15)
     except Exception:
         return False
 
