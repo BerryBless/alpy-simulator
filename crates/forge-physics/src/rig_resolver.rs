@@ -90,6 +90,17 @@ fn strip_rig_prefix(low: &str) -> &str {
 impl UniversalRigMap {
     pub fn resolve(actor: &ForgeActor) -> Self {
         let skel = &actor.skeleton;
+        // Precompute lowercase bone names & helper flags ONCE per resolve (avoids millions of
+        // heap allocations on large Mixamo/UE5/custom rigs!).
+        let bone_meta: Vec<(String, bool)> = skel
+            .bones
+            .iter()
+            .map(|b| {
+                let bl = b.name.to_ascii_lowercase();
+                let helper = is_helper_or_secondary_bone(&bl);
+                (bl, helper)
+            })
+            .collect();
         let find_exact_or_vrm = |exact_names: &[&str], vrm_keys: &[&str]| -> Option<usize> {
             // 1. Exact case-sensitive match (fast path, preserves Alet 100%)
             for &n in exact_names {
@@ -108,10 +119,8 @@ impl UniversalRigMap {
             // 3. Case-insensitive exact match (excluding obvious helper/secondary bones)
             for &n in exact_names {
                 let target = n.to_ascii_lowercase();
-                if let Some(i) = skel.bones.iter().position(|b| {
-                    let bl = b.name.to_ascii_lowercase();
-                    !is_helper_or_secondary_bone(&bl)
-                        && (bl == target || strip_rig_prefix(&bl) == target)
+                if let Some(i) = bone_meta.iter().position(|(bl, helper)| {
+                    !*helper && (bl.as_str() == target || strip_rig_prefix(bl) == target)
                 }) {
                     return Some(i);
                 }
@@ -130,6 +139,9 @@ impl UniversalRigMap {
                 "Bip01_Pelvis",
                 "Waist",
                 "Center",
+                "腰",
+                "下半身",
+                "センター",
             ],
             &["hips"],
         );
@@ -145,6 +157,7 @@ impl UniversalRigMap {
                 "Spine1",
                 "Bip001_Spine1",
                 "M_Spine3",
+                "上半身",
             ],
             &["spine"],
         );
@@ -161,15 +174,16 @@ impl UniversalRigMap {
                 "Spine2",
                 "spine_02",
                 "Bip001_Spine1",
+                "上半身2",
             ],
             &["upperChest", "chest", "spine"],
         );
         let neck = find_exact_or_vrm(
-            &["M_Neck", "neck_01", "Bip001_Neck", "Neck", "neck", "Neck1"],
+            &["M_Neck", "neck_01", "Bip001_Neck", "Neck", "neck", "Neck1", "首"],
             &["neck"],
         );
         let head = find_exact_or_vrm(
-            &["M_Head", "head", "Bip001_Head", "Head"],
+            &["M_Head", "head", "Bip001_Head", "Head", "頭"],
             &["head"],
         );
         let l_clavicle = find_exact_or_vrm(
@@ -181,6 +195,7 @@ impl UniversalRigMap {
                 "leftShoulder",
                 "Shoulder_L",
                 "L_Shoulder",
+                "左肩",
             ],
             &["leftShoulder"],
         );
@@ -193,6 +208,7 @@ impl UniversalRigMap {
                 "rightShoulder",
                 "Shoulder_R",
                 "R_Shoulder",
+                "右肩",
             ],
             &["rightShoulder"],
         );
@@ -206,6 +222,7 @@ impl UniversalRigMap {
                 "LeftArm",
                 "UpperArm_L",
                 "Arm_L",
+                "左腕",
             ],
             &["leftUpperArm"],
         );
@@ -219,6 +236,7 @@ impl UniversalRigMap {
                 "RightArm",
                 "UpperArm_R",
                 "Arm_R",
+                "右腕",
             ],
             &["rightUpperArm"],
         );
@@ -232,6 +250,8 @@ impl UniversalRigMap {
                 "LeftForeArm",
                 "Forearm_L",
                 "LowerArm_L",
+                "左ひじ",
+                "左肘",
             ],
             &["leftLowerArm"],
         );
@@ -245,6 +265,8 @@ impl UniversalRigMap {
                 "RightForeArm",
                 "Forearm_R",
                 "LowerArm_R",
+                "右ひじ",
+                "右肘",
             ],
             &["rightLowerArm"],
         );
@@ -256,6 +278,7 @@ impl UniversalRigMap {
                 "LeftHand",
                 "leftHand",
                 "Hand_L",
+                "左手首",
             ],
             &["leftHand"],
         );
@@ -267,6 +290,7 @@ impl UniversalRigMap {
                 "RightHand",
                 "rightHand",
                 "Hand_R",
+                "右手首",
             ],
             &["rightHand"],
         );
@@ -281,6 +305,7 @@ impl UniversalRigMap {
                 "UpperLeg_L",
                 "Thigh_L",
                 "Leg_L",
+                "左足",
             ],
             &["leftUpperLeg"],
         );
@@ -295,6 +320,7 @@ impl UniversalRigMap {
                 "UpperLeg_R",
                 "Thigh_R",
                 "Leg_R",
+                "右足",
             ],
             &["rightUpperLeg"],
         );
@@ -309,6 +335,8 @@ impl UniversalRigMap {
                 "LowerLeg_L",
                 "Shin_L",
                 "Calf_L",
+                "左ひざ",
+                "左膝",
             ],
             &["leftLowerLeg"],
         );
@@ -323,6 +351,8 @@ impl UniversalRigMap {
                 "LowerLeg_R",
                 "Shin_R",
                 "Calf_R",
+                "右ひざ",
+                "右膝",
             ],
             &["rightLowerLeg"],
         );
@@ -334,6 +364,7 @@ impl UniversalRigMap {
                 "LeftFoot",
                 "leftFoot",
                 "Foot_L",
+                "左足首",
             ],
             &["leftFoot"],
         );
@@ -345,6 +376,7 @@ impl UniversalRigMap {
                 "RightFoot",
                 "rightFoot",
                 "Foot_R",
+                "右足首",
             ],
             &["rightFoot"],
         );
@@ -357,6 +389,8 @@ impl UniversalRigMap {
                 "leftToes",
                 "LeftToeBase",
                 "Toe_L",
+                "左つま先",
+                "左足首先",
             ],
             &["leftToes"],
         );
@@ -369,6 +403,8 @@ impl UniversalRigMap {
                 "rightToes",
                 "RightToeBase",
                 "Toe_R",
+                "右つま先",
+                "右足首先",
             ],
             &["rightToes"],
         );

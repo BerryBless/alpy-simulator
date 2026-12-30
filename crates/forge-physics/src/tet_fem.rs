@@ -1537,7 +1537,7 @@ impl TetFem240HzSolver {
 mod tests {
     use super::*;
     use crate::pipeline::SimulationEngine;
-    use forge_assets::load_actor_by_id_or_path;
+    use crate::test_actor_cache::load_actor_by_id_or_path;
     use forge_core::{ForgeDocument, MotionClipId, SoftPhysicsPreset};
 
     #[test]

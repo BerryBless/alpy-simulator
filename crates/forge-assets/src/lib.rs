@@ -2,8 +2,10 @@
 
 pub mod fbx_loader;
 pub mod gltf_loader;
+pub mod meshopt_decode;
 pub mod model;
 pub mod motion_loader;
+pub mod pmx_loader;
 
 pub use fbx_loader::{AssetError, load_fbx_actor};
 pub use gltf_loader::load_gltf_or_vrm_actor;
@@ -12,6 +14,7 @@ pub use motion_loader::{
     BvhClip, ExternalMotionClip, KeyframedBoneTrack, KeyframedClip, MotionError, UnityAnimClip,
     load_endfield_bin_clip, load_fbx_anim_clip, load_gltf_anim_clip, load_psa_clip, unity_crc32,
 };
+pub use pmx_loader::load_pmx_actor;
 
 use std::path::{Path, PathBuf};
 
@@ -105,6 +108,7 @@ impl BuiltinAssetPaths {
                         || e.eq_ignore_ascii_case("gltf")
                         || e.eq_ignore_ascii_case("fbx")
                         || e.eq_ignore_ascii_case("obj")
+                        || e.eq_ignore_ascii_case("pmx")
                 });
                 if ok_ext
                     && let Some(name) = p.file_name().and_then(|s| s.to_str())
@@ -337,6 +341,7 @@ pub fn load_actor_by_id_or_path(actor_id: &str) -> Result<ForgeActor, AssetError
                 }
                 "glb" | "gltf" | "vrm" => load_gltf_or_vrm_actor(&p),
                 "obj" => load_obj_actor(&p),
+                "pmx" => load_pmx_actor(&p),
                 _ => Err(AssetError::UnsupportedFormat(other.to_string())),
             }
         }
@@ -747,5 +752,24 @@ mod tests {
         assert_eq!(ef_clip.tracks[0].bone_name, "Bip001_Pelvis");
         let p0 = ef_clip.tracks[0].sample_pos(0.0, ef_clip.fps).unwrap();
         assert!((p0.x - 0.16).abs() < 1e-5 && (p0.y - 0.02).abs() < 1e-5);
+    }
+
+    #[test]
+    fn optional_env_actor_load_probe() {
+        if let Ok(p) = std::env::var("FORGE_ASSET_PROBE") {
+            let t0 = std::time::Instant::now();
+            let actor = load_actor_by_id_or_path(&p).expect("load probed actor");
+            println!(
+                "ASSET_PROBE_OK dt={:.3}s name={} verts={} tris={} bones={} submeshes={} bounds=({:.3}..{:.3})",
+                t0.elapsed().as_secs_f64(),
+                actor.name,
+                actor.total_vertex_count(),
+                actor.total_triangle_count(),
+                actor.skeleton.bones.len(),
+                actor.submeshes.len(),
+                actor.bounds_min.y,
+                actor.bounds_max.y
+            );
+        }
     }
 }

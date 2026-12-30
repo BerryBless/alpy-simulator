@@ -745,18 +745,21 @@ impl StudioCore {
                 self.nedo_cloth
                     .submit_step(&self.sim.pose, &self.sim.deformed, 5, wind);
             }
-            if self
-                .nedo_cloth
-                .poll_and_apply(&self.sim.actor, &mut self.sim.deformed)
-            {
+            if self.nedo_cloth.poll_and_apply(
+                &self.sim.actor,
+                &self.sim.pose,
+                Some(&self.sim.hair_sim),
+                &mut self.sim.deformed,
+            ) {
                 self.sim.deformed_generation =
                     self.sim.deformed_generation.wrapping_add(1).max(1);
             }
-            // Seamless warmup->active handoff: reset NeDO cleanly to the exact current skeleton pose
-            // with cloth chains suppressed so pinned waist/bodice seams never experience a 1-frame snap!
+            // Seamless warmup->active handoff (H1/H3/H6): preserve the live leg-skin-protected,
+            // strain-limited `deformed` already computed by `self.sim.step` (NEVER call raw
+            // `skin_all()` which would wipe leg-skin protection & introduce >60 mm stretched cloth
+            // edges!), suppress cloth chains for future frames, and reset NeDO + honest telemetry!
             if !was_active && self.nedo_cloth.is_actively_driving() {
                 self.sim.hair_sim.suppress_cloth_chains = true;
-                self.sim.skin_all();
                 self.nedo_cloth
                     .reset_to_deformed(&self.sim.pose, &self.sim.deformed);
             }

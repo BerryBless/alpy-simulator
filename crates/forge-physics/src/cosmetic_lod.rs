@@ -764,7 +764,7 @@ fn distance_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use forge_assets::load_actor_by_id_or_path;
+    use crate::test_actor_cache::load_actor_by_id_or_path;
     use forge_core::MotionClipId;
     use std::sync::OnceLock;
 

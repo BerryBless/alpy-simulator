@@ -16,10 +16,11 @@ Protocol (little-endian):
       body_faces:       int32[n_body_faces * 3]
       init_body_verts:  float32[n_body_verts * 3]
     opcode 2 (STEP):
-      <I substeps, <f wind_x, <f wind_y, <f wind_z
+      <Q epoch, <I substeps, <f wind_x, <f wind_y, <f wind_z
       body_verts:       float32[n_body_verts * 3]
       pin_targets:      float32[n_pinned * 3]
     opcode 3 (RESET):
+      <Q epoch
       cloth_verts:      float32[n_cloth_verts * 3]
       body_verts:       float32[n_body_verts * 3]
     opcode 4 (QUIT):
@@ -27,7 +28,7 @@ Protocol (little-endian):
 
   Response header: <I magic (0x4E45444F), <I status (0=OK, 1=ERR), <I payload_len
     INIT OK payload:  <f init_ms, <I n_pinned, utf8 device_name
-    STEP OK payload:  <f step_ms, <f max_depth_mm, <f max_edge_ratio,
+    STEP OK payload:  <Q epoch, <f step_ms, <f max_depth_mm, <f max_edge_ratio,
                       cloth_verts float32[n_cloth_verts * 3]
     RESET OK payload: empty
     ERR payload:      utf8 error message
@@ -225,9 +226,9 @@ def main() -> int:
                     write_resp(bin_out, ST_ERR, b"worker not initialized")
                     continue
                 t0 = time.perf_counter()
-                substeps, wind_x, wind_y, wind_z = struct.unpack_from("<Ifff", payload, 0)
+                epoch, substeps, wind_x, wind_y, wind_z = struct.unpack_from("<QIfff", payload, 0)
                 substeps = max(1, min(12, int(substeps)))
-                off = 16
+                off = 24
                 bv_np = np.frombuffer(payload, dtype=np.float32, count=n_body_verts * 3, offset=off).reshape(-1, 3).copy()
                 off += n_body_verts * 3 * 4
                 cur_body = torch.as_tensor(bv_np, dtype=torch.float32, device=device)
@@ -262,8 +263,14 @@ def main() -> int:
                 with torch.no_grad():
                     solver.step_many(state, controls, compute_last_energy=False)
                     # Hard divergence / explosion guard: reject NaN/Inf, out-of-bbox flight, or
-                    # genuine physical polygon explosion (free-edge stretch > 6x AND > 80 mm, or any edge > 180 mm stretch)
+                    # genuine physical polygon explosion while letting Rust's bilateral PBD clamp
+                    # mild transient ruffled-skirt stretches (60-120 mm) cleanly without false 999 drops.
+                    # Distinct status codes (>= 996.0) preserve exact failure cause across binary IPC:
+                    #   999.0 = non-finite, 998.0 = out-of-bounds,
+                    #   997.0 = abs stretch > 250 mm, 996.0 = free edge > 12x AND > 120 mm.
                     finite_ok = bool(torch.isfinite(state.positions).all().item())
+                    explode_code = 0.0
+                    explode_reason = ""
                     if finite_ok:
                         ratios = model.edge_ratios(state.positions)
                         s_i, e_i = model.edges.T
@@ -273,37 +280,53 @@ def main() -> int:
                         free_e = (~pin_mask_t[s_i]) & (~pin_mask_t[e_i])
                         if free_e.any():
                             max_edge_ratio = float(ratios[free_e].max().item())
-                            max_free_stretch = float(abs_stretch[free_e].max().item())
+                            same_edge_blown = bool(((ratios[free_e] > 12.0) & (abs_stretch[free_e] > 0.12)).any().item())
                         else:
                             max_edge_ratio = float(ratios.max().item()) if ratios.numel() > 0 else 1.0
-                            max_free_stretch = max_abs_stretch
+                            same_edge_blown = False
                         bmin = cur_body.min(dim=0).values - 1.2
                         bmax = cur_body.max(dim=0).values + 1.2
                         in_bounds = bool(
                             ((state.positions >= bmin) & (state.positions <= bmax)).all().item()
                         )
-                        exploded = (not in_bounds) or (max_abs_stretch > 0.18) or (max_edge_ratio > 6.5 and max_free_stretch > 0.06)
+                        if not in_bounds:
+                            explode_code = 998.0
+                            explode_reason = f"oob(max_stretch={max_abs_stretch*1000.0:.1f}mm,max_ratio={max_edge_ratio:.2f})"
+                        elif max_abs_stretch > 0.25:
+                            explode_code = 997.0
+                            explode_reason = f"stretch_gt_250mm({max_abs_stretch*1000.0:.1f}mm,max_ratio={max_edge_ratio:.2f})"
+                        elif same_edge_blown:
+                            explode_code = 996.0
+                            explode_reason = f"ratio_12x_120mm(max_stretch={max_abs_stretch*1000.0:.1f}mm,max_ratio={max_edge_ratio:.2f})"
+                        exploded = explode_code > 0.0
                     else:
                         max_edge_ratio = 999.0
+                        explode_code = 999.0
+                        explode_reason = "nonfinite"
                         exploded = True
 
                     if exploded:
+                        sys.stderr.write(
+                            f"[nedo_worker] divergence epoch={epoch} code={explode_code:.0f} reason={explode_reason}\n"
+                        )
+                        sys.stderr.flush()
                         rec = prev_valid_pos.clone() if prev_valid_pos is not None else model.rest.clone()
                         if cur_pins is not None and n_pinned > 0:
                             rec[pin_mask_t] = cur_pins
                         state.positions = rec
                         state.velocity.zero_()
-                        max_edge_ratio = 999.0
+                        max_edge_ratio = explode_code
                     else:
                         prev_valid_pos = state.positions.clone()
 
+                    # H6: Measure honest body penetration depth across ALL simulated cloth vertices (free + pinned)
                     max_depth_mm = 0.0
                     if solver.body_query is not None and max_edge_ratio < 900.0:
-                        free_pos = state.positions[~pin_mask_t]
-                        if free_pos.shape[0] > 0:
-                            planes = solver.body_query.allocate_planes(len(free_pos), device)
+                        all_pos = state.positions
+                        if all_pos.shape[0] > 0:
+                            planes = solver.body_query.allocate_planes(len(all_pos), device)
                             solver.body_query.query_into(
-                                free_pos,
+                                all_pos,
                                 cur_body,
                                 cur_body,
                                 planes,
@@ -312,8 +335,11 @@ def main() -> int:
                                 prev_faces=None,
                                 refit=True,
                             )
-                            gap = ((free_pos[:, None] - planes.collision_points) * planes.collision_normals).sum(-1)
-                            max_depth_mm = float((-gap).clamp_min(0).max().item() * 1000.0)
+                            cn_norm = planes.collision_normals.norm(dim=-1)
+                            valid_pl = cn_norm > 0.5
+                            gap = ((all_pos[:, None] - planes.collision_points) * planes.collision_normals).sum(-1)
+                            gap_masked = torch.where(valid_pl, gap, torch.full_like(gap, 1.0e6))
+                            max_depth_mm = float((-gap_masked).clamp_min(0).max().item() * 1000.0)
                     out_np = np.ascontiguousarray(state.positions.detach().cpu().numpy(), dtype=np.float32)
 
                 prev_body = cur_body
@@ -321,15 +347,17 @@ def main() -> int:
                 if torch.cuda.is_available():
                     torch.cuda.synchronize()
                 step_ms = (time.perf_counter() - t0) * 1000.0
-                resp = struct.pack("<fff", float(step_ms), float(max_depth_mm), float(max_edge_ratio)) + out_np.tobytes()
+                resp = struct.pack("<Qfff", int(epoch), float(step_ms), float(max_depth_mm), float(max_edge_ratio)) + out_np.tobytes()
                 write_resp(bin_out, ST_OK, resp)
 
             elif op == OP_RESET:
                 if solver is None or model is None:
                     write_resp(bin_out, ST_ERR, b"worker not initialized")
                     continue
-                cv_np = np.frombuffer(payload, dtype=np.float32, count=n_cloth_verts * 3, offset=0).reshape(-1, 3).copy()
-                off = n_cloth_verts * 3 * 4
+                _reset_epoch, = struct.unpack_from("<Q", payload, 0)
+                off = 8
+                cv_np = np.frombuffer(payload, dtype=np.float32, count=n_cloth_verts * 3, offset=off).reshape(-1, 3).copy()
+                off += n_cloth_verts * 3 * 4
                 bv_np = np.frombuffer(payload, dtype=np.float32, count=n_body_verts * 3, offset=off).reshape(-1, 3).copy()
                 c_t = torch.as_tensor(cv_np, dtype=torch.float32, device=device)
                 b_t = torch.as_tensor(bv_np, dtype=torch.float32, device=device)

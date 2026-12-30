@@ -20,7 +20,14 @@ pub enum SurfaceRole {
 impl SurfaceRole {
     pub fn classify_from_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("eyeretina") || lower.contains("cornea") || lower.contains("eye_ref") {
+        if lower.contains("eyeretina")
+            || lower.contains("cornea")
+            || lower.contains("eye_ref")
+            || lower == "eyes+"
+            || lower.contains("eyeblend")
+            || name.contains("ハイライト")
+            || name.contains("瞳ハイライト")
+        {
             Self::EyeCorneaCatchlight
         } else if lower.contains("occlusion")
             || lower.contains("tearline")
@@ -28,32 +35,77 @@ impl SurfaceRole {
             || lower.contains("lash")
             || lower.contains("brow")
             || lower.contains("mouth")
+            || name.contains("まつげ")
+            || name.contains("睫毛")
+            || name.contains("まゆ")
+            || name.contains("眉")
+            || name.contains("口")
+            || name.contains("歯")
+            || name.contains("舌")
         {
             Self::Detail
-        } else if lower.contains("eye") || lower.contains("iris") || lower.contains("pupil") {
+        } else if lower.contains("eye")
+            || lower.contains("iris")
+            || lower.contains("pupil")
+            || name.contains("瞳")
+            || name.contains("白目")
+            || name.contains("黒目")
+            || name.contains("虹彩")
+            || name.contains("目")
+        {
             Self::Iris
-        } else if lower.contains("hair") {
+        } else if lower.contains("hair")
+            || name.contains("髪")
+            || name.contains("ツインテ")
+            || name.contains("ポニテ")
+            || name.contains("もみあげ")
+        {
             Self::Hair
-        } else if lower.contains("face") || lower.contains("head") {
+        } else if lower.contains("face")
+            || lower.contains("head")
+            || name.contains("顔")
+            || name.contains("かお")
+        {
             Self::Face
         } else if lower.contains("stocking")
             || lower.contains("tights")
             || lower.contains("pantyhose")
+            || lower.contains("sock")
             || lower.contains("body01_b02")
             || lower.contains("cynthiadefault_c_body01_a02")
             || lower.contains("gratiadefault_c_body01_a02")
             || lower.contains("gratiadefault_c_body01_a04")
             || lower.contains("gratiadefault_c_equip01_b02")
+            || name.contains("タイツ")
+            || name.contains("ストッキング")
+            || name.contains("ニーソ")
+            || name.contains("靴下")
         {
             Self::Stocking
         } else if (lower.contains("body") && !lower.starts_with("mi_"))
             || lower.contains("skin")
             || lower.contains("toe")
+            || name.contains("肌")
+            || name.contains("皮膚")
+            || name.contains("素体")
+            || name.contains("体")
         {
             Self::Skin
-        } else if lower.contains("silk") || lower.contains("satin") || lower.contains("lace") {
+        } else if lower.contains("silk")
+            || lower.contains("satin")
+            || lower.contains("lace")
+            || name.contains("シルク")
+            || name.contains("レース")
+            || name.contains("サテン")
+        {
             Self::Silk
-        } else if lower.contains("lacquer") || lower.contains("metal") || lower.contains("armor") {
+        } else if lower.contains("lacquer")
+            || lower.contains("metal")
+            || lower.contains("armor")
+            || name.contains("金属")
+            || name.contains("鎧")
+            || name.contains("アーマー")
+        {
             Self::Lacquer
         } else {
             Self::Fabric

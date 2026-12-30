@@ -687,7 +687,16 @@ pub fn load_gltf_or_vrm_actor(path: &Path) -> Result<ForgeActor, AssetError> {
         path: path_str.clone(),
         message: e.to_string(),
     })?;
-    let validated_raw = prevalidate_raw_gltf_bytes(&path_str, &raw)?;
+    let validated_raw_in = prevalidate_raw_gltf_bytes(&path_str, &raw)?;
+    let decoded_owned = crate::meshopt_decode::maybe_preprocess_meshopt_and_quantization(
+        validated_raw_in,
+        path.parent(),
+        &path_str,
+    )?;
+    let validated_raw: &[u8] = match decoded_owned.as_deref() {
+        Some(decoded) => prevalidate_raw_gltf_bytes(&path_str, decoded)?,
+        None => validated_raw_in,
+    };
     let gltf_file = gltf::Gltf::from_slice_without_validation(validated_raw).map_err(|e| AssetError::Gltf {
         path: path_str.clone(),
         message: e.to_string(),

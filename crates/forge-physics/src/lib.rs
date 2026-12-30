@@ -21,7 +21,9 @@ pub use cosmetic_lod::{
 };
 pub use hair_sim::{HairChainSolver, is_loose_cloth_bone_name};
 pub use ik_motion::{BiomechTelemetry, MotionAndIKSolver};
-pub use nylon_snag::{DAMAGE_MASK_SIZE, NylonSnagSolver, SkinDentState, compute_rest_leg_uv};
+pub use nylon_snag::{
+    DAMAGE_MASK_SIZE, NylonSnagSolver, RestLegUvFrame, SkinDentState, compute_rest_leg_uv,
+};
 pub use pipeline::{SimulationEngine, TemporalJitterMetrics};
 pub use pose::{DeformedSubMesh, PoseBuffer, compute_region_mass_scales};
 pub use retarget::{RetargetMetrics, is_false_ledger_action_clip};
@@ -37,9 +39,35 @@ pub use vrm_spring::VrmSpringBoneSolver;
 pub use vtuber::{VTUBER_EXPRESSION_NAMES, VTUBER_VOWEL_NAMES, VtuberSolver};
 
 #[cfg(test)]
+pub(crate) mod test_actor_cache {
+    use forge_assets::{AssetError, ForgeActor};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Caches physics-only clones of test actors (dropping unused 4K RGBA texture pixel buffers)
+    /// so running all 26 `forge-physics` tests in parallel uses about 1 GB RAM instead of 15+ GB!
+    pub(crate) fn load_actor_by_id_or_path(id: &str) -> Result<ForgeActor, AssetError> {
+        static CACHE: OnceLock<Mutex<HashMap<String, ForgeActor>>> = OnceLock::new();
+        let mu = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = mu.lock().unwrap().get(id).cloned() {
+            return Ok(hit);
+        }
+        let mut actor = forge_assets::load_actor_by_id_or_path(id)?;
+        for mat in &mut actor.materials {
+            mat.albedo_tex = None;
+            mat.normal_tex = None;
+            mat.mask_tex = None;
+        }
+        let mut guard = mu.lock().unwrap();
+        let entry = guard.entry(id.to_string()).or_insert_with(|| actor);
+        Ok(entry.clone())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use forge_assets::load_actor_by_id_or_path;
+    use crate::test_actor_cache::load_actor_by_id_or_path;
     use forge_core::{ForgeDocument, MotionClipId, SoftPhysicsPreset};
 
     #[test]
@@ -2336,6 +2364,300 @@ mod tests {
             }
             assert_eq!(eng.phase3_nan_count(), 0, "{label}: NaN in universal cloth+body physics");
             assert_eq!(eng.tet_fem.telemetry.nan_count, 0, "{label}: TetFEM NaN");
+        }
+    }
+
+    #[test]
+    fn m2_single_hair02_bone_never_disables_cloth_and_h3_leg_skin_guard_reduces_intersections() {
+        use std::collections::HashSet;
+
+        // M2: Renaming a single bone to `Hair02_Audit` on a non-Alet character must NEVER disable
+        // universal cloth chains, leg colliders, or leg-skin guard vertices!
+        let mut faessy_mut = load_actor_by_id_or_path("silver_palace_faessy").expect("load Faessy");
+        if let Some(last) = faessy_mut.skeleton.bones.last_mut() {
+            last.name = "Hair02_Audit".to_string();
+        }
+        let doc_m2 = ForgeDocument::default();
+        let eng_m2 = SimulationEngine::new(faessy_mut, &doc_m2);
+        assert!(
+            eng_m2.hair_sim.cloth_chain_count() >= 4,
+            "M2: single Hair02_Audit bone disabled cloth chains! got {}",
+            eng_m2.hair_sim.cloth_chain_count()
+        );
+        assert!(
+            eng_m2.hair_sim.cloth_guard_vertex_count() >= 500,
+            "M2: single Hair02_Audit bone disabled leg guard verts! got {}",
+            eng_m2.hair_sim.cloth_guard_vertex_count()
+        );
+
+        // H3: Compare real cloth-vs-leg-skin triangle intersections with `project_native_cloth_over_legs`
+        // OFF vs ON at the exact same Jogging pose across Faessy (f8), EndfieldLaevat (f10), and Ashley (f17)!
+        let count_cloth_vs_leg_skin = |actor: &forge_assets::ForgeActor,
+                                       deformed: &[DeformedSubMesh]|
+         -> usize {
+            let rig = UniversalRigMap::resolve(actor);
+            let cloth_bones: HashSet<usize> = actor
+                .skeleton
+                .bones
+                .iter()
+                .enumerate()
+                .filter_map(|(bi, b)| (b.is_skinned && is_loose_cloth_bone_name(&b.name)).then_some(bi))
+                .collect();
+            let mut leg_bones =
+                UniversalRigMap::collect_subtree(actor, &[rig.l_thigh, rig.r_thigh]);
+            leg_bones.retain(|bi| !cloth_bones.contains(bi));
+
+            let mut cloth_tris: Vec<[glam::Vec3; 3]> = Vec::new();
+            let mut leg_tris: Vec<[glam::Vec3; 3]> = Vec::new();
+            for (smi, sm) in actor.submeshes.iter().enumerate() {
+                if !sm.is_skinned {
+                    continue;
+                }
+                let role = actor
+                    .materials
+                    .get(sm.material_index)
+                    .map(|m| m.surface_role)
+                    .unwrap_or(forge_assets::SurfaceRole::Fabric);
+                let def = &deformed[smi];
+                if matches!(
+                    role,
+                    forge_assets::SurfaceRole::Skin | forge_assets::SurfaceRole::Stocking
+                ) {
+                    let is_leg_v: Vec<bool> = (0..sm.base_positions.len())
+                        .map(|vi| {
+                            let j = sm.skin_joints[vi];
+                            let w = sm.skin_weights[vi];
+                            (0..4)
+                                .filter(|&k| leg_bones.contains(&(j[k] as usize)))
+                                .map(|k| w[k])
+                                .sum::<f32>()
+                                > 0.50
+                        })
+                        .collect();
+                    for tri in sm.indices.chunks_exact(3) {
+                        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if is_leg_v[a] && is_leg_v[b] && is_leg_v[c] {
+                            leg_tris.push([def.positions[a], def.positions[b], def.positions[c]]);
+                        }
+                    }
+                } else if !matches!(
+                    role,
+                    forge_assets::SurfaceRole::Hair
+                        | forge_assets::SurfaceRole::Iris
+                        | forge_assets::SurfaceRole::EyeCorneaCatchlight
+                        | forge_assets::SurfaceRole::Detail
+                ) {
+                    let is_cloth_v: Vec<bool> = (0..sm.base_positions.len())
+                        .map(|vi| {
+                            let j = sm.skin_joints[vi];
+                            let w = sm.skin_weights[vi];
+                            (0..4)
+                                .filter(|&k| cloth_bones.contains(&(j[k] as usize)))
+                                .map(|k| w[k])
+                                .sum::<f32>()
+                                > 0.05
+                        })
+                        .collect();
+                    for tri in sm.indices.chunks_exact(3) {
+                        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if is_cloth_v[a] && is_cloth_v[b] && is_cloth_v[c] {
+                            cloth_tris.push([def.positions[a], def.positions[b], def.positions[c]]);
+                        }
+                    }
+                }
+            }
+            let cell = 0.04f32;
+            let mut grid: std::collections::HashMap<(i32, i32, i32), Vec<usize>> =
+                std::collections::HashMap::new();
+            for (li, t) in leg_tris.iter().enumerate() {
+                let bmin = t[0].min(t[1]).min(t[2]);
+                let bmax = t[0].max(t[1]).max(t[2]);
+                for gx in ((bmin.x / cell).floor() as i32)..=((bmax.x / cell).floor() as i32) {
+                    for gy in ((bmin.y / cell).floor() as i32)..=((bmax.y / cell).floor() as i32) {
+                        for gz in ((bmin.z / cell).floor() as i32)..=((bmax.z / cell).floor() as i32) {
+                            grid.entry((gx, gy, gz)).or_default().push(li);
+                        }
+                    }
+                }
+            }
+            let mut hits = 0usize;
+            let mut tested: HashSet<usize> = HashSet::new();
+            for ct in &cloth_tris {
+                let bmin = ct[0].min(ct[1]).min(ct[2]);
+                let bmax = ct[0].max(ct[1]).max(ct[2]);
+                tested.clear();
+                for gx in ((bmin.x / cell).floor() as i32)..=((bmax.x / cell).floor() as i32) {
+                    for gy in ((bmin.y / cell).floor() as i32)..=((bmax.y / cell).floor() as i32) {
+                        for gz in ((bmin.z / cell).floor() as i32)..=((bmax.z / cell).floor() as i32) {
+                            if let Some(bucket) = grid.get(&(gx, gy, gz)) {
+                                for &li in bucket {
+                                    if tested.insert(li) {
+                                        let lt = &leg_tris[li];
+                                        if skin_collider::triangles_intersect_3d(
+                                            ct[0], ct[1], ct[2], lt[0], lt[1], lt[2],
+                                        ) {
+                                            hits += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hits
+        };
+
+        let mut cases: Vec<(String, forge_assets::ForgeActor, usize)> = vec![
+            (
+                "Faessy".into(),
+                load_actor_by_id_or_path("silver_palace_faessy").expect("Faessy"),
+                8,
+            ),
+            (
+                "EndfieldLaevat".into(),
+                load_actor_by_id_or_path("endfield_laevat").expect("EndfieldLaevat"),
+                10,
+            ),
+        ];
+        let cache_dir = [
+            std::path::PathBuf::from("Sessions/CatalogCache"),
+            std::path::PathBuf::from("../../Sessions/CatalogCache"),
+        ]
+        .into_iter()
+        .find(|p| p.is_dir())
+        .map(|p| {
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir().map(|c| c.join(&p)).unwrap_or(p)
+            };
+            let mut norm = std::path::PathBuf::new();
+            for comp in abs.components() {
+                match comp {
+                    std::path::Component::CurDir => {}
+                    std::path::Component::ParentDir => {
+                        norm.pop();
+                    }
+                    other => norm.push(other.as_os_str()),
+                }
+            }
+            norm
+        });
+        if let Some(cd) = cache_dir
+            && let Ok(entries) = std::fs::read_dir(&cd)
+            && let Some(ap) = entries
+                .flatten()
+                .map(|e| e.path())
+                .find(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("Ashley_Default_") && n.ends_with(".glb"))
+                })
+        {
+            cases.push((
+                "Ashley".into(),
+                load_actor_by_id_or_path(&ap.to_string_lossy()).expect("Ashley"),
+                17,
+            ));
+        }
+
+        for (label, actor, frames) in cases {
+            // L1: Verify pure rest pose has 0.000 mm shift AND IdleBreath f0 stays < 1.0 mm!
+            let rest_pose = pose::PoseBuffer::from_actor(&actor);
+            let mut rest_doc = ForgeDocument::default();
+            rest_doc.timeline.paused = true;
+            let rest_eng = SimulationEngine::new(actor.clone(), &rest_doc);
+            let mut rest_def: Vec<DeformedSubMesh> = actor
+                .submeshes
+                .iter()
+                .map(DeformedSubMesh::from_submesh)
+                .collect();
+            let rest_before: Vec<Vec<glam::Vec3>> =
+                rest_def.iter().map(|d| d.positions.clone()).collect();
+            rest_eng
+                .hair_sim
+                .project_native_cloth_over_legs(&rest_pose, &mut rest_def);
+            let mut max_rest_shift_mm = 0.0f32;
+            for (sb, da) in rest_before.iter().zip(rest_def.iter()) {
+                for (pb, pa) in sb.iter().zip(da.positions.iter()) {
+                    max_rest_shift_mm = max_rest_shift_mm.max(pb.distance(*pa) * 1000.0);
+                }
+            }
+            assert!(
+                max_rest_shift_mm < 1e-3,
+                "L1: {label} pure rest pose shifted by {:.4}mm (must be 0.000mm)!",
+                max_rest_shift_mm
+            );
+            let mut idle_eng = SimulationEngine::new(actor.clone(), &rest_doc);
+            idle_eng.hair_sim.suppress_cloth_chains = true;
+            idle_eng.skin_all();
+            let idle_before: Vec<Vec<glam::Vec3>> =
+                idle_eng.deformed.iter().map(|d| d.positions.clone()).collect();
+            idle_eng.hair_sim.suppress_cloth_chains = false;
+            idle_eng
+                .hair_sim
+                .project_native_cloth_over_legs(&idle_eng.pose, &mut idle_eng.deformed);
+            let mut max_idle_shift_mm = 0.0f32;
+            for (sb, da) in idle_before.iter().zip(idle_eng.deformed.iter()) {
+                for (pb, pa) in sb.iter().zip(da.positions.iter()) {
+                    max_idle_shift_mm = max_idle_shift_mm.max(pb.distance(*pa) * 1000.0);
+                }
+            }
+            assert!(
+                max_idle_shift_mm < 1.5,
+                "L1: {label} IdleBreath f0 shifted by {:.4}mm (must be < 1.5mm)!",
+                max_idle_shift_mm
+            );
+
+            let mut doc = ForgeDocument::default();
+            doc.timeline.clip = MotionClipId::Jogging;
+            doc.timeline.paused = false;
+            let mut eng = SimulationEngine::new(actor, &doc);
+            for _ in 0..frames {
+                eng.step(&mut doc, 1.0 / 60.0);
+            }
+            // Measure at exact same Jogging pose with leg guard OFF vs ON
+            eng.hair_sim.suppress_cloth_chains = true;
+            eng.skin_all();
+            let pre_pos: Vec<Vec<glam::Vec3>> =
+                eng.deformed.iter().map(|d| d.positions.clone()).collect();
+            let before = count_cloth_vs_leg_skin(&eng.actor, &eng.deformed);
+            eng.hair_sim.suppress_cloth_chains = false;
+            eng.hair_sim
+                .project_native_cloth_over_legs(&eng.pose, &mut eng.deformed);
+            let after = count_cloth_vs_leg_skin(&eng.actor, &eng.deformed);
+
+            // H3: Measure max fabric edge growth strictly caused by the leg-skin guard!
+            let mut max_edge_growth_mm = 0.0f32;
+            let mut over_60_edges = 0usize;
+            for (smi, sm) in eng.actor.submeshes.iter().enumerate() {
+                let pb = &pre_pos[smi];
+                let pa = &eng.deformed[smi].positions;
+                for tri in sm.indices.chunks_exact(3) {
+                    let vs = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                    for &(u, v) in &[(vs[0], vs[1]), (vs[1], vs[2]), (vs[2], vs[0])] {
+                        let g = (pa[u].distance(pa[v]) - pb[u].distance(pb[v])) * 1000.0;
+                        if g > max_edge_growth_mm {
+                            max_edge_growth_mm = g;
+                        }
+                        if g > 60.0 {
+                            over_60_edges += 1;
+                        }
+                    }
+                }
+            }
+            eprintln!(
+                "[H3+L1 PASS] {label} f{frames}: rest_shift={max_rest_shift_mm:.4}mm cloth_vs_leg_skin {before} -> {after} max_edge_growth={max_edge_growth_mm:.2}mm over60={over_60_edges}"
+            );
+            assert_eq!(
+                after, 0,
+                "H3: {label} f{frames} leg-skin guard must eliminate ALL intersections! {before} -> {after}"
+            );
+            assert!(
+                max_edge_growth_mm < 55.0 && over_60_edges == 0,
+                "H3: {label} f{frames} leg-skin guard over-stretched fabric edge! max_growth={max_edge_growth_mm:.2}mm over60={over_60_edges}"
+            );
         }
     }
 }

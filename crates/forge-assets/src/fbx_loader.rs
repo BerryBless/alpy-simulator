@@ -14,6 +14,8 @@ pub enum AssetError {
     Gltf { path: String, message: String },
     #[error("Failed to load OBJ '{path}': {message}")]
     Obj { path: String, message: String },
+    #[error("Failed to load PMX '{path}': {message}")]
+    Pmx { path: String, message: String },
     #[error("Unsupported asset format: {0}")]
     UnsupportedFormat(String),
     #[error("I/O error: {0}")]

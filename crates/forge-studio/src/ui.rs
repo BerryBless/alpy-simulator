@@ -68,6 +68,7 @@ enum CatalogFormatFilter {
     All,
     GlbVrm,
     FbxObj,
+    Pmx,
     Blend,
 }
 
@@ -668,9 +669,9 @@ fn draw_studio_top_bar(
 
             // 1. File dropdown menu (keeps top bar ultra-clean; ASCII-safe glyphs for Windows fonts!)
             ui.menu_button("파일", |ui| {
-                if ui.button("캐릭터 열기 (FBX/VRM/GLB/OBJ)...").clicked() {
+                if ui.button("캐릭터 열기 (FBX/VRM/GLB/PMX/OBJ)...").clicked() {
                     if let Some(path) = rfd::FileDialog::new()
-                        .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                        .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "pmx", "obj"])
                         .pick_file()
                     {
                         pending_cmd.push(ForgeCommand::LoadActor {
@@ -1611,10 +1612,10 @@ impl<'a> ForgeTabViewer<'a> {
                             .color(Color32::from_rgb(138, 214, 255)),
                     ),
                 )
-                .on_hover_text("FBX, VRM, GLB, GLTF, OBJ 파일을 직접 선택합니다")
+                .on_hover_text("FBX, VRM, GLB, GLTF, PMX(MMD), OBJ 파일을 직접 선택합니다")
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "obj"])
+                    .add_filter("3D 캐릭터", &["fbx", "vrm", "glb", "gltf", "pmx", "obj"])
                     .pick_file()
             {
                 self.pending_cmd.push(ForgeCommand::LoadActor {
@@ -1941,7 +1942,7 @@ impl<'a> ForgeTabViewer<'a> {
             );
             ui.label(
                 RichText::new(
-                    "위의 '+ 폴더 연결' 버튼을 눌러 로컬 3D 모델 폴더나 unified_catalog.json이 있는 카탈로그 루트를 연결하면 .glb / .vrm / .fbx / .obj / .blend 모델을 여기서 자유롭게 검색하고 1클릭으로 불러올 수 있습니다.",
+                    "위의 '+ 폴더 연결' 버튼을 눌러 로컬 3D 모델 폴더나 unified_catalog.json이 있는 카탈로그 루트를 연결하면 .glb / .vrm / .fbx / .pmx / .obj / .blend 모델을 여기서 자유롭게 검색하고 1클릭으로 불러올 수 있습니다.",
                 )
                 .small()
                 .color(Color32::from_rgb(160, 174, 196)),
@@ -1963,6 +1964,7 @@ impl<'a> ForgeTabViewer<'a> {
                 (CatalogFormatFilter::All, "전체 포맷"),
                 (CatalogFormatFilter::GlbVrm, "GLB/VRM"),
                 (CatalogFormatFilter::FbxObj, "FBX/OBJ"),
+                (CatalogFormatFilter::Pmx, "PMX(MMD)"),
                 (CatalogFormatFilter::Blend, "BLEND(자동변환)"),
             ] {
                 if ui
@@ -2021,6 +2023,7 @@ impl<'a> ForgeTabViewer<'a> {
                     CatalogFormatFilter::FbxObj => {
                         matches!(it.format, ModelFormat::Fbx | ModelFormat::Obj)
                     }
+                    CatalogFormatFilter::Pmx => it.format == ModelFormat::Pmx,
                     CatalogFormatFilter::Blend => it.format == ModelFormat::Blend,
                 };
                 if !fmt_ok {
@@ -2078,6 +2081,7 @@ impl<'a> ForgeTabViewer<'a> {
                                         ModelFormat::Fbx | ModelFormat::Obj => {
                                             Color32::from_rgb(245, 196, 108)
                                         }
+                                        ModelFormat::Pmx => Color32::from_rgb(226, 146, 255),
                                         ModelFormat::Blend => Color32::from_rgb(245, 146, 86),
                                     };
                                     ui.label(
@@ -2434,10 +2438,13 @@ impl<'a> ForgeTabViewer<'a> {
             if self.core.nedo_cloth.telemetry.cloth_tris > 0 {
                 ui.label(
                     RichText::new(format!(
-                        "천 {}정점 ({}트라이 · 핀 {}개) · 바디 {}트라이 · 관통 {:.2}mm · 신장비 {:.2}x",
+                        "천 {}정점 ({}트라이 · 핀 {}개 · 케이지 {}정점 · 안감 {}/{}섬) · 바디 {}트라이 · 외피·안감 관통 {:.2}mm · 신장비 {:.2}x",
                         self.core.nedo_cloth.telemetry.cloth_verts,
                         self.core.nedo_cloth.telemetry.cloth_tris,
                         self.core.nedo_cloth.telemetry.pinned_verts,
+                        self.core.nedo_cloth.telemetry.cage_verts,
+                        self.core.nedo_cloth.telemetry.lining_islands_bound,
+                        self.core.nedo_cloth.telemetry.lining_islands_detected,
                         self.core.nedo_cloth.telemetry.body_tris,
                         self.core.nedo_cloth.telemetry.max_body_depth_mm,
                         self.core.nedo_cloth.telemetry.max_edge_ratio
@@ -3221,7 +3228,7 @@ impl eframe::App for ForgeStudioApp {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             match ext.as_str() {
-                "fbx" | "vrm" | "glb" | "gltf" | "obj" => {
+                "fbx" | "vrm" | "glb" | "gltf" | "obj" | "pmx" => {
                     self.pending_cmd.push(ForgeCommand::LoadActor {
                         actor_id: path.to_string_lossy().to_string(),
                     });
@@ -3338,7 +3345,7 @@ impl eframe::App for ForgeStudioApp {
             painter.text(
                 screen.center(),
                 egui::Align2::CENTER_CENTER,
-                "3D 캐릭터(.fbx / .vrm / .glb / .obj / .blend) 또는 모션(.bvh / .anim) 파일을 놓으면 바로 불러옵니다",
+                "3D 캐릭터(.fbx / .vrm / .glb / .pmx / .obj / .blend) 또는 모션(.bvh / .anim) 파일을 놓으면 바로 불러옵니다",
                 egui::FontId::proportional(20.0),
                 Color32::from_rgb(138, 214, 255),
             );

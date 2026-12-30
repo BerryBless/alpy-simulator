@@ -380,12 +380,30 @@ pub fn find_blender_executable() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let known = [
-        PathBuf::from(r"F:\AI\Tools\blender_dl\blender-5.3.1-windows-x64\blender.exe"),
+    let mut known = vec![
         PathBuf::from(r"C:\Program Files\Blender Foundation\Blender 5.3\blender.exe"),
         PathBuf::from(r"C:\Program Files\Blender Foundation\Blender 5.0\blender.exe"),
         PathBuf::from(r"C:\Program Files\Blender Foundation\Blender 4.4\blender.exe"),
     ];
+    // Workspace-relative portable Blender discovery (zero hardcoded personal paths)
+    for base in [std::env::current_dir().ok(), std::env::current_exe().ok()]
+        .into_iter()
+        .flatten()
+    {
+        let mut cur: Option<&Path> = Some(base.as_path());
+        for _ in 0..6 {
+            if let Some(d) = cur {
+                known.insert(
+                    0,
+                    d.join("Tools")
+                        .join("blender_dl")
+                        .join("blender-5.3.1-windows-x64")
+                        .join("blender.exe"),
+                );
+                cur = d.parent();
+            }
+        }
+    }
     for p in known {
         if p.is_file() {
             return Some(p);

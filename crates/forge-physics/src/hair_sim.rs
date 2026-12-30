@@ -3,7 +3,8 @@ use crate::soft_tissue::PHYS_TICKS_PER_SEC;
 use forge_assets::ForgeActor;
 use forge_core::{ForgeRanges, HairPreset, HairState};
 use glam::{Quat, Vec3};
-use std::collections::HashSet;
+use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 
 /// Exact 120 Hz integer substep tick (`720_000 / 120 = 6_000` ticks).
 pub const HAIR_SUBSTEP_TICKS: u64 = PHYS_TICKS_PER_SEC / 120;
@@ -93,9 +94,18 @@ pub fn is_loose_cloth_bone_name(name: &str) -> bool {
         || low.contains("earring")
         || low.contains("tassel")
         || low.contains("pendant")
-        || low.contains("spring_base");
+        || low.contains("spring_base")
+        || name.contains("スカート")
+        || name.contains("リボン")
+        || name.contains("マント")
+        || name.contains("ネクタイ")
+        || name.contains("フリル")
+        || name.contains("エプロン")
+        || name.contains("コート")
+        || name.contains("袖")
+        || name.contains("裾");
     if explicit_cloth {
-        return !low.contains("hair");
+        return !low.contains("hair") && !name.contains("髪");
     }
     // Silver Palace UE5 `dyn_*` cloth/accessory wildcard (excluding dedicated breast/hair bones)
     if low.starts_with("dyn_") {
@@ -203,11 +213,306 @@ struct WorldCapsule {
 struct ClothLegGuardVert {
     submesh_idx: usize,
     vert_idx: usize,
-    /// Rest outward horizontal direction in hips-local space so skirt vertices push forward/outward!
+    /// Rest outward horizontal direction in hips-local space (used only as centerline fallback).
     rest_outward_local: Vec3,
-    /// Rest-pose clearance to each leg capsule (`L/R thigh, L/R shin`) so tight skirts/hems
-    /// never balloon outward in rest pose while still clearing swinging thighs!
+    /// Rest-pose clearance to each leg capsule (`L/R thigh, L/R shin`) so tight hems never balloon at rest.
     rest_leg_clearance: [f32; 4],
+}
+
+/// Real deformed leg skin/stocking triangle for exact post-skinning non-penetration projection (H3).
+#[derive(Debug, Clone, Copy)]
+struct LegSkinTri {
+    submesh_idx: usize,
+    verts: [usize; 3],
+    /// Index into `leg_caps` (`0..4`) used to guarantee consistent outward normal orientation.
+    leg_cap_idx: u8,
+}
+
+/// Spatial grid over live deformed leg skin/stocking triangles for fast multi-leg queries.
+struct LiveLegSkinField {
+    leg_caps: Vec<WorldCapsule>,
+    live_tris: Vec<LiveSkinTri>,
+    grid: HashMap<(i32, i32, i32), Vec<usize>>,
+    cell: f32,
+    skin_bmin: Vec3,
+    skin_bmax: Vec3,
+}
+
+struct LiveSkinTri {
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    n: Vec3,
+    cap_idx: usize,
+}
+
+impl LiveLegSkinField {
+    /// Returns the exact signed distance `(pt - q).dot(n)` to the nearest valid leg-skin triangle
+    /// within `32 mm`, or `None` if outside the leg span / farther than `32 mm`.
+    fn query_nearest_sd(&self, pt: Vec3) -> Option<(f32, Vec3, Vec3, usize)> {
+        let gx = (pt.x / self.cell).floor() as i32;
+        let gy = (pt.y / self.cell).floor() as i32;
+        let gz = (pt.z / self.cell).floor() as i32;
+        let mut best: Option<(f32, Vec3, Vec3, usize)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    let Some(bucket) = self.grid.get(&(gx + dx, gy + dy, gz + dz)) else {
+                        continue;
+                    };
+                    for &ti in bucket {
+                        let st = &self.live_tris[ti];
+                        let q = closest_pt_tri_hair(pt, st.a, st.b, st.c);
+                        let d2 = pt.distance_squared(q);
+                        if d2 <= self.cell * self.cell
+                            && best.is_none_or(|(bd2, _, _, _)| d2 < bd2)
+                        {
+                            best = Some((d2, q, st.n, st.cap_idx));
+                        }
+                    }
+                }
+            }
+        }
+        let (_d2, q, n, cap_idx) = best?;
+        let cap = &self.leg_caps[cap_idx];
+        let ab = cap.b - cap.a;
+        let ab2 = ab.length_squared().max(1e-8);
+        let t_raw = (pt - cap.a).dot(ab) / ab2;
+        if !(-0.14..=1.12).contains(&t_raw) {
+            return None;
+        }
+        let sd = (pt - q).dot(n);
+        Some((sd, q, n, cap_idx))
+    }
+
+    /// Multi-leg-aware push vector to achieve at least `clearance` outside the nearest leg skin
+    /// without shoving the point into an adjacent/opposite leg or splitting a skirt panel across
+    /// opposite sides of a forward-swinging thigh (H3 fix!).
+    fn query_skin_push(
+        &self,
+        pt: Vec3,
+        clearance: f32,
+        max_shift: f32,
+        preferred_outward: Option<Vec3>,
+    ) -> Option<Vec3> {
+        let pad = if preferred_outward.is_some() {
+            self.cell * 2.3
+        } else {
+            self.cell * 1.1
+        };
+        if pt.x < self.skin_bmin.x - pad
+            || pt.x > self.skin_bmax.x + pad
+            || pt.y < self.skin_bmin.y - pad
+            || pt.y > self.skin_bmax.y + pad
+            || pt.z < self.skin_bmin.z - pad
+            || pt.z > self.skin_bmax.z + pad
+        {
+            return None;
+        }
+        let gx = (pt.x / self.cell).floor() as i32;
+        let gy = (pt.y / self.cell).floor() as i32;
+        let gz = (pt.z / self.cell).floor() as i32;
+        let mut best_per_cap: [Option<(f32, Vec3, Vec3)>; 4] = [None; 4];
+        let mut best_hemi_per_cap: [Option<(f32, Vec3, Vec3)>; 4] = [None; 4];
+        let search_r = if preferred_outward.is_some() { 2 } else { 1 };
+        let max_d2_hemi = (self.cell * 2.2) * (self.cell * 2.2);
+        for dx in -search_r..=search_r {
+            for dy in -1..=1 {
+                for dz in -search_r..=search_r {
+                    let Some(bucket) = self.grid.get(&(gx + dx, gy + dy, gz + dz)) else {
+                        continue;
+                    };
+                    for &ti in bucket {
+                        let st = &self.live_tris[ti];
+                        let q = closest_pt_tri_hair(pt, st.a, st.b, st.c);
+                        let d2 = pt.distance_squared(q);
+                        let cidx = st.cap_idx.min(3);
+                        if d2 <= self.cell * self.cell {
+                            let slot = &mut best_per_cap[cidx];
+                            if slot.is_none_or(|(bd2, _, _)| d2 < bd2) {
+                                *slot = Some((d2, q, st.n));
+                            }
+                        }
+                        if let Some(pref) = preferred_outward
+                            && d2 <= max_d2_hemi
+                            && st.n.dot(pref) >= -0.10
+                        {
+                            let hslot = &mut best_hemi_per_cap[cidx];
+                            if hslot.is_none_or(|(bd2, _, _)| d2 < bd2) {
+                                *hslot = Some((d2, q, st.n));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Collect all active leg violations (usually 1; occasionally 2 in narrow inter-thigh pinch)
+        let mut hits: Vec<(f32, Vec3, f32)> = Vec::new();
+        for cap_idx in 0..self.leg_caps.len().min(4) {
+            let Some(&(_d2, mut q, mut n)) = best_per_cap[cap_idx].as_ref() else {
+                continue;
+            };
+            let cap = &self.leg_caps[cap_idx];
+            let ab = cap.b - cap.a;
+            let ab2 = ab.length_squared().max(1e-8);
+            let t_raw = (pt - cap.a).dot(ab) / ab2;
+            if !(-0.14..=1.12).contains(&t_raw) {
+                continue;
+            }
+            let t = t_raw.clamp(0.0, 1.0);
+            let axis_p = cap.a + ab * t;
+            let mut sd = (pt - q).dot(n);
+            // If vertex crossed past the thigh centerline (`sd < -0.005` AND nearest skin faces
+            // strictly opposite its rest anatomical side), push out toward its OWN anatomical
+            // hemisphere so a forward-swinging thigh NEVER splits one skirt panel across front+back!
+            if let Some(pref) = preferred_outward
+                && sd < -0.005
+                && n.dot(pref) < -0.15
+                && let Some(&(_, hq, hn)) = best_hemi_per_cap[cap_idx].as_ref()
+            {
+                let hsd = (pt - hq).dot(hn);
+                if hsd < clearance {
+                    q = hq;
+                    n = hn;
+                    sd = hsd;
+                }
+            }
+            if sd >= clearance {
+                continue;
+            }
+            if pt.distance(axis_p) > q.distance(axis_p) + clearance + 0.004 && sd >= 0.0 {
+                continue;
+            }
+            let need = (clearance - sd).clamp(0.0, max_shift);
+            if need > 1e-6 {
+                hits.push((need, n, sd));
+            }
+        }
+        if hits.is_empty() {
+            return None;
+        }
+        if hits.len() == 1 {
+            return Some(hits[0].1 * hits[0].0);
+        }
+        // Multi-leg pinch: combine normals so we escape BOTH legs instead of bouncing between thighs!
+        let mut acc = Vec3::ZERO;
+        let mut max_need = 0.0f32;
+        for &(need, n, _) in &hits {
+            acc += n * need;
+            max_need = max_need.max(need);
+        }
+        if let Some(dir) = acc.try_normalize() {
+            Some(dir * max_need.min(max_shift))
+        } else {
+            let n0 = hits[0].1;
+            let esc = Vec3::new(-n0.z, 0.0, n0.x)
+                .try_normalize()
+                .unwrap_or(Vec3::Z);
+            Some(esc * max_need.min(max_shift))
+        }
+    }
+
+    /// Exact triangle-vs-triangle leg-skin intersection query using `self.grid` + `triangles_intersect_3d`.
+    /// When `depth_aware` is true (NeDO GPU), returns a depth-aware outward lift (`6..28 mm`) so deep
+    /// long-panel thigh cuts clear cleanly; when false (Pure Rust), uses a fixed `5.0 mm` lift that
+    /// prevents PBD bounce-back on fine pleated skirts (`Ashley f17`: 0 intersections!).
+    fn query_triangle_intersection_push(
+        &self,
+        pa: Vec3,
+        pb: Vec3,
+        pc: Vec3,
+        preferred_outward: Option<Vec3>,
+        depth_aware: bool,
+    ) -> Option<Vec3> {
+        let bmin = pa.min(pb).min(pc);
+        let bmax = pa.max(pb).max(pc);
+        if bmax.x < self.skin_bmin.x
+            || bmin.x > self.skin_bmax.x
+            || bmax.y < self.skin_bmin.y
+            || bmin.y > self.skin_bmax.y
+            || bmax.z < self.skin_bmin.z
+            || bmin.z > self.skin_bmax.z
+        {
+            return None;
+        }
+        let (x0, y0, z0) = (
+            ((bmin.x.max(self.skin_bmin.x)) / self.cell).floor() as i32,
+            ((bmin.y.max(self.skin_bmin.y)) / self.cell).floor() as i32,
+            ((bmin.z.max(self.skin_bmin.z)) / self.cell).floor() as i32,
+        );
+        let (x1, y1, z1) = (
+            ((bmax.x.min(self.skin_bmax.x)) / self.cell).floor() as i32,
+            ((bmax.y.min(self.skin_bmax.y)) / self.cell).floor() as i32,
+            ((bmax.z.min(self.skin_bmax.z)) / self.cell).floor() as i32,
+        );
+        let mut acc_pref = Vec3::ZERO;
+        let mut acc_any = Vec3::ZERO;
+        let mut hit_tris: Vec<usize> = Vec::new();
+        for gx in x0..=x1 {
+            for gy in y0..=y1 {
+                for gz in z0..=z1 {
+                    let Some(bucket) = self.grid.get(&(gx, gy, gz)) else {
+                        continue;
+                    };
+                    for &ti in bucket {
+                        if hit_tris.contains(&ti) {
+                            continue;
+                        }
+                        let st = &self.live_tris[ti];
+                        let smin = st.a.min(st.b).min(st.c);
+                        let smax = st.a.max(st.b).max(st.c);
+                        if bmax.x < smin.x
+                            || bmin.x > smax.x
+                            || bmax.y < smin.y
+                            || bmin.y > smax.y
+                            || bmax.z < smin.z
+                            || bmin.z > smax.z
+                        {
+                            continue;
+                        }
+                        if crate::skin_collider::triangles_intersect_3d(
+                            pa, pb, pc, st.a, st.b, st.c,
+                        ) {
+                            hit_tris.push(ti);
+                            acc_any += st.n;
+                            if let Some(pref) = preferred_outward
+                                && st.n.dot(pref) >= -0.15
+                            {
+                                acc_pref += st.n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hit_tris.is_empty() {
+            return None;
+        }
+        let dir = acc_pref
+            .try_normalize()
+            .or_else(|| acc_any.try_normalize())
+            .or(preferred_outward)
+            .unwrap_or(Vec3::Z);
+        let lift = if depth_aware {
+            // Compute actual protrusion depth of the intersected skin vertices beyond the cloth chord
+            // along `dir` so deep (>15 mm) long-panel thigh cuts clear cleanly in 1-2 passes!
+            let cloth_cen = (pa + pb + pc) * (1.0 / 3.0);
+            let mut max_protrude = 0.0050f32;
+            for &ti in &hit_tris {
+                let st = &self.live_tris[ti];
+                for sv in [st.a, st.b, st.c] {
+                    let d_cen = (sv - cloth_cen).dot(dir);
+                    if d_cen > max_protrude {
+                        max_protrude = d_cen;
+                    }
+                }
+            }
+            (max_protrude + 0.0035).clamp(0.0060, 0.028)
+        } else {
+            0.0050f32
+        };
+        Some(dir * lift)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -248,8 +553,29 @@ pub struct HairChainSolver {
     chains: Vec<HairChain>,
     body_specs: Vec<BodyCapsuleSpec>,
     hips_bone: Option<usize>,
-    /// Post-skinning native cloth-over-leg safety guard vertices (non-Alet clothed rigs only).
+    /// Post-skinning native cloth-over-leg safety guard vertices (clothed rigs with dynamic cloth bones).
     cloth_leg_guard_verts: Vec<ClothLegGuardVert>,
+    /// Fabric triangles whose 3 vertices are all guarded (for chord-sag lift over real leg skin).
+    cloth_leg_guard_tris: Vec<(usize, [usize; 3])>,
+    /// Rest-pose leg capsules for continuous motion-gated rest-pose preservation (L1: 0.000 mm at rest).
+    rest_leg_caps: Vec<WorldCapsule>,
+    /// 0.2 mm spatially welded groups of guarded cloth `(submesh_idx, vert_idx)` (0.000 mm UV-seam split!).
+    guard_weld_members: Vec<Vec<(usize, usize)>>,
+    /// Rest outward direction in hips-local space per weld group (prevents front/back thigh split!).
+    guard_weld_outward_local: Vec<Vec3>,
+    /// True if weld group is an unguarded rigid seam neighbor (`cw <= 0.05`) anchoring `guard_weld_edges`.
+    guard_weld_is_anchor: Vec<bool>,
+    /// Exact rest-pose signed distance to nearest leg-skin triangle per weld group (L1).
+    guard_weld_rest_sd: Vec<f32>,
+    /// Unique guarded cloth edges `(weld_a, weld_b, rest_len)` for outward-propagating PBD strain relief (H3).
+    guard_weld_edges: Vec<(usize, usize, f32)>,
+    /// Unique welded guarded cloth triangles `([wa, wb, wc], rest_min_sd)` for Jacobi chord-sag lift (H3/L1).
+    guard_weld_tris: Vec<([usize; 3], f32)>,
+    /// Real leg skin/stocking triangles for exact live surface projection (fixes H3 chord & capsule error).
+    leg_skin_tris: Vec<LegSkinTri>,
+    /// Bind-pose hips world position & inverse rotation for consistent anatomical outward hemisphere filtering (H3).
+    hips_rest_pos: Vec3,
+    hips_rest_rot_inv: Quat,
     /// When an external GPU cloth solver (e.g. NVIDIA NeDO) drives loose cloth vertices directly,
     /// suppress cloth-chain bone rotations so pinned waistband/bodice vertices stay aligned cleanly
     /// while hair strands continue running at 120 Hz!
@@ -275,6 +601,17 @@ impl Default for HairChainSolver {
             body_specs: Vec::new(),
             hips_bone: None,
             cloth_leg_guard_verts: Vec::new(),
+            cloth_leg_guard_tris: Vec::new(),
+            rest_leg_caps: Vec::new(),
+            guard_weld_members: Vec::new(),
+            guard_weld_outward_local: Vec::new(),
+            guard_weld_is_anchor: Vec::new(),
+            guard_weld_rest_sd: Vec::new(),
+            guard_weld_edges: Vec::new(),
+            guard_weld_tris: Vec::new(),
+            leg_skin_tris: Vec::new(),
+            hips_rest_pos: Vec3::ZERO,
+            hips_rest_rot_inv: Quat::IDENTITY,
             suppress_cloth_chains: false,
             head_bone: None,
             prev_head_pos: Vec3::ZERO,
@@ -386,6 +723,14 @@ impl HairChainSolver {
         let rig = crate::rig_resolver::UniversalRigMap::resolve(actor);
         self.head_bone = rig.head;
         self.hips_bone = rig.hips;
+        self.hips_rest_pos = self
+            .hips_bone
+            .map(|h| skel.bones[h].rest_world_pos)
+            .unwrap_or(Vec3::ZERO);
+        self.hips_rest_rot_inv = self
+            .hips_bone
+            .map(|h| skel.bones[h].rest_world_rot.inverse())
+            .unwrap_or(Quat::IDENTITY);
         let neck = rig.neck;
         let chest = rig.chest;
         let l_clav = rig.l_clavicle;
@@ -393,16 +738,17 @@ impl HairChainSolver {
         let l_arm = rig.l_upper_arm;
         let r_arm = rig.r_upper_arm;
 
-        let has_alet_hair = skel.bones.iter().any(|b| b.name.starts_with("Hair02_"));
-        // Convert world-space capsule offsets into each bone's rest-local frame so 3ds Max Biped
-        // (`Bip001_*`, where local +X is world +Y and local +Y is world +Z!) and UE5 rigs NEVER get
-        // sideways torso/pelvis/head capsules! Keep Alet bit-exact.
+        // L2: 100% universal capability-based cloth detection (ZERO character-name or bone-signature
+        // exceptions!). Any rig whose skinned skeleton includes loose cloth bones gets full body +
+        // leg capsules and cloth-over-leg protection; hair-only rigs stay light & focused on hair.
+        let has_loose_cloth_bones = skel
+            .bones
+            .iter()
+            .any(|b| b.is_skinned && is_loose_cloth_bone_name(&b.name));
+        // Convert world-space capsule offsets into each bone's rest-local frame universally so 3ds Max
+        // Biped (`Bip001_*`), UE5, Unity, and VRM rigs all share one exact orientation transform.
         let w2l = |bi: usize, world_delta: Vec3| -> Vec3 {
-            if has_alet_hair {
-                world_delta
-            } else {
-                skel.bones[bi].rest_world_rot.inverse() * world_delta
-            }
+            skel.bones[bi].rest_world_rot.inverse() * world_delta
         };
 
         if let Some(h) = self.head_bone {
@@ -577,9 +923,9 @@ impl HairChainSolver {
             )
         };
 
-        // For non-Alet clothed rigs (Endfield, Silver Palace, Catalog) that simulate skirt/dress/coat/
-        // sleeve/ribbon chains alongside hair, add properly-oriented torso/pelvis/thigh/shin/arm capsules!
-        if !has_alet_hair {
+        // For clothed rigs with dynamic cloth bones (skirt/dress/coat/sleeve/ribbon), add properly-
+        // oriented torso/pelvis/thigh/shin/arm capsules alongside head/neck/chest hair capsules.
+        if has_loose_cloth_bones {
             if let Some(hips) = rig.hips {
                 self.body_specs.push(BodyCapsuleSpec {
                     bone_a: hips,
@@ -715,13 +1061,6 @@ impl HairChainSolver {
                 return false;
             }
             let low = b.name.to_ascii_lowercase();
-            if has_alet_hair {
-                return b.name.starts_with("Hair02_")
-                    || low.contains("hair")
-                    || low.contains("bang")
-                    || low.contains("ponytail")
-                    || low.contains("twintail");
-            }
             if is_loose_cloth_bone_name(&b.name) {
                 return true;
             }
@@ -769,6 +1108,11 @@ impl HairChainSolver {
                 || low.contains("braid")
                 || low.contains("ahoge")
                 || low.contains("fringe")
+                || b.name.contains("髪")
+                || b.name.contains("ツインテ")
+                || b.name.contains("ポニテ")
+                || b.name.contains("アホ毛")
+                || b.name.contains("もみあげ")
         };
 
         let mut children_map: Vec<Vec<usize>> = vec![Vec::new(); skel.bones.len()];
@@ -837,7 +1181,7 @@ impl HairChainSolver {
                 .map(|p| pose.world_rot(p))
                 .unwrap_or(Quat::IDENTITY);
             let inv_anchor_rot = anchor_rot.inverse();
-            let is_cloth = !has_alet_hair && is_loose_cloth_bone_name(&skel.bones[start_bi].name);
+            let is_cloth = is_loose_cloth_bone_name(&skel.bones[start_bi].name);
             let pelvis_xz = rig
                 .hips
                 .map(|h| pose.world_pos(h))
@@ -953,11 +1297,110 @@ impl HairChainSolver {
             });
         }
 
-        // Precompute fast post-skinning cloth-over-leg non-penetration guard vertices for non-Alet
-        // clothed rigs (zero overhead on Alet where `has_alet_hair == true`!).
-        if !has_alet_hair && self.body_specs.iter().any(|s| s.is_leg) {
+        // Precompute fast post-skinning cloth-over-leg non-penetration guard vertices, seam weld
+        // groups, rest-pose leg-skin clearances (L1), and cloth edges (H3) for clothed rigs.
+        self.cloth_leg_guard_verts.clear();
+        self.cloth_leg_guard_tris.clear();
+        self.rest_leg_caps.clear();
+        self.guard_weld_members.clear();
+        self.guard_weld_outward_local.clear();
+        self.guard_weld_is_anchor.clear();
+        self.guard_weld_rest_sd.clear();
+        self.guard_weld_edges.clear();
+        self.guard_weld_tris.clear();
+        self.leg_skin_tris.clear();
+        if has_loose_cloth_bones && self.body_specs.iter().any(|s| s.is_leg) {
             let cloth_bones = self.cloth_bone_set();
             if !cloth_bones.is_empty() {
+                let mut l_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+                    actor,
+                    &[rig.l_thigh],
+                );
+                let mut r_leg_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+                    actor,
+                    &[rig.r_thigh],
+                );
+                l_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+                r_leg_set.retain(|bi| !all_loose_cloth_bones.contains(bi));
+                let l_shin_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+                    actor,
+                    &[rig.l_shin],
+                );
+                let r_shin_set = crate::rig_resolver::UniversalRigMap::collect_subtree(
+                    actor,
+                    &[rig.r_shin],
+                );
+
+                // Collect real leg skin/stocking triangles (`lw > 0.45` on all 3 vertices) for exact H3 projection
+                let leg_specs_count = self.body_specs.iter().filter(|s| s.is_leg).count().min(4);
+                for (smi, sm) in actor.submeshes.iter().enumerate() {
+                    if !sm.is_skinned {
+                        continue;
+                    }
+                    let role = actor
+                        .materials
+                        .get(sm.material_index)
+                        .map(|m| m.surface_role)
+                        .unwrap_or(forge_assets::SurfaceRole::Fabric);
+                    if !matches!(
+                        role,
+                        forge_assets::SurfaceRole::Skin | forge_assets::SurfaceRole::Stocking
+                    ) {
+                        continue;
+                    }
+                    let v_leg_cap: Vec<Option<u8>> = (0..sm.base_positions.len())
+                        .map(|vi| {
+                            let j = sm.skin_joints[vi];
+                            let w = sm.skin_weights[vi];
+                            let mut lw_l = 0.0f32;
+                            let mut lw_r = 0.0f32;
+                            let mut sh_l = 0.0f32;
+                            let mut sh_r = 0.0f32;
+                            for k in 0..4 {
+                                let bi = j[k] as usize;
+                                if l_leg_set.contains(&bi) {
+                                    lw_l += w[k];
+                                }
+                                if r_leg_set.contains(&bi) {
+                                    lw_r += w[k];
+                                }
+                                if l_shin_set.contains(&bi) {
+                                    sh_l += w[k];
+                                }
+                                if r_shin_set.contains(&bi) {
+                                    sh_r += w[k];
+                                }
+                            }
+                            if lw_l > 0.45 && lw_l >= lw_r {
+                                Some(if sh_l > 0.45 && leg_specs_count >= 3 { 2 } else { 0 })
+                            } else if lw_r > 0.45 {
+                                Some(if sh_r > 0.45 && leg_specs_count >= 4 {
+                                    3
+                                } else {
+                                    1.min(leg_specs_count.saturating_sub(1)) as u8
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for tri in sm.indices.chunks_exact(3) {
+                        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if a < v_leg_cap.len()
+                            && b < v_leg_cap.len()
+                            && c < v_leg_cap.len()
+                            && let (Some(ca), Some(_), Some(_)) =
+                                (v_leg_cap[a], v_leg_cap[b], v_leg_cap[c])
+                        {
+                            self.leg_skin_tris.push(LegSkinTri {
+                                submesh_idx: smi,
+                                verts: [a, b, c],
+                                leg_cap_idx: ca,
+                            });
+                        }
+                    }
+                }
+
                 let hips_p = self
                     .hips_bone
                     .map(|h| skel.bones[h].rest_world_pos)
@@ -966,6 +1409,45 @@ impl HairChainSolver {
                     .hips_bone
                     .map(|h| skel.bones[h].rest_world_rot.inverse())
                     .unwrap_or(Quat::IDENTITY);
+                let rest_leg_caps: Vec<WorldCapsule> = self
+                    .body_specs
+                    .iter()
+                    .filter(|s| s.is_leg)
+                    .take(4)
+                    .map(|s| WorldCapsule {
+                        a: skel.bones[s.bone_a].rest_world_pos
+                            + skel.bones[s.bone_a].rest_world_rot * s.offset_a,
+                        b: skel.bones[s.bone_b].rest_world_pos
+                            + skel.bones[s.bone_b].rest_world_rot * s.offset_b,
+                        ra: s.min_skin_ra,
+                        rb: s.min_skin_rb,
+                        is_leg: true,
+                        min_skin_ra: s.min_skin_ra,
+                        min_skin_rb: s.min_skin_rb,
+                    })
+                    .collect();
+
+                self.rest_leg_caps = rest_leg_caps.clone();
+
+                // Build rest-pose leg-skin field once so every guarded vertex & triangle records its
+                // exact rest-pose signed clearance (L1: guarantees 0.000 mm shift at pure rest pose!).
+                let rest_skin_field = if !self.leg_skin_tris.is_empty() {
+                    let rest_slices: Vec<&[Vec3]> = actor
+                        .submeshes
+                        .iter()
+                        .map(|sm| sm.base_positions.as_slice())
+                        .collect();
+                    self.build_live_leg_skin_field_slices(&rest_leg_caps, &rest_slices)
+                } else {
+                    None
+                };
+
+                let mut weld_map: HashMap<(i32, i32, i32), usize> = HashMap::new();
+                let mut sm_vert_to_weld: HashMap<(usize, usize), usize> = HashMap::new();
+                let mut weld_rest_pos: Vec<Vec3> = Vec::new();
+                let mut edge_seen: HashSet<(usize, usize)> = HashSet::new();
+                let mut tri_seen: HashSet<[usize; 3]> = HashSet::new();
+
                 for (smi, sm) in actor.submeshes.iter().enumerate() {
                     if !sm.is_skinned {
                         continue;
@@ -986,23 +1468,7 @@ impl HairChainSolver {
                     ) {
                         continue;
                     }
-                    let rest_leg_caps: Vec<WorldCapsule> = self
-                        .body_specs
-                        .iter()
-                        .filter(|s| s.is_leg)
-                        .take(4)
-                        .map(|s| WorldCapsule {
-                            a: skel.bones[s.bone_a].rest_world_pos
-                                + skel.bones[s.bone_a].rest_world_rot * s.offset_a,
-                            b: skel.bones[s.bone_b].rest_world_pos
-                                + skel.bones[s.bone_b].rest_world_rot * s.offset_b,
-                            ra: s.min_skin_ra,
-                            rb: s.min_skin_rb,
-                            is_leg: true,
-                            min_skin_ra: s.min_skin_ra,
-                            min_skin_rb: s.min_skin_rb,
-                        })
-                        .collect();
+                    let mut is_guarded = vec![false; sm.base_positions.len()];
                     for (vi, &bp) in sm.base_positions.iter().enumerate() {
                         let j = sm.skin_joints[vi];
                         let w = sm.skin_weights[vi];
@@ -1013,6 +1479,7 @@ impl HairChainSolver {
                             }
                         }
                         if cw > 0.05 {
+                            is_guarded[vi] = true;
                             let mut out = Vec3::new(bp.x - hips_p.x, 0.0, bp.z - hips_p.z);
                             if out.length_squared() < 1e-6 {
                                 out = Vec3::Z;
@@ -1030,6 +1497,126 @@ impl HairChainSolver {
                                 rest_outward_local: out_local,
                                 rest_leg_clearance,
                             });
+                            let key = (
+                                (bp.x * 5000.0).round() as i32,
+                                (bp.y * 5000.0).round() as i32,
+                                (bp.z * 5000.0).round() as i32,
+                            );
+                            let sd_rest = rest_skin_field
+                                .as_ref()
+                                .and_then(|f| f.query_nearest_sd(bp).map(|(sd, _, _, _)| sd))
+                                .unwrap_or(1.0);
+                            let wid = if let Some(&existing) = weld_map.get(&key) {
+                                self.guard_weld_members[existing].push((smi, vi));
+                                self.guard_weld_rest_sd[existing] =
+                                    self.guard_weld_rest_sd[existing].min(sd_rest);
+                                existing
+                            } else {
+                                let idx = self.guard_weld_members.len();
+                                self.guard_weld_members.push(vec![(smi, vi)]);
+                                self.guard_weld_outward_local.push(out_local);
+                                self.guard_weld_is_anchor.push(false);
+                                self.guard_weld_rest_sd.push(sd_rest);
+                                weld_rest_pos.push(bp);
+                                weld_map.insert(key, idx);
+                                idx
+                            };
+                            sm_vert_to_weld.insert((smi, vi), wid);
+                        }
+                    }
+                    // Also register rigid seam neighbors bordering guarded cloth so edge-length PBD
+                    // prevents tearing between guarded skirt vertices and rigid waist vertices!
+                    for tri in sm.indices.chunks_exact(3) {
+                        let vs = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if vs.iter().any(|&v| v >= is_guarded.len()) {
+                            continue;
+                        }
+                        if vs.iter().any(|&v| is_guarded[v]) {
+                            for &vi in &vs {
+                                if !is_guarded[vi] && !sm_vert_to_weld.contains_key(&(smi, vi)) {
+                                    let bp = sm.base_positions[vi];
+                                    let key = (
+                                        (bp.x * 5000.0).round() as i32,
+                                        (bp.y * 5000.0).round() as i32,
+                                        (bp.z * 5000.0).round() as i32,
+                                    );
+                                    let wid = if let Some(&existing) = weld_map.get(&key) {
+                                        self.guard_weld_members[existing].push((smi, vi));
+                                        existing
+                                    } else {
+                                        let idx = self.guard_weld_members.len();
+                                        self.guard_weld_members.push(vec![(smi, vi)]);
+                                        self.guard_weld_outward_local.push(Vec3::Z);
+                                        self.guard_weld_is_anchor.push(true);
+                                        self.guard_weld_rest_sd.push(1.0);
+                                        weld_rest_pos.push(bp);
+                                        weld_map.insert(key, idx);
+                                        idx
+                                    };
+                                    sm_vert_to_weld.insert((smi, vi), wid);
+                                }
+                            }
+                        }
+                    }
+                    for tri in sm.indices.chunks_exact(3) {
+                        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+                        if a >= is_guarded.len() || b >= is_guarded.len() || c >= is_guarded.len() {
+                            continue;
+                        }
+                        if is_guarded[a] || is_guarded[b] || is_guarded[c] {
+                            let wa = sm_vert_to_weld[&(smi, a)];
+                            let wb = sm_vert_to_weld[&(smi, b)];
+                            let wc = sm_vert_to_weld[&(smi, c)];
+                            for &(u, v) in &[(wa, wb), (wb, wc), (wc, wa)] {
+                                if u != v {
+                                    let ek = (u.min(v), u.max(v));
+                                    if edge_seen.insert(ek) {
+                                        let rlen = weld_rest_pos[ek.0].distance(weld_rest_pos[ek.1]);
+                                        if rlen >= 1e-4 && rlen.is_finite() {
+                                            self.guard_weld_edges.push((ek.0, ek.1, rlen));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if is_guarded[a] && is_guarded[b] && is_guarded[c] {
+                            self.cloth_leg_guard_tris.push((smi, [a, b, c]));
+                            let (wa, wb, wc) = (
+                                sm_vert_to_weld[&(smi, a)],
+                                sm_vert_to_weld[&(smi, b)],
+                                sm_vert_to_weld[&(smi, c)],
+                            );
+                            if wa != wb && wb != wc && wc != wa {
+                                let mut tk = [wa, wb, wc];
+                                tk.sort_unstable();
+                                if tri_seen.insert(tk) {
+                                    let (pa, pb, pc) = (
+                                        weld_rest_pos[wa],
+                                        weld_rest_pos[wb],
+                                        weld_rest_pos[wc],
+                                    );
+                                    let mut min_sd = 1.0f32;
+                                    if let Some(ref field) = rest_skin_field {
+                                        for s in [
+                                            (pa + pb) * 0.5,
+                                            (pb + pc) * 0.5,
+                                            (pc + pa) * 0.5,
+                                            (pa + pb + pc) * (1.0 / 3.0),
+                                            pa.lerp(pb, 0.25),
+                                            pa.lerp(pb, 0.75),
+                                            pb.lerp(pc, 0.25),
+                                            pb.lerp(pc, 0.75),
+                                            pc.lerp(pa, 0.25),
+                                            pc.lerp(pa, 0.75),
+                                        ] {
+                                            if let Some((sd, _, _, _)) = field.query_nearest_sd(s) {
+                                                min_sd = min_sd.min(sd);
+                                            }
+                                        }
+                                    }
+                                    self.guard_weld_tris.push(([wa, wb, wc], min_sd));
+                                }
+                            }
                         }
                     }
                 }
@@ -1037,21 +1624,11 @@ impl HairChainSolver {
         }
     }
 
-    /// Fast (< 0.1 ms) post-skinning non-penetration safety projection ensuring cloth-bone-weighted
-    /// skirt/dress/feather/coat vertices (including hem overhang & chord sag between adjacent cloth
-    /// bones) NEVER clip inside measured anatomical thigh/shin skin surfaces!
-    pub fn project_native_cloth_over_legs(
-        &self,
-        pose: &PoseBuffer,
-        deformed: &mut [DeformedSubMesh],
-    ) {
-        if self.cloth_leg_guard_verts.is_empty() || self.suppress_cloth_chains {
-            return;
-        }
-        let leg_caps: Vec<WorldCapsule> = self
-            .body_specs
+    fn eval_leg_caps(&self, pose: &PoseBuffer) -> Vec<WorldCapsule> {
+        self.body_specs
             .iter()
             .filter(|s| s.is_leg)
+            .take(4)
             .map(|s| WorldCapsule {
                 a: pose.world_pos(s.bone_a) + pose.world_rot(s.bone_a) * s.offset_a,
                 b: pose.world_pos(s.bone_b) + pose.world_rot(s.bone_b) * s.offset_b,
@@ -1061,7 +1638,418 @@ impl HairChainSolver {
                 min_skin_ra: s.min_skin_ra,
                 min_skin_rb: s.min_skin_rb,
             })
-            .collect();
+            .collect()
+    }
+
+    /// Continuous motion factor `alpha ∈ [0, 1]` measuring how far the legs moved from rest pose
+    /// (`0.0` at pure rest pose -> `0.000 mm` shift, smoothly ramping to `1.0` during stride, L1!).
+    fn leg_motion_alpha(&self, leg_caps: &[WorldCapsule]) -> f32 {
+        if self.rest_leg_caps.len() != leg_caps.len() || leg_caps.is_empty() {
+            return 1.0;
+        }
+        let mut max_disp = 0.0f32;
+        for (rc, lc) in self.rest_leg_caps.iter().zip(leg_caps.iter()) {
+            max_disp = max_disp.max(rc.a.distance(lc.a)).max(rc.b.distance(lc.b));
+        }
+        ((max_disp - 0.002) / 0.025).clamp(0.0, 1.0)
+    }
+
+    fn build_live_leg_skin_field(
+        &self,
+        leg_caps: &[WorldCapsule],
+        deformed: &[DeformedSubMesh],
+    ) -> Option<LiveLegSkinField> {
+        let slices: Vec<&[Vec3]> = deformed.iter().map(|d| d.positions.as_slice()).collect();
+        self.build_live_leg_skin_field_slices(leg_caps, &slices)
+    }
+
+    fn build_live_leg_skin_field_slices(
+        &self,
+        leg_caps: &[WorldCapsule],
+        sub_positions: &[&[Vec3]],
+    ) -> Option<LiveLegSkinField> {
+        if leg_caps.is_empty() || self.leg_skin_tris.is_empty() {
+            return None;
+        }
+        let mut live_tris: Vec<LiveSkinTri> = Vec::with_capacity(self.leg_skin_tris.len());
+        let mut skin_bmin = Vec3::splat(f32::INFINITY);
+        let mut skin_bmax = Vec3::splat(f32::NEG_INFINITY);
+        for lt in &self.leg_skin_tris {
+            let Some(pos) = sub_positions.get(lt.submesh_idx) else {
+                continue;
+            };
+            let [ia, ib, ic] = lt.verts;
+            if ia >= pos.len() || ib >= pos.len() || ic >= pos.len() {
+                continue;
+            }
+            let (a, b, c) = (pos[ia], pos[ib], pos[ic]);
+            let bmin = a.min(b).min(c);
+            let bmax = a.max(b).max(c);
+            if !bmin.is_finite() || !bmax.is_finite() {
+                continue;
+            }
+            let Some(mut n) = (b - a).cross(c - a).try_normalize() else {
+                continue;
+            };
+            let cap_idx = (lt.leg_cap_idx as usize).min(leg_caps.len() - 1);
+            let cap = &leg_caps[cap_idx];
+            let cen = (a + b + c) * (1.0 / 3.0);
+            let ab = cap.b - cap.a;
+            let ab2 = ab.length_squared().max(1e-8);
+            let t = ((cen - cap.a).dot(ab) / ab2).clamp(0.0, 1.0);
+            let radial = cen - (cap.a + ab * t);
+            if radial.dot(n) < 0.0 {
+                n = -n;
+            }
+            skin_bmin = skin_bmin.min(bmin);
+            skin_bmax = skin_bmax.max(bmax);
+            live_tris.push(LiveSkinTri {
+                a,
+                b,
+                c,
+                n,
+                cap_idx,
+            });
+        }
+        if live_tris.is_empty() || !skin_bmin.is_finite() || !skin_bmax.is_finite() {
+            return None;
+        }
+        // Adapt spatial cell size to the actual leg-skin extent so miniature/unscaled FBX rigs
+        // (e.g. 0.02 m tall) never collapse all triangles into 1 single HashMap bucket (O(V*T) hang!),
+        // while standard 1.5–1.8 m rigs (leg span ~0.75–0.90 m) keep the exact 0.032 m cell size!
+        let max_span = (skin_bmax - skin_bmin).max_element().max(1e-4);
+        let cell = if max_span >= 0.35 {
+            0.032f32
+        } else {
+            (max_span / 24.0).clamp(1e-4, 0.032)
+        };
+        let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        const MAX_SPAN_PER_AXIS: i32 = 24;
+        for (ti, st) in live_tris.iter().enumerate() {
+            let bmin = st.a.min(st.b).min(st.c);
+            let bmax = st.a.max(st.b).max(st.c);
+            let gx0 = (bmin.x / cell).floor() as i32;
+            let gy0 = (bmin.y / cell).floor() as i32;
+            let gz0 = (bmin.z / cell).floor() as i32;
+            let gx1 = ((bmax.x / cell).floor() as i32).min(gx0.saturating_add(MAX_SPAN_PER_AXIS));
+            let gy1 = ((bmax.y / cell).floor() as i32).min(gy0.saturating_add(MAX_SPAN_PER_AXIS));
+            let gz1 = ((bmax.z / cell).floor() as i32).min(gz0.saturating_add(MAX_SPAN_PER_AXIS));
+            for gx in gx0..=gx1 {
+                for gy in gy0..=gy1 {
+                    for gz in gz0..=gz1 {
+                        grid.entry((gx, gy, gz)).or_default().push(ti);
+                    }
+                }
+            }
+        }
+        Some(LiveLegSkinField {
+            leg_caps: leg_caps.to_vec(),
+            live_tris,
+            grid,
+            cell,
+            skin_bmin,
+            skin_bmax,
+        })
+    }
+
+    /// Core welded, Jacobi-max, edge-strain-relieved live leg-skin projection kernel shared by
+    /// Pure Rust cloth (`project_cloth_over_live_leg_skin`) AND NeDO GPU cloth (`poll_and_apply`).
+    /// Guarantees:
+    /// - `0.000 mm` UV-seam splitting (operates on welded positions)
+    /// - `0.000 mm` rest-pose distortion (`alpha == 0` respects exact `rest_sd`)
+    /// - Bounded edge stretch via outward-propagating PBD strain relief (zero 160 mm spike!)
+    #[allow(clippy::too_many_arguments)]
+    fn project_welded_mesh_over_field(
+        field: &LiveLegSkinField,
+        alpha: f32,
+        wpos: &mut [Vec3],
+        pinned: &[bool],
+        vert_rest_sd: &[f32],
+        vert_extra_clearance: Option<&[f32]>,
+        vert_outward_world: Option<&[Vec3]>,
+        tris: &[([usize; 3], f32)],
+        edges: &[(usize, usize, f32)],
+        iters: usize,
+        depth_aware: bool,
+    ) {
+        let n = wpos.len();
+        if n == 0 || iters == 0 || (alpha <= 1e-4 && vert_extra_clearance.is_none()) {
+            return;
+        }
+        let orig = wpos.to_vec();
+        let mut tri_lift = vec![Vec3::ZERO; n];
+        const MAX_TOTAL_LIFT: f32 = 0.095;
+
+        for iter in 0..iters {
+            // 2a. Multi-leg-aware vertex lift (hemisphere-coherent + rest_sd + lining-inset invariant!)
+            // Parallelized with rayon; each vertex `w` writes only to itself -> 100% bit-exact!
+            let vert_updates: Vec<Option<Vec3>> = (0..n)
+                .into_par_iter()
+                .map(|w| {
+                    if pinned[w] || !wpos[w].is_finite() {
+                        return None;
+                    }
+                    let extra = vert_extra_clearance
+                        .and_then(|v| v.get(w).copied())
+                        .unwrap_or(0.0);
+                    let base_c = vert_rest_sd[w].min(0.0070) + extra;
+                    let target_c = base_c + ((0.0068 + extra).max(base_c) - base_c) * alpha;
+                    let pref = vert_outward_world.and_then(|v| v.get(w).copied());
+                    field.query_skin_push(wpos[w], target_c, 0.048, pref).map(|d| {
+                        let cand = wpos[w] + d;
+                        let off = (cand - orig[w]).clamp_length_max(MAX_TOTAL_LIFT);
+                        orig[w] + off
+                    })
+                })
+                .collect();
+            for (w, upd) in vert_updates.into_iter().enumerate() {
+                if let Some(np) = upd {
+                    wpos[w] = np;
+                }
+            }
+
+            // 2b. Jacobi-MAX chord-sag lift (NEVER sums across incident triangles -> zero 160 mm explosion!)
+            // Includes dense interior + edge barycentric sampling for long (>75 mm) skirt panels!
+            // Evaluated in parallel with deterministic sequential max-reduction -> 100% bit-exact!
+            tri_lift.fill(Vec3::ZERO);
+            let tri_pad = field.cell * 2.3;
+            let tri_pushes: Vec<Option<([usize; 3], Vec3)>> = tris
+                .par_iter()
+                .map(|&([wa, wb, wc], rest_tri_sd)| {
+                    if wa >= n || wb >= n || wc >= n {
+                        return None;
+                    }
+                    if pinned[wa] && pinned[wb] && pinned[wc] {
+                        return None;
+                    }
+                    let (pa, pb, pc) = (wpos[wa], wpos[wb], wpos[wc]);
+                    let tbmin = pa.min(pb).min(pc);
+                    let tbmax = pa.max(pb).max(pc);
+                    if tbmax.x < field.skin_bmin.x - tri_pad
+                        || tbmin.x > field.skin_bmax.x + tri_pad
+                        || tbmax.y < field.skin_bmin.y - tri_pad
+                        || tbmin.y > field.skin_bmax.y + tri_pad
+                        || tbmax.z < field.skin_bmin.z - tri_pad
+                        || tbmin.z > field.skin_bmax.z + tri_pad
+                    {
+                        return None;
+                    }
+                    let tri_extra = vert_extra_clearance
+                        .map(|v| {
+                            v.get(wa)
+                                .copied()
+                                .unwrap_or(0.0)
+                                .max(v.get(wb).copied().unwrap_or(0.0))
+                                .max(v.get(wc).copied().unwrap_or(0.0))
+                        })
+                        .unwrap_or(0.0);
+                    let base_tc = rest_tri_sd.min(0.0052) + tri_extra;
+                    let target_tc = base_tc + ((0.0058 + tri_extra).max(base_tc) - base_tc) * alpha;
+                    let tri_pref = vert_outward_world.and_then(|v| {
+                        (v.get(wa).copied().unwrap_or(Vec3::ZERO)
+                            + v.get(wb).copied().unwrap_or(Vec3::ZERO)
+                            + v.get(wc).copied().unwrap_or(Vec3::ZERO))
+                        .try_normalize()
+                    });
+                    let samples = [
+                        (pa + pb) * 0.5,
+                        (pb + pc) * 0.5,
+                        (pc + pa) * 0.5,
+                        (pa + pb + pc) * (1.0 / 3.0),
+                        pa.lerp(pb, 0.25),
+                        pa.lerp(pb, 0.75),
+                        pb.lerp(pc, 0.25),
+                        pb.lerp(pc, 0.75),
+                        pc.lerp(pa, 0.25),
+                        pc.lerp(pa, 0.75),
+                        pa * 0.5 + pb * 0.25 + pc * 0.25,
+                        pa * 0.25 + pb * 0.5 + pc * 0.25,
+                        pa * 0.25 + pb * 0.25 + pc * 0.5,
+                    ];
+                    let mut best_d = Vec3::ZERO;
+                    for s in samples {
+                        if let Some(d) = field.query_skin_push(s, target_tc, 0.042, tri_pref)
+                            && d.length_squared() > best_d.length_squared()
+                        {
+                            best_d = d;
+                        }
+                    }
+                    let max_e2 = pa
+                        .distance_squared(pb)
+                        .max(pb.distance_squared(pc))
+                        .max(pc.distance_squared(pa));
+                    if max_e2 > 0.075 * 0.075 {
+                        let long_samples = [
+                            pa.lerp(pb, 1.0 / 6.0),
+                            pa.lerp(pb, 2.0 / 6.0),
+                            pa.lerp(pb, 4.0 / 6.0),
+                            pa.lerp(pb, 5.0 / 6.0),
+                            pb.lerp(pc, 1.0 / 6.0),
+                            pb.lerp(pc, 2.0 / 6.0),
+                            pb.lerp(pc, 4.0 / 6.0),
+                            pb.lerp(pc, 5.0 / 6.0),
+                            pc.lerp(pa, 1.0 / 6.0),
+                            pc.lerp(pa, 2.0 / 6.0),
+                            pc.lerp(pa, 4.0 / 6.0),
+                            pc.lerp(pa, 5.0 / 6.0),
+                            pa * 0.6 + pb * 0.2 + pc * 0.2,
+                            pa * 0.2 + pb * 0.6 + pc * 0.2,
+                            pa * 0.2 + pb * 0.2 + pc * 0.6,
+                            pa * 0.4 + pb * 0.4 + pc * 0.2,
+                            pa * 0.4 + pb * 0.2 + pc * 0.4,
+                            pa * 0.2 + pb * 0.4 + pc * 0.4,
+                        ];
+                        for s in long_samples {
+                            if let Some(d) = field.query_skin_push(s, target_tc, 0.045, tri_pref)
+                                && d.length_squared() > best_d.length_squared()
+                            {
+                                best_d = d;
+                            }
+                        }
+                    }
+                    if best_d.length_squared() > 1e-10 {
+                        Some(([wa, wb, wc], best_d))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for item in tri_pushes.into_iter().flatten() {
+                let ([wa, wb, wc], best_d) = item;
+                for k in [wa, wb, wc] {
+                    if !pinned[k] && best_d.length_squared() > tri_lift[k].length_squared() {
+                        tri_lift[k] = best_d;
+                    }
+                }
+            }
+            for w in 0..n {
+                if !pinned[w] && tri_lift[w].length_squared() > 1e-10 {
+                    let cand = wpos[w] + tri_lift[w];
+                    let off = (cand - orig[w]).clamp_length_max(MAX_TOTAL_LIFT);
+                    wpos[w] = orig[w] + off;
+                }
+            }
+
+            // 2b-exact. Exact `triangles_intersect_3d` chord clearing against live leg-skin grid
+            // (eliminates any grazing or long-panel intersections missed by discrete point samples,
+            // gated by `alpha > 1e-4 || vert_extra_clearance.is_some()` so rest pose stays 0.0000 mm!).
+            if alpha > 1e-4 || vert_extra_clearance.is_some() {
+                tri_lift.fill(Vec3::ZERO);
+                let exact_pushes: Vec<Option<([usize; 3], Vec3)>> = tris
+                    .par_iter()
+                    .map(|&([wa, wb, wc], _)| {
+                        if wa >= n || wb >= n || wc >= n {
+                            return None;
+                        }
+                        if pinned[wa] && pinned[wb] && pinned[wc] {
+                            return None;
+                        }
+                        let tri_pref = vert_outward_world.and_then(|v| {
+                            (v.get(wa).copied().unwrap_or(Vec3::ZERO)
+                                + v.get(wb).copied().unwrap_or(Vec3::ZERO)
+                                + v.get(wc).copied().unwrap_or(Vec3::ZERO))
+                            .try_normalize()
+                        });
+                        field
+                            .query_triangle_intersection_push(
+                                wpos[wa],
+                                wpos[wb],
+                                wpos[wc],
+                                tri_pref,
+                                depth_aware,
+                            )
+                            .map(|d| ([wa, wb, wc], d))
+                    })
+                    .collect();
+                for ([wa, wb, wc], d) in exact_pushes.into_iter().flatten() {
+                    for k in [wa, wb, wc] {
+                        if !pinned[k] && d.length_squared() > tri_lift[k].length_squared() {
+                            tri_lift[k] = d;
+                        }
+                    }
+                }
+                for w in 0..n {
+                    if !pinned[w] && tri_lift[w].length_squared() > 1e-10 {
+                        let cand = wpos[w] + tri_lift[w];
+                        let off = (cand - orig[w]).clamp_length_max(MAX_TOTAL_LIFT);
+                        wpos[w] = orig[w] + off;
+                    }
+                }
+            }
+
+            // 2c. Outward-propagating PBD edge-stretch equalization + final bilateral strain clamp
+            // (pulls unlifted neighbors smoothly outward with lifted vertices, and guarantees EVERY
+            // edge stays strictly below +45 mm growth even when opposite flanks lift!)
+            if !edges.is_empty() {
+                let is_last = iter + 1 == iters;
+                let pbd_iters = if is_last { 10 } else { 4 };
+                for p_it in 0..pbd_iters {
+                    for &(wa, wb, rlen) in edges {
+                        if wa >= n || wb >= n {
+                            continue;
+                        }
+                        if pinned[wa] && pinned[wb] {
+                            continue;
+                        }
+                        let pa = wpos[wa];
+                        let pb = wpos[wb];
+                        let diff = pb - pa;
+                        let cur_len = diff.length();
+                        let max_allowed = (rlen * 1.55).max(rlen + 0.015).min(rlen + 0.042);
+                        if cur_len > max_allowed && cur_len > 1e-6 {
+                            let excess = cur_len - max_allowed;
+                            let dir = diff / cur_len;
+                            let la = pa.distance_squared(orig[wa]);
+                            let lb = pb.distance_squared(orig[wb]);
+                            let force_bilateral = is_last && p_it >= 4 && excess > 0.005;
+                            let (fa, fb) = if pinned[wa] {
+                                (0.0, 1.0)
+                            } else if pinned[wb] {
+                                (1.0, 0.0)
+                            } else if force_bilateral {
+                                (0.5, 0.5)
+                            } else if la > lb + 1e-6 {
+                                (0.0, 1.0)
+                            } else if lb > la + 1e-6 {
+                                (1.0, 0.0)
+                            } else {
+                                (0.5, 0.5)
+                            };
+                            if fa > 0.0 {
+                                let ca = pa + dir * (excess * fa);
+                                wpos[wa] = if force_bilateral {
+                                    ca
+                                } else {
+                                    orig[wa] + (ca - orig[wa]).clamp_length_max(MAX_TOTAL_LIFT)
+                                };
+                            }
+                            if fb > 0.0 {
+                                let cb = pb - dir * (excess * fb);
+                                wpos[wb] = if force_bilateral {
+                                    cb
+                                } else {
+                                    orig[wb] + (cb - orig[wb]).clamp_length_max(MAX_TOTAL_LIFT)
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Post-skinning non-penetration safety projection ensuring cloth-bone-weighted skirt/dress/
+    /// feather/coat vertices AND triangle chords NEVER clip inside measured anatomical leg capsules
+    /// OR real live deformed thigh/shin skin/stocking triangles (H3 & L1 fix!).
+    pub fn project_native_cloth_over_legs(
+        &self,
+        pose: &PoseBuffer,
+        deformed: &mut [DeformedSubMesh],
+    ) {
+        if self.cloth_leg_guard_verts.is_empty() || self.suppress_cloth_chains {
+            return;
+        }
+        let leg_caps = self.eval_leg_caps(pose);
         if leg_caps.is_empty() {
             return;
         }
@@ -1069,60 +2057,383 @@ impl HairChainSolver {
             .hips_bone
             .map(|h| pose.world_rot(h))
             .unwrap_or(Quat::IDENTITY);
-        for g in &self.cloth_leg_guard_verts {
-            let Some(sub) = deformed.get_mut(g.submesh_idx) else {
-                continue;
-            };
-            let Some(vp) = sub.positions.get_mut(g.vert_idx) else {
-                continue;
-            };
-            let mut p = *vp;
-            if !p.is_finite() {
+
+        // Pass 1: Smooth non-teleporting radial leg capsule push (NEVER flips a vertex 180° across
+        // the thigh!). Respects exact `rest_leg_clearance` so rest pose never balloons (`0.000 mm`).
+        let use_rest_cap = self.leg_skin_tris.is_empty();
+        for _ in 0..2 {
+            for g in &self.cloth_leg_guard_verts {
+                let Some(sub) = deformed.get_mut(g.submesh_idx) else {
+                    continue;
+                };
+                let Some(vp) = sub.positions.get_mut(g.vert_idx) else {
+                    continue;
+                };
+                let mut p = *vp;
+                if !p.is_finite() {
+                    continue;
+                }
+                let out_w = (hips_rot * g.rest_outward_local)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z);
+                for (lci, cap) in leg_caps.iter().enumerate() {
+                    let ab = cap.b - cap.a;
+                    let ab_len_sq = ab.length_squared();
+                    if ab_len_sq < 1e-8 {
+                        continue;
+                    }
+                    let t_raw = (p - cap.a).dot(ab) / ab_len_sq;
+                    if !(-0.06..=1.04).contains(&t_raw) {
+                        continue;
+                    }
+                    let t = t_raw.clamp(0.0, 1.0);
+                    let closest = cap.a + ab * t;
+                    let base_r = cap.ra + (cap.rb - cap.ra) * t;
+                    let r = if use_rest_cap {
+                        base_r.min(g.rest_leg_clearance[lci])
+                    } else {
+                        (base_r * 0.78).min(g.rest_leg_clearance[lci])
+                    };
+                    let diff = p - closest;
+                    let dist = diff.length();
+                    if dist < r {
+                        let push_dir = if dist > 1e-5 {
+                            diff / dist
+                        } else {
+                            let axis = ab / ab_len_sq.sqrt();
+                            (out_w - axis * out_w.dot(axis))
+                                .try_normalize()
+                                .unwrap_or(out_w)
+                        };
+                        p = closest + push_dir * r;
+                    }
+                }
+                *vp = p;
+            }
+        }
+
+        // Pass 2: Welded, Rest-Invariant, Edge-Preserving Live Leg-Skin Projection (H3/L1 fix!)
+        self.project_cloth_over_live_leg_skin(pose, deformed);
+    }
+
+    /// Welded, rest-invariant (`0.000 mm` at rest pose), edge-strain-relieved live deformed
+    /// thigh/shin skin & stocking surface clearance for Pure Rust cloth.
+    /// Returns `(submesh_idx, vert_idx, pre_guard_pos, post_guard_pos)` for every unpinned guarded
+    /// vertex so callers can losslessly restore exact pre-guard coordinates (including soft-tissue
+    /// deformations) when handing off from waiting/fallback back to NeDO GPU!
+    pub fn project_cloth_over_live_leg_skin(
+        &self,
+        pose: &PoseBuffer,
+        deformed: &mut [DeformedSubMesh],
+    ) -> Vec<(usize, usize, Vec3, Vec3)> {
+        let mut written = Vec::new();
+        if self.guard_weld_members.is_empty() || self.leg_skin_tris.is_empty() {
+            return written;
+        }
+        let leg_caps = self.eval_leg_caps(pose);
+        let Some(field) = self.build_live_leg_skin_field(&leg_caps, deformed) else {
+            return written;
+        };
+        let alpha = self.leg_motion_alpha(&leg_caps);
+        let hips_rot = self
+            .hips_bone
+            .map(|h| pose.world_rot(h))
+            .unwrap_or(Quat::IDENTITY);
+        let n = self.guard_weld_members.len();
+        let mut wpos: Vec<Vec3> = Vec::with_capacity(n);
+        let mut pinned = vec![false; n];
+        let outward_w: Vec<Vec3> = self
+            .guard_weld_outward_local
+            .iter()
+            .map(|&v| (hips_rot * v).try_normalize().unwrap_or(Vec3::Z))
+            .collect();
+        for (w, members) in self.guard_weld_members.iter().enumerate() {
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0.0f32;
+            for &(smi, vi) in members {
+                if let Some(p) = deformed.get(smi).and_then(|s| s.positions.get(vi).copied())
+                    && p.is_finite()
+                {
+                    sum += p;
+                    cnt += 1.0;
+                }
+            }
+            if cnt > 0.0 {
+                wpos.push(sum / cnt);
+                pinned[w] = self.guard_weld_is_anchor[w];
+            } else {
+                wpos.push(Vec3::ZERO);
+                pinned[w] = true;
+            }
+        }
+        let orig_wpos = wpos.clone();
+        Self::project_welded_mesh_over_field(
+            &field,
+            alpha,
+            &mut wpos,
+            &pinned,
+            &self.guard_weld_rest_sd,
+            None,
+            Some(&outward_w),
+            &self.guard_weld_tris,
+            &self.guard_weld_edges,
+            5,
+            false,
+        );
+        for (w, members) in self.guard_weld_members.iter().enumerate() {
+            if pinned[w] {
                 continue;
             }
-            let out_w = (hips_rot * g.rest_outward_local)
+            let delta = wpos[w] - orig_wpos[w];
+            let moved = delta.length_squared() > 1e-14 && delta.is_finite();
+            for &(smi, vi) in members {
+                if let Some(dst) = deformed.get_mut(smi).and_then(|s| s.positions.get_mut(vi)) {
+                    let pre_p = *dst;
+                    if moved {
+                        *dst += delta;
+                    }
+                    written.push((smi, vi, pre_p, *dst));
+                }
+            }
+        }
+        written
+    }
+
+    /// Welded live leg-skin projection operating directly on NeDO's welded outer-shell `cand_pos`
+    /// BEFORE body-hull projection & cage evaluation (H2/H3/H6 unified pipeline: 0.000 mm UV-seam
+    /// split, 0 post-skin cage flips, 0.000 mm telemetry error!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_welded_cloth_over_live_leg_skin(
+        &self,
+        pose: &PoseBuffer,
+        deformed: &[DeformedSubMesh],
+        cand_pos: &mut [Vec3],
+        pin_mask: &[bool],
+        cloth_faces: &[[i32; 3]],
+        extra_tris: &[[usize; 3]],
+        rest_cloth_verts: &[Vec3],
+        extra_edges: &[(usize, usize, f32)],
+        vert_lining_inset: &[f32],
+        iters: usize,
+    ) {
+        if cand_pos.is_empty()
+            || cand_pos.len() != pin_mask.len()
+            || cand_pos.len() != rest_cloth_verts.len()
+            || self.leg_skin_tris.is_empty()
+        {
+            return;
+        }
+        let leg_caps = self.eval_leg_caps(pose);
+        let Some(field) = self.build_live_leg_skin_field(&leg_caps, deformed) else {
+            return;
+        };
+        let alpha = self.leg_motion_alpha(&leg_caps);
+        let n = cand_pos.len();
+        let vert_rest_sd = vec![1.0f32; n];
+        let mut edges: Vec<(usize, usize, f32)> =
+            Vec::with_capacity(cloth_faces.len() * 2 + extra_edges.len());
+        let mut seen_e: HashSet<(usize, usize)> =
+            HashSet::with_capacity(cloth_faces.len() * 2 + extra_edges.len());
+        let mut tris: Vec<([usize; 3], f32)> =
+            Vec::with_capacity(cloth_faces.len() + extra_tris.len());
+        let mut seen_t: HashSet<[usize; 3]> =
+            HashSet::with_capacity(cloth_faces.len() + extra_tris.len());
+        for &[a, b, c] in cloth_faces {
+            let (ia, ib, ic) = (a as usize, b as usize, c as usize);
+            if ia >= n || ib >= n || ic >= n {
+                continue;
+            }
+            let mut key = [ia, ib, ic];
+            key.sort_unstable();
+            if seen_t.insert(key) {
+                tris.push(([ia, ib, ic], 1.0));
+            }
+            for &(u, v) in &[(ia, ib), (ib, ic), (ic, ia)] {
+                let ek = (u.min(v), u.max(v));
+                if seen_e.insert(ek) {
+                    let rlen = rest_cloth_verts[ek.0].distance(rest_cloth_verts[ek.1]);
+                    if rlen >= 1e-6 && rlen.is_finite() {
+                        edges.push((ek.0, ek.1, rlen));
+                    }
+                }
+            }
+        }
+        for &[ia, ib, ic] in extra_tris {
+            if ia >= n || ib >= n || ic >= n || ia == ib || ib == ic || ic == ia {
+                continue;
+            }
+            let mut key = [ia, ib, ic];
+            key.sort_unstable();
+            if seen_t.insert(key) {
+                tris.push(([ia, ib, ic], 1.0));
+            }
+        }
+        for &(ua, ub, rlen) in extra_edges {
+            if ua >= n || ub >= n || ua == ub {
+                continue;
+            }
+            let ek = (ua.min(ub), ua.max(ub));
+            if seen_e.insert(ek) && rlen >= 1e-6 && rlen.is_finite() {
+                edges.push((ek.0, ek.1, rlen));
+            }
+        }
+        // H3: Compute anatomical outward direction in REST hips-local space (NOT live `cand_pos - hips_p`!)
+        // so forward-swinging thighs never split adjacent front-skirt vertices into opposite hemispheres!
+        let hips_rot = self
+            .hips_bone
+            .map(|h| pose.world_rot(h))
+            .unwrap_or(Quat::IDENTITY);
+        let outward_w: Vec<Vec3> = rest_cloth_verts
+            .iter()
+            .map(|&bp| {
+                let rest_out = Vec3::new(
+                    bp.x - self.hips_rest_pos.x,
+                    0.0,
+                    bp.z - self.hips_rest_pos.z,
+                )
                 .try_normalize()
                 .unwrap_or(Vec3::Z);
-            for (lci, cap) in leg_caps.iter().take(4).enumerate() {
-                let ab = cap.b - cap.a;
-                let ab_len_sq = ab.length_squared();
-                if ab_len_sq < 1e-8 {
-                    continue;
-                }
-                let t_raw = (p - cap.a).dot(ab) / ab_len_sq;
-                if !(-0.08..=1.05).contains(&t_raw) {
-                    continue;
-                }
-                let t = t_raw.clamp(0.0, 1.0);
-                let closest = cap.a + ab * t;
-                let base_r = cap.ra + (cap.rb - cap.ra) * t;
-                // Respect each vertex's rest clearance so tight hems NEVER balloon outward at rest
-                // (0.00 mm rest shift), while skirts starting outside skin keep full `base_r` guard!
-                let r = base_r.min(g.rest_leg_clearance[lci]);
-                let diff = p - closest;
-                let dist = diff.length();
-                if dist < r {
-                    let axis = ab / ab_len_sq.sqrt();
-                    let out_perp = (out_w - axis * out_w.dot(axis))
-                        .try_normalize()
-                        .unwrap_or(out_w);
-                    let push_dir = if dist > 1e-6 {
-                        let d_hat = diff / dist;
-                        // If the swinging leg crossed past this skirt vertex, push OUTWARD along
-                        // rest_outward instead of trapping the cloth behind the thigh!
-                        if d_hat.dot(out_perp) < 0.05 {
-                            out_perp
-                        } else {
-                            d_hat
-                        }
-                    } else {
-                        out_perp
-                    };
-                    p = closest + push_dir * r;
+                let out_local = (self.hips_rest_rot_inv * rest_out)
+                    .try_normalize()
+                    .unwrap_or(Vec3::Z);
+                (hips_rot * out_local).try_normalize().unwrap_or(Vec3::Z)
+            })
+            .collect();
+        let extra_clear = if vert_lining_inset.len() == n {
+            Some(vert_lining_inset)
+        } else {
+            None
+        };
+        Self::project_welded_mesh_over_field(
+            &field,
+            alpha,
+            cand_pos,
+            pin_mask,
+            &vert_rest_sd,
+            extra_clear,
+            Some(&outward_w),
+            &tris,
+            &edges,
+            iters,
+            true,
+        );
+    }
+
+    /// Welded live leg-skin projection for any guarded fabric vertices NOT owned by NeDO outer-shell
+    /// or Surface Cage (protects secondary fabric without disturbing NeDO seams, cage flips, or depth!).
+    /// Returns `(submesh_idx, vert_idx, pre_guard_pos, post_guard_pos)` so callers keep repeated
+    /// polls 0.0000 mm idempotent while losslessly preserving exact pre-guard soft-tissue coordinates!
+    pub fn project_unbound_cloth_over_live_leg_skin(
+        &self,
+        pose: &PoseBuffer,
+        deformed: &mut [DeformedSubMesh],
+        bound_verts: &HashSet<(usize, usize)>,
+    ) -> Vec<(usize, usize, Vec3, Vec3)> {
+        let mut written = Vec::new();
+        if self.guard_weld_members.is_empty() || self.leg_skin_tris.is_empty() {
+            return written;
+        }
+        let leg_caps = self.eval_leg_caps(pose);
+        let Some(field) = self.build_live_leg_skin_field(&leg_caps, deformed) else {
+            return written;
+        };
+        let alpha = self.leg_motion_alpha(&leg_caps);
+        let hips_rot = self
+            .hips_bone
+            .map(|h| pose.world_rot(h))
+            .unwrap_or(Quat::IDENTITY);
+        let outward_w: Vec<Vec3> = self
+            .guard_weld_outward_local
+            .iter()
+            .map(|&v| (hips_rot * v).try_normalize().unwrap_or(Vec3::Z))
+            .collect();
+        let n = self.guard_weld_members.len();
+        let mut wpos: Vec<Vec3> = Vec::with_capacity(n);
+        let mut pinned = vec![false; n];
+        let mut any_free = false;
+        for (w, members) in self.guard_weld_members.iter().enumerate() {
+            let is_bound = self.guard_weld_is_anchor[w]
+                || members.iter().any(|m| bound_verts.contains(m));
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0.0f32;
+            for &(smi, vi) in members {
+                if let Some(p) = deformed.get(smi).and_then(|s| s.positions.get(vi).copied())
+                    && p.is_finite()
+                {
+                    sum += p;
+                    cnt += 1.0;
                 }
             }
-            *vp = p;
+            if cnt > 0.0 {
+                wpos.push(sum / cnt);
+                pinned[w] = is_bound;
+                if !is_bound {
+                    any_free = true;
+                }
+            } else {
+                wpos.push(Vec3::ZERO);
+                pinned[w] = true;
+            }
         }
+        if !any_free {
+            return written;
+        }
+        let orig_wpos = wpos.clone();
+        Self::project_welded_mesh_over_field(
+            &field,
+            alpha,
+            &mut wpos,
+            &pinned,
+            &self.guard_weld_rest_sd,
+            None,
+            Some(&outward_w),
+            &self.guard_weld_tris,
+            &self.guard_weld_edges,
+            5,
+            false,
+        );
+        for (w, members) in self.guard_weld_members.iter().enumerate() {
+            if pinned[w] {
+                continue;
+            }
+            let delta = wpos[w] - orig_wpos[w];
+            let moved = delta.length_squared() > 1e-14 && delta.is_finite();
+            for &(smi, vi) in members {
+                if !bound_verts.contains(&(smi, vi))
+                    && let Some(dst) = deformed.get_mut(smi).and_then(|s| s.positions.get_mut(vi))
+                {
+                    let pre_p = *dst;
+                    if moved {
+                        *dst += delta;
+                    }
+                    written.push((smi, vi, pre_p, *dst));
+                }
+            }
+        }
+        written
+    }
+
+    /// Exact triangle-vs-triangle live leg-skin intersection query for a batch of arbitrary
+    /// cloth/lining triangles `(pa, pb, pc, preferred_outward)`. Used by `NedoClothBridge` Step 3
+    /// to lift host outer-shell triangles whenever an inner lining grazes real leg skin (H3: 0 ix!).
+    pub fn query_live_leg_skin_tri_pushes(
+        &self,
+        pose: &PoseBuffer,
+        deformed: &[DeformedSubMesh],
+        tris: &[([Vec3; 3], Option<Vec3>)],
+    ) -> Vec<Option<Vec3>> {
+        if tris.is_empty() || self.leg_skin_tris.is_empty() {
+            return vec![None; tris.len()];
+        }
+        let leg_caps = self.eval_leg_caps(pose);
+        let Some(field) = self.build_live_leg_skin_field(&leg_caps, deformed) else {
+            return vec![None; tris.len()];
+        };
+        tris.par_iter()
+            .map(|&(pts, pref)| {
+                field.query_triangle_intersection_push(pts[0], pts[1], pts[2], pref, true)
+            })
+            .collect()
     }
 
     pub fn push_wind_impulse(&mut self, impulse: Vec3) {
@@ -2095,35 +3406,69 @@ fn push_out_tapered_capsule_ext(
     let diff = p - closest;
     let dist = diff.length();
     if dist < eff_r {
+        if dist > 1e-7 {
+            return closest + (diff / dist) * eff_r;
+        }
         if is_cloth && cap.is_leg {
             let axis = ab.try_normalize().unwrap_or(Vec3::Y);
             let out_perp = (preferred_outward_world
                 - axis * preferred_outward_world.dot(axis))
             .try_normalize()
             .unwrap_or(preferred_outward_world);
-            if dist > 1e-7 {
-                let d_hat = diff / dist;
-                // Prevent forward-swinging thighs from slicing past a front skirt bone and trapping
-                // it behind the leg: always push along the cloth's outward anatomical sector!
-                if d_hat.dot(out_perp) < 0.05 {
-                    return closest + out_perp * eff_r;
-                }
-                return closest + d_hat * eff_r;
-            }
             return closest + out_perp * eff_r;
         }
-        if dist > 1e-7 {
-            closest + (diff / dist) * eff_r
-        } else {
-            // M-04: Point lies on the capsule centerline (`dist <= 1e-7`) -> push along a
-            // deterministic orthogonal unit normal so both collision push-out AND penetration
-            // measurement report the full radial violation `eff_r`!
-            let axis = ab.try_normalize().unwrap_or(Vec3::Y);
-            let ref_v = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
-            let fallback = axis.cross(ref_v).try_normalize().unwrap_or(Vec3::X);
-            closest + fallback * eff_r
-        }
+        // M-04: Point lies on the capsule centerline (`dist <= 1e-7`) -> push along a
+        // deterministic orthogonal unit normal so both collision push-out AND penetration
+        // measurement report the full radial violation `eff_r`!
+        let axis = ab.try_normalize().unwrap_or(Vec3::Y);
+        let ref_v = if axis.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+        let fallback = axis.cross(ref_v).try_normalize().unwrap_or(Vec3::X);
+        closest + fallback * eff_r
     } else {
         p
     }
+}
+
+/// Exact closest point on triangle `(a, b, c)` (Ericson §5.1.5) for live leg-skin non-penetration (H3).
+fn closest_pt_tri_hair(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return a;
+    }
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return b;
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3).max(1e-12);
+        return a + ab * v;
+    }
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return c;
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6).max(1e-12);
+        return a + ac * w;
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
+        return b + (c - b) * w;
+    }
+    let denom = (va + vb + vc).max(1e-12);
+    let v = vb / denom;
+    let w = vc / denom;
+    let u = (1.0 - v - w).clamp(0.0, 1.0);
+    a * u + b * v + c * w
 }

@@ -283,7 +283,11 @@ fn main() {
         report.naive_21_vs_mmo_120_speedup
     );
 
-    let out_dir = PathBuf::from(r"F:\AI\report\mmo_cosmetic_physics_lod_20261229");
+    let out_dir = std::env::var("FORGE_BENCH_OUT_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("alpy_hero_crowd_bench"));
     fs::create_dir_all(&out_dir).expect("create report directory");
     let out_file = out_dir.join("bench_results.json");
     let json = serde_json::to_string_pretty(&report).expect("serialize benchmark json");

@@ -6,7 +6,7 @@
 //!   `catalog_sources.local.json` file (and converted `.blend` caches under `Sessions/CatalogCache/`).
 //! - Supports both rich unified index manifests (`_unified/unified_catalog.json` or
 //!   `unified_catalog.json`) and plain recursive folder scanning (`.glb`, `.gltf`, `.vrm`,
-//!   `.fbx`, `.obj`, `.blend`).
+//!   `.fbx`, `.obj`, `.pmx`, `.blend`).
 
 use crate::cycles_bridge::find_blender_executable;
 use serde::{Deserialize, Serialize};
@@ -130,6 +130,7 @@ pub enum ModelFormat {
     Vrm,
     Fbx,
     Obj,
+    Pmx,
     Blend,
 }
 
@@ -142,6 +143,7 @@ impl ModelFormat {
             "vrm" => Some(Self::Vrm),
             "fbx" => Some(Self::Fbx),
             "obj" => Some(Self::Obj),
+            "pmx" => Some(Self::Pmx),
             "blend" => Some(Self::Blend),
             _ => None,
         }
@@ -154,6 +156,7 @@ impl ModelFormat {
             Self::Vrm => "VRM",
             Self::Fbx => "FBX",
             Self::Obj => "OBJ",
+            Self::Pmx => "PMX",
             Self::Blend => "BLEND",
         }
     }
@@ -165,8 +168,9 @@ impl ModelFormat {
             Self::Glb => 1,
             Self::Gltf => 2,
             Self::Fbx => 3,
-            Self::Obj => 4,
-            Self::Blend => 5,
+            Self::Pmx => 4,
+            Self::Obj => 5,
+            Self::Blend => 6,
         }
     }
 }
@@ -808,6 +812,7 @@ impl CatalogIndex {
 
             if let Some(mpath) = manifest_path {
                 parse_unified_manifest(&root, &mpath, &src.label, &mut seen_paths, &mut items);
+                discover_auxiliary_asset_indices(&root, &mut seen_paths, &mut items);
             } else {
                 scan_generic_folder(&root, &src.label, &mut seen_paths, &mut items);
             }
@@ -1052,6 +1057,206 @@ fn parse_unified_manifest(
             thumb_path,
             search_blob,
         });
+    }
+}
+
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct AuxAssetIndex {
+    #[serde(default)]
+    assets: Vec<AuxAssetEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuxAssetEntry {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(rename = "type", default)]
+    asset_type: String,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    model_preview: Option<String>,
+}
+
+/// Caches `read_dir` listings per parent directory so verifying 10,000+ catalog paths on NTFS/HDD
+/// does 1 directory enumeration per folder instead of 20,000+ individual `stat` syscalls!
+struct DirFileCache {
+    dirs: std::collections::HashMap<PathBuf, HashSet<String>>,
+}
+
+impl DirFileCache {
+    fn new() -> Self {
+        Self {
+            dirs: std::collections::HashMap::new(),
+        }
+    }
+
+    fn is_file(&mut self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else {
+            return path.is_file();
+        };
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let set = self.dirs.entry(parent.to_path_buf()).or_insert_with(|| {
+            let mut s = HashSet::new();
+            if let Ok(rd) = std::fs::read_dir(parent) {
+                for ent in rd.flatten() {
+                    if ent.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                        s.insert(ent.file_name().to_string_lossy().to_ascii_lowercase());
+                    }
+                }
+            }
+            s
+        });
+        set.contains(&fname.to_ascii_lowercase())
+    }
+}
+
+/// Automatically discovers auxiliary game-export catalog indices under any connected catalog root
+/// (e.g., `<root>/<subdir>/catalog/index.json` with `assets[].kind == "model"` and relative `.glb`
+/// paths) so multi-thousand-model libraries load cleanly with zero hardcoded personal paths.
+fn discover_auxiliary_asset_indices(
+    root: &Path,
+    seen_paths: &mut HashSet<String>,
+    out: &mut Vec<CatalogItem>,
+) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut subdirs: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                let name = e.file_name().to_string_lossy().to_string();
+                let idx = p.join("catalog").join("index.json");
+                if idx.is_file() {
+                    return Some((name, idx));
+                }
+            }
+            None
+        })
+        .collect();
+    subdirs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+
+    let norm_root = normalize_lexically(root);
+    let mut dir_cache = DirFileCache::new();
+    for (dir_name, idx_path) in subdirs {
+        let Some(cat_dir) = idx_path.parent() else {
+            continue;
+        };
+        let Ok(raw_bytes) = std::fs::read(&idx_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_slice::<AuxAssetIndex>(&raw_bytes) else {
+            continue;
+        };
+        let source_label = if dir_name.eq_ignore_ascii_case("fallendoll") {
+            "Fallen Doll".to_string()
+        } else {
+            dir_name.clone()
+        };
+
+        for (i, entry) in parsed.assets.into_iter().enumerate() {
+            if !entry.kind.eq_ignore_ascii_case("model") {
+                continue;
+            }
+            let Some(rel_file) = entry.file.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let full = normalize_lexically(&cat_dir.join(rel_file));
+            if !full.starts_with(&norm_root) {
+                continue;
+            }
+            let Some(format) = ModelFormat::from_path(&full) else {
+                continue;
+            };
+            if !dir_cache.is_file(&full) {
+                continue;
+            }
+            let dedup_key = full.to_string_lossy().to_ascii_lowercase();
+            if !seen_paths.insert(dedup_key) {
+                continue;
+            }
+
+            let name = if !entry.name.trim().is_empty() {
+                entry.name.trim().to_string()
+            } else {
+                full.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Model")
+                    .to_string()
+            };
+            // Derive readable category like "SkeletalMesh · Characters/ADA" from Unreal package path
+            let sub_cat = entry
+                .path
+                .split("/Content/")
+                .nth(1)
+                .map(|rest| {
+                    let parts: Vec<&str> = rest.split('/').collect();
+                    if parts.len() >= 2 {
+                        format!("{}/{}", parts[0], parts[1])
+                    } else {
+                        parts.first().copied().unwrap_or("").to_string()
+                    }
+                })
+                .unwrap_or_default();
+            let category = match (entry.asset_type.trim(), sub_cat.as_str()) {
+                ("", "") => "3D 모델".to_string(),
+                (t, "") => t.to_string(),
+                ("", s) => s.to_string(),
+                (t, s) => format!("{t} · {s}"),
+            };
+            let thumb_path = entry
+                .model_preview
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|rel| normalize_lexically(&cat_dir.join(rel)))
+                .filter(|p| p.starts_with(&norm_root) && dir_cache.is_file(p));
+            let search_blob = format!(
+                "{} {} {} {} {}",
+                name,
+                source_label,
+                category,
+                entry.path,
+                full.file_name().and_then(|s| s.to_str()).unwrap_or("")
+            )
+            .to_ascii_lowercase();
+
+            out.push(CatalogItem {
+                id: format!("aux_{dir_name}_{i}"),
+                name,
+                source_label: source_label.clone(),
+                category,
+                summary: entry.path,
+                model_path: full,
+                format,
+                thumb_path,
+                search_blob,
+            });
+        }
     }
 }
 
@@ -2074,5 +2279,176 @@ mod tests {
         assert_eq!(clips.len(), 1);
         assert_eq!(clips[0].name, "AN_Faessy_Idle");
         assert_eq!(clips[0].rel_category, "Battle");
+    }
+
+    #[test]
+    fn catalog_discovers_pmx_and_simulates_optional_real_pmx() {
+        let td = tempfile::tempdir().expect("tempdir");
+        let pmx_dummy = td.path().join("mmd_hero.pmx");
+        std::fs::write(&pmx_dummy, b"PMX ").unwrap();
+        let cfg = CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "MMD".into(),
+                root_path: td.path().to_string_lossy().to_string(),
+            }],
+        };
+        let idx = CatalogIndex::load_from_config(cfg);
+        assert_eq!(idx.items.len(), 1);
+        assert_eq!(idx.items[0].format, ModelFormat::Pmx);
+        assert_eq!(idx.items[0].format.badge(), "PMX");
+
+        // Auxiliary asset index discovery (e.g. `<root>/fallendoll/catalog/index.json` -> `../export/all/*.glb`)
+        let td2 = tempfile::tempdir().expect("tempdir aux");
+        let root2 = td2.path();
+        std::fs::create_dir_all(root2.join("_unified")).unwrap();
+        std::fs::write(root2.join("_unified").join("unified_catalog.json"), r#"{"items":[]}"#).unwrap();
+        let fd_cat = root2.join("fallendoll").join("catalog");
+        let fd_exp = root2.join("fallendoll").join("export").join("all");
+        std::fs::create_dir_all(&fd_cat).unwrap();
+        std::fs::create_dir_all(&fd_exp).unwrap();
+        std::fs::write(fd_exp.join("Hero.glb"), b"glTF").unwrap();
+        let aux_json = json!({
+            "version": 1,
+            "assets": [
+                {
+                    "path": "Paralogue/Content/Characters/Alet/Hero",
+                    "name": "Hero",
+                    "kind": "model",
+                    "type": "SkeletalMesh",
+                    "file": "../export/all/Hero.glb"
+                },
+                {
+                    "path": "Paralogue/Content/Characters/Missing",
+                    "name": "Missing",
+                    "kind": "model",
+                    "type": "StaticMesh",
+                    "file": "../export/all/Missing.glb"
+                },
+                {
+                    "path": "Paralogue/Content/Audio/Click",
+                    "name": "Click",
+                    "kind": "other",
+                    "type": "SoundWave",
+                    "file": null
+                }
+            ]
+        });
+        std::fs::write(
+            fd_cat.join("index.json"),
+            serde_json::to_string_pretty(&aux_json).unwrap(),
+        )
+        .unwrap();
+        let idx2 = CatalogIndex::load_from_config(CatalogConfig {
+            version: 1,
+            sources: vec![CatalogSourceEntry {
+                label: "Root".into(),
+                root_path: root2.to_string_lossy().to_string(),
+            }],
+        });
+        assert_eq!(idx2.items.len(), 1);
+        assert_eq!(idx2.items[0].source_label, "Fallen Doll");
+        assert_eq!(idx2.items[0].name, "Hero");
+        assert_eq!(idx2.items[0].format, ModelFormat::Glb);
+
+        // Optional live local catalog verification (uses user's untracked catalog_sources.local.json)
+        if std::env::var("FORGE_CHECK_LOCAL_CATALOG").ok().as_deref() == Some("1") {
+            let t0 = std::time::Instant::now();
+            let cfg = CatalogConfig::load_default();
+            let live = CatalogIndex::load_from_config(cfg);
+            let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let fd_cnt = live
+                .items
+                .iter()
+                .filter(|it| it.source_label == "Fallen Doll")
+                .count();
+            let pmx_cnt = live
+                .items
+                .iter()
+                .filter(|it| it.format == ModelFormat::Pmx)
+                .count();
+            let t1 = std::time::Instant::now();
+            let q_hits = live
+                .items
+                .iter()
+                .filter(|it| it.search_blob.contains("alet") || it.search_blob.contains("syringe"))
+                .count();
+            let filter_ms = t1.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "LOCAL_CATALOG_OK total={} fallen_doll={} pmx={} sources={} load_ms={:.1} filter_ms={:.2} query_hits={}",
+                live.items.len(),
+                fd_cnt,
+                pmx_cnt,
+                live.source_labels.len(),
+                load_ms,
+                filter_ms,
+                q_hits
+            );
+            assert!(
+                fd_cnt >= 5300,
+                "expected >= 5300 Fallen Doll models in live catalog, got {fd_cnt}"
+            );
+            assert!(
+                pmx_cnt >= 175,
+                "expected >= 175 PMX models in live catalog, got {pmx_cnt}"
+            );
+        }
+
+        // Optional local real-PMX visual/physics smoke test (never hardcodes user paths!).
+        if let Ok(real_pmx) = std::env::var("FORGE_TEST_PMX") {
+            let actor = forge_assets::load_actor_by_id_or_path(&real_pmx)
+                .expect("load real PMX via load_actor_by_id_or_path");
+            let rig = forge_physics::UniversalRigMap::resolve(&actor);
+            assert!(
+                rig.is_humanoid(),
+                "real PMX must resolve humanoid rig (hips={:?} spine={:?} l_thigh={:?} r_thigh={:?})",
+                rig.hips, rig.spine, rig.l_thigh, rig.r_thigh
+            );
+            let mut doc = forge_core::ForgeDocument::default();
+            doc.actor_id = real_pmx.clone();
+            doc.timeline.clip = forge_core::MotionClipId::Jogging;
+            doc.timeline.motion_enabled = true;
+            doc.timeline.paused = false;
+            let mut sim = forge_physics::SimulationEngine::new(actor, &doc);
+            for _ in 0..15 {
+                sim.step(&mut doc, 1.0 / 60.0);
+            }
+            for sm in &sim.deformed {
+                assert!(
+                    sm.positions.iter().all(|p| p.is_finite()),
+                    "real PMX deformed positions must stay finite"
+                );
+            }
+            let (bmin, bmax) = sim.compute_world_bounds();
+            let h = bmax.y - bmin.y;
+            assert!(
+                h > 1.0 && h < 2.3,
+                "real PMX world height should be realistic humanoid meters, got {h:.3}m"
+            );
+            println!(
+                "REAL_PMX_OK name={} verts={} submeshes={} bones={} hair_chains={} height={:.3}m tex_loaded={}",
+                sim.actor.name,
+                sim.actor.total_vertex_count(),
+                sim.actor.submeshes.len(),
+                sim.actor.skeleton.bones.len(),
+                sim.hair_sim.chain_count(),
+                h,
+                sim.actor.materials.iter().filter(|m| m.albedo_tex.is_some()).count(),
+            );
+            if let Ok(out_png) = std::env::var("FORGE_TEST_PMX_OUT") {
+                let (device, queue, _adapter, _backend) =
+                    forge_render::create_headless_gpu().expect("headless GPU");
+                let mut renderer =
+                    forge_render::ForgeRenderer::new(&device, &queue, 1280, 768);
+                renderer.upload_actor(&device, &queue, &sim.actor);
+                let mut cam = forge_render::OrbitCamera::from_state(doc.camera.clone());
+                cam.focus_bounds(bmin, bmax);
+                let rgba = renderer
+                    .render_to_rgba(&device, &queue, &cam, &doc, &sim)
+                    .expect("render real PMX");
+                let img = image::RgbaImage::from_raw(1280, 768, rgba).expect("rgba image");
+                img.save(&out_png).expect("save PMX render PNG");
+            }
+        }
     }
 }

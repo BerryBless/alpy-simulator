@@ -3,8 +3,8 @@ use bytemuck::{Pod, Zeroable};
 use forge_assets::{DecodedTexture, ForgeActor, SubMesh};
 use forge_core::{ForgeDocument, LightingPreset, ShadingMode, TextileKind, ViewportTool};
 use forge_physics::{
-    DAMAGE_MASK_SIZE, DeformedSubMesh, DynamicRenderSurface, DynamicSurfaceKind, SimulationEngine,
-    collect_leg_bone_sets, compute_rest_leg_uv, vertex_leg_id,
+    DAMAGE_MASK_SIZE, DeformedSubMesh, DynamicRenderSurface, DynamicSurfaceKind, RestLegUvFrame,
+    SimulationEngine, collect_leg_bone_sets, vertex_leg_id,
 };
 use glam::{Mat4, Vec3};
 use rayon::prelude::*;
@@ -103,6 +103,8 @@ struct GpuMaterial {
 }
 
 struct GpuSubMesh {
+    /// Owning `actor.submeshes` / `deformed` index (multiple chunks share the same source index!).
+    source_submesh_idx: usize,
     dyn_buffer: wgpu::Buffer,
     static_buffer: wgpu::Buffer,
     vertex_count: u32,
@@ -643,6 +645,13 @@ impl ForgeRenderer {
     pub fn upload_actor(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, actor: &ForgeActor) {
         self.gpu_materials.clear();
         self.gpu_submeshes.clear();
+        // Reclaim dropped GPU vertex/texture allocations immediately before allocating the new
+        // actor so hundreds of consecutive LoadActor switches never accumulate VRAM to OOM!
+        queue.submit(std::iter::empty());
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
         // M10: Force fresh damage-mask & deformed-vertex GPU upload whenever switching actors!
         self.nylon_damage_version = 0;
         self.uploaded_deformed_generation = 0;
@@ -762,35 +771,58 @@ impl ForgeRenderer {
 
         // Expand triangle lists with per-triangle barycentric coordinates [(1,0,0), (0,1,0), (0,0,1)],
         // per-vertex topological leg IDs, and pose-invariant cylindrical stocking UVs!
+        // Precompute leg bone sets & RestLegUvFrame ONCE per actor (O(1) per vertex, zero hang!).
         let (l_leg_bones, r_leg_bones) = collect_leg_bone_sets(actor);
-        for sm in &actor.submeshes {
+        let leg_uv_frame = RestLegUvFrame::from_actor(actor);
+        // Strictly cap every vertex buffer chunk below min(device max_buffer_size, 128 MiB),
+        // aligned to whole triangles (multiple of 3 vertices) so multi-million-triangle meshes
+        // NEVER exceed wgpu's 256 MiB max_buffer_size validation limit!
+        let max_verts_per_chunk = compute_chunk_max_verts(device.limits().max_buffer_size);
+
+        for (sm_idx, sm) in actor.submeshes.iter().enumerate() {
             let (dyn_verts, static_verts, valid_indices) = build_expanded_vertices(
-                Some(actor),
+                Some(&leg_uv_frame),
                 sm,
                 &sm.base_positions,
                 &sm.base_normals,
                 &l_leg_bones,
                 &r_leg_bones,
             );
-            let vcount = dyn_verts.len() as u32;
-            let dyn_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some(&sm.name),
-                contents: bytemuck::cast_slice(&dyn_verts),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            });
-            let static_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("static_vb"),
-                contents: bytemuck::cast_slice(&static_verts),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            self.gpu_submeshes.push(GpuSubMesh {
-                dyn_buffer,
-                static_buffer,
-                vertex_count: vcount,
-                material_index: sm.material_index.min(self.gpu_materials.len().saturating_sub(1)),
-                scratch_dyn: dyn_verts,
-                valid_indices,
-            });
+            let mat_idx = sm
+                .material_index
+                .min(self.gpu_materials.len().saturating_sub(1));
+            let total_v = dyn_verts.len();
+            if total_v == 0 {
+                continue;
+            }
+            let mut start = 0usize;
+            while start < total_v {
+                let end = (start + max_verts_per_chunk).min(total_v);
+                let chunk_dyn = dyn_verts[start..end].to_vec();
+                let chunk_static = &static_verts[start..end];
+                let chunk_indices = valid_indices[start..end].to_vec();
+                let vcount = chunk_dyn.len() as u32;
+                let dyn_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some(&sm.name),
+                    contents: bytemuck::cast_slice(&chunk_dyn),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                });
+                let static_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("static_vb"),
+                    contents: bytemuck::cast_slice(chunk_static),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                self.gpu_submeshes.push(GpuSubMesh {
+                    source_submesh_idx: sm_idx,
+                    dyn_buffer,
+                    static_buffer,
+                    vertex_count: vcount,
+                    material_index: mat_idx,
+                    scratch_dyn: chunk_dyn,
+                    valid_indices: chunk_indices,
+                });
+                start = end;
+            }
         }
     }
 
@@ -799,22 +831,20 @@ impl ForgeRenderer {
     pub fn update_deformed_meshes(
         &mut self,
         queue: &wgpu::Queue,
-        actor: &ForgeActor,
+        _actor: &ForgeActor,
         deformed: &[DeformedSubMesh],
         deformed_generation: u64,
     ) {
         if deformed_generation != 0 && deformed_generation == self.uploaded_deformed_generation {
             return;
         }
-        for ((_sm, def), gpu_sm) in actor
-            .submeshes
-            .iter()
-            .zip(deformed.iter())
-            .zip(self.gpu_submeshes.iter_mut())
-        {
+        for gpu_sm in &mut self.gpu_submeshes {
             if gpu_sm.vertex_count == 0 {
                 continue;
             }
+            let Some(def) = deformed.get(gpu_sm.source_submesh_idx) else {
+                continue;
+            };
             let pos = &def.positions;
             let nrm = &def.normals;
             let tan = &def.tangents;
@@ -957,6 +987,7 @@ impl ForgeRenderer {
             });
             self.gpu_dynamic_meshes.push((
                 GpuSubMesh {
+                    source_submesh_idx: 0,
                     dyn_buffer,
                     static_buffer,
                     vertex_count: vcount,
@@ -1088,7 +1119,7 @@ impl ForgeRenderer {
         }
 
         let no_legs = std::collections::HashSet::new();
-        for sm in &actor.submeshes {
+        for (sm_idx, sm) in actor.submeshes.iter().enumerate() {
             let (dyn_verts, static_verts, valid_indices) = build_expanded_vertices(
                 None,
                 sm,
@@ -1109,6 +1140,7 @@ impl ForgeRenderer {
                 usage: wgpu::BufferUsages::VERTEX,
             });
             self.weapon_submeshes.push(GpuSubMesh {
+                source_submesh_idx: sm_idx,
                 dyn_buffer,
                 static_buffer,
                 vertex_count: vcount,
@@ -1842,7 +1874,7 @@ fn sample_actor_skin_linear(actor: &ForgeActor) -> [f32; 3] {
 }
 
 fn build_expanded_vertices(
-    actor_opt: Option<&ForgeActor>,
+    leg_uv_frame: Option<&RestLegUvFrame>,
     sm: &SubMesh,
     positions: &[Vec3],
     normals: &[Vec3],
@@ -1850,6 +1882,29 @@ fn build_expanded_vertices(
     r_leg_bones: &std::collections::HashSet<usize>,
 ) -> (Vec<DynamicVertex>, Vec<StaticVertex>, Vec<u32>) {
     let barys = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let n_verts = positions.len();
+    // Precompute leg ownership ID & rest-pose cylindrical stocking UV ONCE per unique vertex
+    // using the cached `RestLegUvFrame` (eliminates O(tris * bones) hang on Mixamo/FBX/custom rigs!).
+    let mut vert_lid = vec![0.0f32; n_verts];
+    let mut vert_luv = vec![[-1.0f32, -1.0]; n_verts];
+    if !l_leg_bones.is_empty() || !r_leg_bones.is_empty() {
+        let skin_len = sm.skin_joints.len().min(sm.skin_weights.len()).min(n_verts);
+        for i in 0..skin_len {
+            let lid = vertex_leg_id(
+                sm.skin_joints[i],
+                sm.skin_weights[i],
+                l_leg_bones,
+                r_leg_bones,
+            );
+            vert_lid[i] = lid;
+            if let Some(frame) = leg_uv_frame
+                && lid > 0.5
+            {
+                vert_luv[i] = frame.compute(lid, positions[i]);
+            }
+        }
+    }
+
     let mut out_dyn = Vec::with_capacity(sm.indices.len());
     let mut out_static = Vec::with_capacity(sm.indices.len());
     let mut valid_indices = Vec::with_capacity(sm.indices.len());
@@ -1867,21 +1922,8 @@ fn build_expanded_vertices(
         if !valid(i0) || !valid(i1) || !valid(i2) {
             continue;
         }
-        let mut tri_lids = [0.0f32; 3];
-        let mut tri_luvs = [[-1.0f32, -1.0]; 3];
-        for (k, i) in [i0, i1, i2].into_iter().enumerate() {
-            let lid = if i < sm.skin_joints.len() && i < sm.skin_weights.len() {
-                vertex_leg_id(sm.skin_joints[i], sm.skin_weights[i], l_leg_bones, r_leg_bones)
-            } else {
-                0.0
-            };
-            tri_lids[k] = lid;
-            if let Some(actor) = actor_opt
-                && lid > 0.5
-            {
-                tri_luvs[k] = compute_rest_leg_uv(actor, lid, positions[i]);
-            }
-        }
+        let tri_lids = [vert_lid[i0], vert_lid[i1], vert_lid[i2]];
+        let mut tri_luvs = [vert_luv[i0], vert_luv[i1], vert_luv[i2]];
         // Prevent cylindrical back-of-leg UV wrap seam interpolation across a single triangle
         if tri_luvs[0][1] >= 0.0 && tri_luvs[1][1] >= 0.0 && tri_luvs[2][1] >= 0.0 {
             let u_min = tri_luvs[0][0].min(tri_luvs[1][0]).min(tri_luvs[2][0]);
@@ -2015,11 +2057,39 @@ fn upload_decoded_tex(
     } else {
         wgpu::TextureFormat::Rgba8Unorm
     };
+    let max_dim = device.limits().max_texture_dimension_2d.max(1);
+    let (w, h, owned_pixels);
+    let pixels: &[u8] = if t.width > max_dim || t.height > max_dim {
+        let scale = (max_dim as f64 / t.width.max(t.height) as f64).min(1.0);
+        let nw = ((t.width as f64 * scale).floor() as u32).clamp(1, max_dim);
+        let nh = ((t.height as f64 * scale).floor() as u32).clamp(1, max_dim);
+        if let Some(img) = image::RgbaImage::from_raw(t.width, t.height, t.rgba8.clone()) {
+            let resized = image::imageops::resize(
+                &img,
+                nw,
+                nh,
+                image::imageops::FilterType::Triangle,
+            );
+            w = nw;
+            h = nh;
+            owned_pixels = resized.into_raw();
+            &owned_pixels
+        } else {
+            w = 1;
+            h = 1;
+            owned_pixels = vec![255, 255, 255, 255];
+            &owned_pixels
+        }
+    } else {
+        w = t.width.max(1);
+        h = t.height.max(1);
+        &t.rgba8
+    };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("actor_tex"),
         size: wgpu::Extent3d {
-            width: t.width,
-            height: t.height,
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -2036,15 +2106,15 @@ fn upload_decoded_tex(
             origin: wgpu::Origin3d::ZERO,
             aspect: wgpu::TextureAspect::All,
         },
-        &t.rgba8,
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(t.width * 4),
-            rows_per_image: Some(t.height),
+            bytes_per_row: Some(w * 4),
+            rows_per_image: Some(h),
         },
         wgpu::Extent3d {
-            width: t.width,
-            height: t.height,
+            width: w,
+            height: h,
             depth_or_array_layers: 1,
         },
     );
@@ -2260,5 +2330,37 @@ fn push_phase2_gizmos(out: &mut Vec<LineVertex>, doc: &ForgeDocument, sim: &Simu
             let p1 = sd.world_pos + (u * a1.cos() + v * a1.sin()) * sd.radius_m + n * 0.003;
             push_line(out, p0, p1, col);
         }
+    }
+}
+
+/// Computes the maximum number of expanded vertices per `GpuSubMesh` chunk, strictly below
+/// `min(device_max_buffer_size, 128 MiB)` and aligned to whole triangles (multiple of 3).
+pub(crate) fn compute_chunk_max_verts(device_max_buffer_size: u64) -> usize {
+    let max_vert_bytes = (std::mem::size_of::<DynamicVertex>())
+        .max(std::mem::size_of::<StaticVertex>()) as u64;
+    let safe_chunk_bytes = device_max_buffer_size
+        .min(128 * 1024 * 1024)
+        .max(max_vert_bytes * 3);
+    ((safe_chunk_bytes / max_vert_bytes) as usize / 3).max(1) * 3
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn submesh_chunk_cap_stays_below_wgpu_256mib_and_triangle_aligned() {
+        let limit_256m: u64 = 256 * 1024 * 1024;
+        let max_v = compute_chunk_max_verts(limit_256m);
+        assert_eq!(max_v % 3, 0, "chunk vertex cap must align to whole triangles");
+        let dyn_bytes = (max_v as u64) * (std::mem::size_of::<DynamicVertex>() as u64);
+        let static_bytes = (max_v as u64) * (std::mem::size_of::<StaticVertex>() as u64);
+        assert!(dyn_bytes <= 128 * 1024 * 1024 && dyn_bytes < limit_256m);
+        assert!(static_bytes <= 128 * 1024 * 1024 && static_bytes < limit_256m);
+        // A 2,000,000-triangle submesh (6,000,000 expanded vertices -> ~288 MiB static_vb)
+        // must cleanly split into >= 3 safe chunks instead of panicking on 256 MiB limit!
+        let total_v = 2_000_000usize * 3;
+        let chunks = total_v.div_ceil(max_v);
+        assert!(chunks >= 3, "2M-tri submesh must split into >= 3 chunks, got {chunks}");
     }
 }
